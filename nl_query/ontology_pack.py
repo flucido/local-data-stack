@@ -7,7 +7,9 @@ passes in budget order (Python port of desktop/src/ontology_pruner.rs,
 source spec §6.1):
 
   1. Concepts  (<= 220 tokens) — FTS-match certified concepts via
-     concepts_fts (porter unicode61), best bm25() first, capped at
+     concepts_fts (porter unicode61): a concept qualifies only with
+     >= MIN_TOKEN_OVERLAPS distinct question-token hits (stopword
+     glue dropped), then packs best bm25() first, capped at
      MAX_CONCEPTS
   2. Joins     (<= 100 tokens) — exact join edges whose endpoints are both
      in the active table set (required tables + the bundle-resolved
@@ -37,6 +39,19 @@ A question with no concept match returns fallback=True with an empty
 prompt_block — the caller substitutes the legacy BM25-pruned DDL in that
 case (no BM25 logic lives here).
 
+FTS matching (final-review C1(b), a deliberate divergence from the
+Rust reference, which OR-matches every token): stopword glue drops out
+of the OR query — the review's list (from/by/in/to/has/show/the/of/
+at/for/each/and/or/a) plus the generic warehouse nouns that matched
+concept text vacuously on the holdout (student(s), count(s), level) —
+and a concept qualifies only when >= MIN_TOKEN_OVERLAPS distinct
+question tokens hit its FTS text (per-token MATCH queries, so the
+porter tokenizer runs on both sides and the stemming parity is exact).
+One shared token ("school" -> "out-of-school suspension", "from" ->
+"Distance from Standard") is not a concept match; a question whose
+tokens are all glue, or that shares fewer than two tokens with every
+concept, falls back to the BM25 DDL by design.
+
 Usage:
     pack = OntologyPack("data/ontology_bundle.db")
     ctx = pack.pack_for_query("chronic absenteeism rate by school")
@@ -60,6 +75,42 @@ BUDGET_JOINS = 100
 BUDGET_COLUMNS = 370
 BUDGET_FOOTER = 60
 MAX_CONCEPTS = 3
+
+# ── FTS matching (final-review C1(b)) ───────────────────────────────────
+
+# Common question glue dropped from the OR query and the overlap count.
+# The first row is the review's list; the second row is the generic
+# warehouse-question vocabulary that matched certified concept text
+# vacuously over the holdout ("chronically absent STUDENTS", "absence
+# COUNT", "Student LEVEL" labels) — dropping them leaves every real
+# concept question >= 2 overlaps on its distinctive tokens.
+FTS_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "from",
+        "by",
+        "in",
+        "to",
+        "has",
+        "show",
+        "the",
+        "of",
+        "at",
+        "for",
+        "each",
+        "and",
+        "or",
+        "a",
+        "student",
+        "students",
+        "count",
+        "counts",
+        "level",
+    }
+)
+
+# A concept qualifies only with this many distinct question-token hits
+# against its FTS text (porter-stemmed on both sides).
+MIN_TOKEN_OVERLAPS = 2
 
 # Anchors rendered inline per column (the compiler caps at the same value).
 MAX_ANCHORS_PER_COL = 8
@@ -102,12 +153,12 @@ def _estimate_tokens(text: str) -> int:
     return max(1, math.ceil(len(text) / 3.8))
 
 
-def build_fts5_or_query(user_query: str) -> str | None:
-    """Build the FTS5 OR query: quoted alnum/_ tokens of len >= 2.
+def _content_tokens(user_query: str) -> list[str]:
+    """Lowercased alnum/_ tokens (len >= 2) with FTS_STOPWORDS dropped.
 
-    Mirrors build_fts5_or_query in the Rust reference — punctuation and
-    short tokens are dropped, the rest are lowercased, double-quoted, and
-    joined with " OR ". Returns None when no usable token remains.
+    The same token stream build_fts5_or_query joins and the per-token
+    qualification queries count, so the OR query and the overlap gate
+    always agree on what counts as evidence.
     """
     tokens: list[str] = []
     current: list[str] = []
@@ -119,8 +170,22 @@ def build_fts5_or_query(user_query: str) -> str | None:
             current = []
     if current:
         tokens.append("".join(current))
+    return [
+        token.lower() for token in tokens if len(token) >= 2 and token.lower() not in FTS_STOPWORDS
+    ]
 
-    quoted = [f'"{token.lower()}"' for token in tokens if len(token) >= 2]
+
+def build_fts5_or_query(user_query: str) -> str | None:
+    """Build the FTS5 OR query: quoted content tokens of the question.
+
+    Mirrors build_fts5_or_query in the Rust reference — punctuation and
+    short tokens are dropped, the rest are lowercased, double-quoted,
+    and joined with " OR " — with one deliberate divergence: FTS_STOPWORDS
+    (final-review C1(b)) drop out too, so question glue like "from" can
+    never match "Distance from Standard" on its own. Returns None when no
+    usable token remains.
+    """
+    quoted = [f'"{token}"' for token in _content_tokens(user_query)]
     return " OR ".join(quoted) if quoted else None
 
 
@@ -231,6 +296,9 @@ class OntologyPack:
         "SELECT table_name, table_alias, col_name, col_type, role, pii, "
         "select_ok, anchors_json, token_est FROM columns"
     )
+    # One concept-id set per question token (the qualification gate's
+    # per-token probe — porter stems both sides inside FTS5).
+    _TOKEN_SQL = "SELECT concept_id FROM concepts_fts WHERE concepts_fts MATCH ?"
 
     def __init__(self, db_path: str) -> None:
         """Open the compiled bundle read-only.
@@ -320,14 +388,35 @@ class OntologyPack:
         )
 
     def _select_concepts(self, question: str, budget: int) -> tuple[list[dict[str, Any]], int]:
-        """Pass 1: FTS-match certified concepts, best bm25 first, in budget."""
+        """Pass 1: FTS-match certified concepts, best bm25 first, in budget.
+
+        Qualification (final-review C1(b)): a concept must be hit by >=
+        MIN_TOKEN_OVERLAPS distinct question tokens — counted with one
+        MATCH query per content token, so the FTS5 porter tokenizer
+        stems both sides exactly the way the index does. A concept hit
+        by a single shared token never qualifies, whatever its bm25
+        rank; a question with no qualifying concept falls back to the
+        BM25 DDL at the caller.
+        """
         fts_query = build_fts5_or_query(question)
         if fts_query is None:
+            return [], 0
+
+        overlap_counts: dict[str, int] = {}
+        for token in _content_tokens(question):
+            for (concept_id,) in self._conn.execute(self._TOKEN_SQL, (f'"{token}"',)):
+                overlap_counts[concept_id] = overlap_counts.get(concept_id, 0) + 1
+        qualified = {
+            concept_id for concept_id, hits in overlap_counts.items() if hits >= MIN_TOKEN_OVERLAPS
+        }
+        if not qualified:
             return [], 0
 
         selected: list[dict[str, Any]] = []
         used = 0
         for row in self._conn.execute(self._CONCEPTS_SQL, (fts_query,)).fetchall():
+            if row[0] not in qualified:
+                continue
             if len(selected) >= MAX_CONCEPTS:
                 break
             concept = {

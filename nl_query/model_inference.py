@@ -710,6 +710,7 @@ def generate_two_hop_turn(
     from ontology_guards import (
         GuardResult,
         PostToolResult,
+        referenced_tables,
         validate_hop1_sql,
         validate_hop2_genui,
         validate_result_rows,
@@ -854,8 +855,15 @@ def generate_two_hop_turn(
         # try/except: k-anonymity / rate-bound violations reject the result
         # through the same retry channel, and the provenance record is
         # attached on success (fallback turns carry it too, concept-free).
+        # query_tables scopes the concept-driven checks to the tables the
+        # executed SQL actually touched (final-review C1: a co-matched
+        # companion's k demand never rejects a mart-only result).
         if packed is not None:
-            post = validate_result_rows(result_df, packed)
+            post = validate_result_rows(
+                result_df,
+                packed,
+                query_tables=referenced_tables(final_sql),
+            )
             if not post.is_valid:
                 chatml_prompt = _reject_via_retry_channel(
                     chatml_prompt,

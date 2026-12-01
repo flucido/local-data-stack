@@ -25,6 +25,13 @@ checked, bare table names resolving against the active set,
 restricted-column keying by BARE column name (cross-table collisions
 accepted), and the k guard inspecting only outer/CTE HAVINGs.
 
+Final-review C1(a) coverage: concept demands are TABLE-SCOPED — a
+matched concept's required_filters/k-suppression/post-tool bounds
+apply only when its required_tables intersect the tables the query
+(or, post-tool, the executed SQL via query_tables) references, so a
+co-matched companion never contaminates a mart-only gold
+(a documented, deliberate Rust divergence).
+
 All PackedContexts are hand-built (no bundle, no warehouse, no BM25).
 The guard is pure AST + string analysis: no test here executes SQL.
 
@@ -51,6 +58,7 @@ from ontology_guards import (
     GuardResult,
     GuardViolation,
     PostToolResult,
+    referenced_tables,
     validate_hop1_sql,
     validate_hop2_genui,
     validate_result_rows,
@@ -155,15 +163,21 @@ COMPANION_CONCEPT = _concept(
     "count",
 )
 
-# Two concept-bearing contexts, not one: the guard applies EVERY matched
-# concept's required_filters and k-suppression demands to every query, so
-# the gold mart case needs the mart concept's shape (no filters, no k —
-# the certified mart concepts are pre-suppressed at dbt build), while the
-# companion cases need the student-level concept. This mirrors the packer,
-# which packs only the question's matched concepts.
+# Two concept-bearing contexts, not one: concept demands are table-
+# scoped, so the gold mart case needs the mart concept's shape (no
+# filters, no k — the certified mart concepts are pre-suppressed at dbt
+# build), while the companion cases need the student-level concept. This
+# mirrors the packer, which packs only the question's matched concepts.
 MART_CTX = _packed([MART_CONCEPT], MART_COLUMNS + FACT_COLUMNS)
 COMPANION_CTX = _packed([COMPANION_CONCEPT], FACT_COLUMNS)
 FALLBACK_CTX = _packed([], [])
+
+# The final-review C1 shape: a question that co-matches the mart concept
+# AND the student-level companion (the packer packs both, so both sit in
+# matched_concepts). Concept demands are table-scoped, so the companion's
+# `eligible_days >= 31` + k>=5 demands apply only to queries that touch
+# fact_attendance — never to a mart-only gold.
+CO_MATCHED_CTX = _packed([MART_CONCEPT, COMPANION_CONCEPT], MART_COLUMNS + FACT_COLUMNS)
 
 # Part-2 fixtures: the pinned post-tool context is a k-demanding
 # percent-unit concept (the student-level companions' shape), with a
@@ -191,6 +205,23 @@ RATE_CONCEPT = _concept(
 )
 POST_CTX = _packed([POST_CONCEPT], MART_COLUMNS + FACT_COLUMNS)
 RATE_CTX = _packed([RATE_CONCEPT], FACT_COLUMNS)
+
+# C1(a) post-tool fixtures: a co-matched context whose two concepts live
+# on different tables with different units — the mart pct concept (no k,
+# pct_0_100) and the k-demanding companion over the fact table (pct_0_100
+# in POST_CONCEPT's shape). query_tables picks which one scopes.
+MART_PCT_CONCEPT = _concept(
+    "metric.cde_mart_pct",
+    "Mart Percent Metric",
+    "AVG(ca_chronic_absent_rate_pct)",
+    [MART_TABLE],
+    [],
+    False,
+    "pct_0_100",
+    archetypes=["KPIGrid", "CategoryBarChart"],
+)
+CO_MATCHED_POST_CTX = _packed([MART_PCT_CONCEPT, POST_CONCEPT], MART_COLUMNS + FACT_COLUMNS)
+CO_MATCHED_RATE_CTX = _packed([RATE_CONCEPT, MART_PCT_CONCEPT], FACT_COLUMNS + MART_COLUMNS)
 
 
 # ── (a) gold-shaped mart SQL: zero violations ───────────────────────────
@@ -482,7 +513,117 @@ def test_k_guard_checks_outer_having_only():
     assert [v.kind for v in derived.violations] == ["missing_k_anonymity_suppression"]
 
 
-# ── Part 2: (a) k-anonymity breach on the executed rows ───────────────────
+# ── Table-scoped concept demands (final-review C1(a)) ───────────────────
+
+
+def test_gold_mart_sql_validates_under_comatched_context():
+    """Review Focus 1, composed: a question that co-matches the mart
+    concept AND the student-level companion must never let the
+    companion's `eligible_days >= 31` + k>=5 demands contaminate a
+    mart-only gold — the demands scope to the tables the query
+    references, and the mart concept carries none."""
+    result = validate_hop1_sql(GOLD_MART_SQL, CO_MATCHED_CTX)
+    assert result.is_valid
+    assert result.violations == []
+
+
+def test_companion_demands_still_apply_to_fact_table_queries():
+    """Scoping cuts both ways: a query over the companion's own table
+    still draws its demands — now because the table intersects the
+    query, not because every concept applies to every query. (The
+    fixture companion SQL already carries its eligibility filter, so
+    only the k demand is outstanding.)"""
+    result = validate_hop1_sql(COMPANION_SQL, CO_MATCHED_CTX)
+    assert [v.kind for v in result.violations] == ["missing_k_anonymity_suppression"]
+    guarded = validate_hop1_sql(f"{COMPANION_SQL} {COMPANION_K_HAVING}", CO_MATCHED_CTX)
+    assert guarded.is_valid
+    assert guarded.violations == []
+
+
+def test_both_concepts_demands_apply_when_query_references_both_tables():
+    """A query touching both concepts' tables draws the companion's
+    demands; the mart concept contributes none (certified mart concepts
+    carry no filters and no k demand)."""
+    both = validate_hop1_sql(
+        f"SELECT school_code FROM {MART_TABLE} m JOIN {FACT_TABLE} att "
+        "ON m.school_code = att.school_code GROUP BY school_code",
+        CO_MATCHED_CTX,
+    )
+    assert [v.kind for v in both.violations] == [
+        "missing_required_filter",
+        "missing_k_anonymity_suppression",
+    ]
+
+
+def test_referenced_tables_collects_full_names():
+    """The exported helper the post-tool callers use: full lowercased
+    table names across the whole tree (subqueries included), CTE names
+    skipped, unparseable input tolerated."""
+    sql = (
+        f"SELECT m.school_code FROM {MART_TABLE} m JOIN {FACT_TABLE} att "
+        "ON m.school_code = att.school_code WHERE att.school_code IN "
+        "(SELECT school_code FROM main_core.fact_discipline)"
+    )
+    assert referenced_tables(sql) == sorted({MART_TABLE, FACT_TABLE, "main_core.fact_discipline"})
+    cte = f"WITH per_school AS (SELECT school_code FROM {MART_TABLE}) SELECT * FROM per_school"
+    assert referenced_tables(cte) == [MART_TABLE]
+    assert referenced_tables("this is not sql at all !!!") == []
+    assert referenced_tables(f"SELECT 'abc FROM {MART_TABLE}") == []
+
+
+# ── Part 2: table-scoped post-tool checks (final-review C1(a)) ──────────
+
+
+def test_post_tool_k_check_scopes_to_query_tables():
+    """A DataFrame cannot reveal its source tables, so the caller passes
+    the executed SQL's referenced tables: a small cohort produced by a
+    mart-only query draws no companion k demand, while the same rows
+    from a fact-table query keep it (bare names resolve like the
+    allowlist check does)."""
+    df = pd.DataFrame({"student_count": [3, 9]})
+    mart_only = validate_result_rows(df, CO_MATCHED_POST_CTX, query_tables=[MART_TABLE])
+    assert mart_only.is_valid
+    assert mart_only.violations == []
+    fact_only = validate_result_rows(df, CO_MATCHED_POST_CTX, query_tables=[FACT_TABLE])
+    assert [v.kind for v in fact_only.violations] == ["k_anonymity_breach"]
+    bare = validate_result_rows(df, CO_MATCHED_POST_CTX, query_tables=["fact_attendance"])
+    assert [v.kind for v in bare.violations] == ["k_anonymity_breach"]
+
+
+def test_post_tool_rate_bound_scopes_to_query_tables():
+    """The unit that bounds a rate column comes from the concepts scoped
+    by query_tables: 1.5 breaches under the fact table's rate_0_1
+    concept and passes under the mart's pct_0_100 concept."""
+    df = pd.DataFrame({"chronic_rate": [1.5]})
+    fact = validate_result_rows(df, CO_MATCHED_RATE_CTX, query_tables=[FACT_TABLE])
+    assert [v.kind for v in fact.violations] == ["rate_out_of_bounds"]
+    assert fact.violations[0].message == (
+        "Rate column `chronic_rate` has values outside [0.0, 1.0] (min=1.5000, max=1.5000)."
+    )
+    mart = validate_result_rows(df, CO_MATCHED_RATE_CTX, query_tables=[MART_TABLE])
+    assert mart.is_valid
+    assert mart.violations == []
+
+
+def test_post_tool_without_query_tables_stays_fail_closed():
+    """query_tables=None keeps the Rust shape: every matched concept's
+    demands apply, because a bare DataFrame cannot prove which tables
+    it came from."""
+    df = pd.DataFrame({"student_count": [3, 9]})
+    result = validate_result_rows(df, CO_MATCHED_POST_CTX)
+    assert [v.kind for v in result.violations] == ["k_anonymity_breach"]
+
+
+def test_post_tool_scoped_concepts_keep_provenance_concept_ids():
+    """Scoping changes which checks run, never the provenance record —
+    every matched concept id still rides along."""
+    df = pd.DataFrame({"student_count": [12]})
+    result = validate_result_rows(df, CO_MATCHED_POST_CTX, query_tables=[MART_TABLE])
+    assert result.is_valid
+    assert result.provenance["concept_ids"] == [
+        "metric.cde_mart_pct",
+        "metric.chronic_absenteeism_student_level",
+    ]
 
 
 def test_k_anonymity_breach_on_small_cohort():

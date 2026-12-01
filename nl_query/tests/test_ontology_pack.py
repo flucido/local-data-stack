@@ -23,6 +23,13 @@ ontology-guardrails task (Python port of source-spec §6.1 ontology_pruner.rs):
     chronic-absenteeism question with the certified concept (the YAML is
     committed, so no warehouse and no skipif are needed)
 
+Final-review C1(b) coverage — tightened FTS matching: stopword glue
+("from", "by", ... plus generic warehouse nouns like "student(s)",
+"count(s)", "level") drops out of the OR query, and a concept
+qualifies only with >= MIN_TOKEN_OVERLAPS distinct token hits against
+its FTS text, so unrelated questions fall back to the BM25 DDL while
+the CA/suspension/ELA/ELPI questions keep their concepts.
+
 Fixture bundles are compiled into tmp_path; data/ is never touched.
 """
 
@@ -254,11 +261,19 @@ def test_budget_constants_pinned():
 
 
 def test_build_fts5_or_query():
-    """The FTS query is quoted alnum/_ tokens (len >= 2) joined with " OR "."""
+    """The FTS query is quoted alnum/_ tokens (len >= 2, stopwords
+    dropped) joined with " OR "."""
     assert build_fts5_or_query("Chronic-Attendance RATE, by school!") == (
-        '"chronic" OR "attendance" OR "rate" OR "by" OR "school"'
+        '"chronic" OR "attendance" OR "rate" OR "school"'
     )
     assert build_fts5_or_query("student_id_hash") == '"student_id_hash"'
+    # Stopword glue never reaches the query — an all-glue question has
+    # no usable token left (final-review C1(b): "from" used to match
+    # "Distance from Standard" and matched 28/30 holdout questions).
+    assert build_fts5_or_query("Has average GPA improved from 2022 to 2023?") == (
+        '"average" OR "gpa" OR "improved" OR "2022" OR "2023"'
+    )
+    assert build_fts5_or_query("from the show of at") is None
     assert build_fts5_or_query("a I?") is None
     assert build_fts5_or_query("") is None
 
@@ -414,10 +429,12 @@ def test_column_budget_stops_after_priority_columns(tmp_path):
 
 
 def test_max_concepts_cap(tmp_path):
-    """Pass 1 never packs more than MAX_CONCEPTS concepts, whatever matches."""
+    """Pass 1 never packs more than MAX_CONCEPTS concepts, whatever
+    matches (the question carries two tokens so it clears the
+    MIN_TOKEN_OVERLAPS qualification, not just the shared synonym)."""
     pack = OntologyPack(_compile_text(tmp_path, _multi_concept_yaml(), "multi"))
 
-    ctx = pack.pack_for_query("indicator")
+    ctx = pack.pack_for_query("packed indicator")
 
     assert ctx.fallback is False
     assert len(ctx.matched_concepts) == MAX_CONCEPTS
@@ -451,3 +468,59 @@ def test_certified_yaml_bundle_answers_chronic_absenteeism(tmp_path):
     assert f"- {CERTIFIED_SCHOOL_JOIN}" in ctx.prompt_block
     assert f"- {CERTIFIED_DIM_SCHOOLS} (sch):" in ctx.prompt_block
     assert ctx.estimated_tokens <= TOKEN_BUDGET_TOTAL
+
+
+# ── Tightened FTS matching (final-review C1(b)) ────────────────────────
+
+
+def test_single_shared_token_question_falls_back(tmp_path):
+    """One generic shared token is not a concept match: an enrollment-
+    by-school question shares only "school" with the suspension concept
+    (via "out-of-school suspension"), so it falls back to BM25 instead
+    of drawing the suspension context."""
+    pack = OntologyPack(_compile_certified(tmp_path))
+
+    ctx = pack.pack_for_query("Show enrollment for each school across the last 3 years")
+
+    assert ctx.fallback is True
+    assert ctx.matched_concepts == []
+    assert ctx.prompt_block == ""
+
+
+def test_two_distinct_token_overlaps_match_their_concept(tmp_path):
+    """>= MIN_TOKEN_OVERLAPS distinct token hits qualify a concept: a
+    zero-suspensions-by-school question matches the suspension concept
+    and nothing else ("suspensions" + "schools" clear the bar while the
+    discipline companion's single "suspension" hit does not)."""
+    pack = OntologyPack(_compile_certified(tmp_path))
+
+    ctx = pack.pack_for_query("Which schools had zero suspensions in 2023-24?")
+
+    assert ctx.fallback is False
+    assert [c["id"] for c in ctx.matched_concepts] == ["metric.cde_suspension"]
+
+
+def test_stopword_glue_never_matches_alone(tmp_path):
+    """ "from"-class glue tokens drop out of the OR query, so a GPA-trend
+    question no longer matches ELA through "Distance from Standard"."""
+    pack = OntologyPack(_compile_certified(tmp_path))
+
+    ctx = pack.pack_for_query("Has average GPA improved from 2022-2023 to 2023-2024?")
+
+    assert ctx.fallback is True
+    assert ctx.matched_concepts == []
+
+
+def test_generic_warehouse_nouns_never_match_alone(tmp_path):
+    """ "student(s)"/"count(s)"/"level" are question glue in this domain,
+    not concept evidence: a homeless-enrollment question mentioning
+    "student counts" must not draw the chronic-absenteeism companion
+    through "chronic absence count"."""
+    pack = OntologyPack(_compile_certified(tmp_path))
+
+    ctx = pack.pack_for_query(
+        "Show total homeless student enrollment and doubled-up housing counts by county in 2023-24"
+    )
+
+    assert ctx.fallback is True
+    assert ctx.matched_concepts == []

@@ -15,12 +15,14 @@ source spec §6.2 sql_guard.rs; sqlglot's duckdb dialect replaces sqlparser):
                     restricted/hashed columns blocked, keyed by BARE column
                     name (cross-table collisions accepted — Rust parity);
                     aggregates such as COUNT(DISTINCT col) pass untouched
-  4. Filters      — every matched concept's required_filters must appear in
-                    the query text (normalized lowercase whitespace-collapsed
-                    string containment — Rust parity)
-  5. k-anonymity  — a concept with requires_k_suppression demands an outer
-                    (or CTE) HAVING COUNT(...) >= k, accepting the
-                    COUNT(...) > k-1 shape as well
+  4. Filters      — every matched concept whose required_tables intersect
+                    the query's referenced tables must have its
+                    required_filters appear in the query text
+                    (normalized lowercase whitespace-collapsed string
+                    containment — Rust parity)
+  5. k-anonymity  — a concept with requires_k_suppression (scoped like the
+                    filters) demands an outer (or CTE) HAVING COUNT(...) >= k,
+                    accepting the COUNT(...) > k-1 shape as well
 
 Violation kinds (exact strings, mirroring the Rust enums):
     parse_error, non_read_only_statement, unauthorized_table,
@@ -42,14 +44,14 @@ per-column min/max + row-count checks on the DataFrame
 compute_result_summary already returns — this module never opens the
 warehouse or re-executes anything either):
 
-  6. Cohorts      — when a matched concept requires k suppression, a
+  6. Cohorts      — when a scoped concept requires k suppression, a
                     cohort-count column (count / student_n / cohort /
                     bare n) whose integer minimum is > 0 but < k_min is
                     a k_anonymity_breach (the Rust's min_val > 0 guard:
                     zero means no cohort, not a breach); only
                     integer-typed columns are checked (Rust
                     min_integer_value downcast parity)
-  7. Rate bounds  — the matched concept's unit picks the bound a rate
+  7. Rate bounds  — the scoped concepts' units pick the bound a rate
                     column (rate / pct / percent / ratio) must respect:
                     rate_0_1 -> [0, 1.0001], pct_0_100 -> [0, 100.001],
                     every other unit unbounded (the Rust's single
@@ -71,7 +73,28 @@ Part-2 violation kinds (exact strings, mirroring the Rust enums):
 
 Part-2 usage:
     post = validate_result_rows(df, packed_ctx)
+    post = validate_result_rows(df, packed_ctx, query_tables=executed_sql_tables)
     ok, hop2_errors = validate_hop2_genui(payload, packed_ctx)
+
+Deliberate divergences from the Rust references (same precedent as the
+accepted pct_0_100 bounds and bundle-resolved school dim; each gets a
+line in the design doc's port notes):
+
+  - pct_0_100 unit-keyed rate bounds: the Rust's single rate_0_1
+    bound, generalized per the plan so percent-scaled mart concepts
+    do not false-positive.
+  - Table-scoped concept demands (final-review C1): the Rust applies
+    every matched concept's required_filters / k-suppression to every
+    query; here they apply only when the concept's required_tables
+    intersect the tables the query references (pre-tool: the parsed
+    statement; post-tool: the executed SQL's tables, passed by the
+    caller via query_tables because a DataFrame cannot reveal its
+    sources — None keeps the Rust's fail-closed shape). Empirically
+    necessary: conjunctive demands rejected the gold SQL of 28/30
+    holdout questions, including every mart-stratum gold.
+  - referenced_tables(): exported so the post-tool caller and the A/B
+    replay compute the executed SQL's tables the same way this guard
+    does (subqueries included, CTE names skipped).
 """
 
 from __future__ import annotations
@@ -202,9 +225,19 @@ def validate_hop1_sql(
         _check_tables(select, allowed_tables, cte_names, violations)
         _check_projections(select, col_select_ok, violations)
 
-    _check_required_filters(sql, ctx, violations)
+    # Table-scoped concept demands (final-review C1): a matched
+    # concept's required_filters / k-suppression apply only when its
+    # required_tables intersect the tables this query references — a
+    # co-matched companion never contaminates a query over another
+    # concept's tables (documented Rust divergence, see module
+    # docstring).
+    known_tables = allowed_tables | _concept_tables(ctx.matched_concepts)
+    referenced = _collect_referenced_tables(statement, known_tables, cte_names)
+    scoped_concepts = _scoped_concepts(ctx.matched_concepts, referenced)
 
-    needs_k = any(concept["requires_k_suppression"] for concept in ctx.matched_concepts)
+    _check_required_filters(sql, scoped_concepts, violations)
+
+    needs_k = any(concept["requires_k_suppression"] for concept in scoped_concepts)
     if needs_k and not any(
         _having_enforces_k_min(select, ctx.k_anonymity_min) for select in all_selects
     ):
@@ -254,6 +287,68 @@ def _collect_selects(node: exp.Expression | None, out: list[exp.Select]) -> None
         _collect_selects(node.args.get("expression"), out)
     elif isinstance(node, exp.Subquery):
         _collect_selects(node.args.get("this"), out)
+
+
+# ── Table scoping (final-review C1) ─────────────────────────────────────
+
+
+def referenced_tables(sql: str) -> list[str]:
+    """Sorted full table names one SQL string references.
+
+    The whole tree is walked — subqueries and derived tables included,
+    unlike the Rust select walk — and CTE names are skipped. Unparseable
+    or non-query input returns [] (callers degrade to their conservative
+    shape). model_inference passes the result to validate_result_rows so
+    the post-tool guard scopes concept demands by the tables the
+    executed SQL actually touched.
+    """
+    try:
+        statements = [stmt for stmt in sqlglot.parse(sql, dialect="duckdb") if stmt is not None]
+    except (ParseError, TokenError):
+        return []
+    if len(statements) != 1:
+        return []
+    statement = statements[0]
+    if not isinstance(statement, exp.Query):
+        return []
+    cte_names = {cte.alias.lower() for cte in statement.find_all(exp.CTE)}
+    return sorted(_collect_referenced_tables(statement, set(), cte_names))
+
+
+def _collect_referenced_tables(
+    statement: exp.Expression,
+    known_tables: set[str],
+    cte_names: set[str],
+) -> set[str]:
+    """Full lowercased table names the statement references.
+
+    The pre-tool guard resolves bare names against `known_tables` (the
+    active allowlist plus the concepts' required tables) with the same
+    suffix resolution the allowlist check applies; qualified names count
+    as written.
+    """
+    referenced: set[str] = set()
+    for table in statement.find_all(exp.Table):
+        if not isinstance(table.this, exp.Identifier):
+            continue
+        parts = [part for part in (table.catalog, table.db, table.name) if part]
+        full_name = ".".join(part.lower() for part in parts)
+        if not full_name or full_name in cte_names:
+            continue
+        referenced.add(full_name)
+        if len(parts) == 1:
+            referenced.update(name for name in known_tables if name.rsplit(".", 1)[-1] == full_name)
+    return referenced
+
+
+def _concept_tables(concepts: list[dict]) -> set[str]:
+    """The concepts' required_tables, lowercased."""
+    return {str(table).lower() for concept in concepts for table in concept["required_tables"]}
+
+
+def _scoped_concepts(concepts: list[dict], tables: set[str]) -> list[dict]:
+    """The concepts whose required_tables intersect `tables` (C1)."""
+    return [concept for concept in concepts if _concept_tables([concept]) & tables]
 
 
 def _check_tables(
@@ -372,16 +467,19 @@ def _check_direct_column_projection(
 
 def _check_required_filters(
     sql: str,
-    ctx: PackedContext,
+    concepts: list[dict],
     violations: list[GuardViolation],
 ) -> None:
-    """Every matched concept's required_filters must appear in the SQL.
+    """Every scoped concept's required_filters must appear in the SQL.
 
-    Rust parity: lowercase, whitespace-collapsed string containment over
-    the raw query text (the AST is not consulted — comments count).
+    Rust parity on the containment itself: lowercase, whitespace-
+    collapsed string containment over the raw query text (the AST is
+    not consulted — comments count). The scoping to concepts whose
+    required_tables intersect the query's referenced tables is the
+    documented C1 divergence.
     """
     normalized_sql = _normalize_whitespace(sql)
-    for concept in ctx.matched_concepts:
+    for concept in concepts:
         for required_filter in concept["required_filters"]:
             if _normalize_whitespace(required_filter) not in normalized_sql:
                 violations.append(
@@ -492,18 +590,33 @@ class PostToolResult:
 # ── The post-tool result guard (§6.3) ────────────────────────────────────
 
 
-def validate_result_rows(df: pd.DataFrame, ctx: PackedContext) -> PostToolResult:
+def validate_result_rows(
+    df: pd.DataFrame,
+    ctx: PackedContext,
+    query_tables: list[str] | None = None,
+) -> PostToolResult:
     """Validate the executed result DataFrame against the packed context.
 
     Pure per-column min/max + row-count analysis over the DataFrame
     compute_result_summary already returned (the Rust RecordBatch
     guard's mapping) — nothing is re-executed here. The provenance
     record is attached to every result, valid or not.
+
+    query_tables carries the executed SQL's referenced tables (full
+    names; bare names resolve against the concepts' required tables —
+    referenced_tables() computes them). Concept-driven checks
+    (k-suppression, rate bounds) then consider only the concepts whose
+    required_tables intersect them, the same table scoping the pre-tool
+    guard applies. None (the default) keeps the Rust's fail-closed
+    shape — every matched concept's demands apply — because a bare
+    DataFrame cannot reveal its source tables; callers that cannot
+    supply the executed SQL's tables stay conservative.
     """
     violations: list[GuardViolation] = []
 
-    needs_k = any(concept["requires_k_suppression"] for concept in ctx.matched_concepts)
-    rate_bound = _rate_column_bound(ctx)
+    scoped_concepts = _scoped_concepts_for_rows(ctx, query_tables)
+    needs_k = any(concept["requires_k_suppression"] for concept in scoped_concepts)
+    rate_bound = _rate_column_bound(scoped_concepts)
 
     for col_name, series in df.items():
         name = str(col_name).lower()
@@ -648,13 +761,34 @@ def _is_rate_col(name: str) -> bool:
     return "rate" in name or "pct" in name or "percent" in name or "ratio" in name
 
 
-def _rate_column_bound(ctx: PackedContext) -> tuple[float, str] | None:
+def _rate_column_bound(concepts: list[dict]) -> tuple[float, str] | None:
     """(upper bound, nominal range) rate columns must respect, from the
-    matched concepts' units — rate_0_1 (tightest) then pct_0_100; any
+    scoped concepts' units — rate_0_1 (tightest) then pct_0_100; any
     other unit is unbounded (None, no rate check runs)."""
-    units = {concept["unit"] for concept in ctx.matched_concepts}
+    units = {concept["unit"] for concept in concepts}
     if "rate_0_1" in units:
         return _RATE_0_1_MAX, "[0.0, 1.0]"
     if "pct_0_100" in units:
         return _PCT_0_100_MAX, "[0.0, 100.0]"
     return None
+
+
+def _scoped_concepts_for_rows(ctx: PackedContext, query_tables: list[str] | None) -> list[dict]:
+    """The matched concepts whose demands scope to query_tables (C1).
+
+    None keeps every matched concept (fail-closed Rust shape); a bare
+    name in query_tables resolves against the concepts' required
+    tables exactly the way the pre-tool allowlist resolves bare table
+    references.
+    """
+    if query_tables is None:
+        return list(ctx.matched_concepts)
+    concept_tables = _concept_tables(ctx.matched_concepts)
+    tables: set[str] = set()
+    for name in query_tables:
+        lowered = str(name).lower()
+        if "." not in lowered:
+            tables.update(table for table in concept_tables if table.rsplit(".", 1)[-1] == lowered)
+        else:
+            tables.add(lowered)
+    return _scoped_concepts(ctx.matched_concepts, tables)

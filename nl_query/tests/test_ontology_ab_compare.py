@@ -113,9 +113,10 @@ metrics:
 
 # Matches the concept via the "absence rate" synonym.
 CONCEPT_QUESTION = "What is the average absence rate by school in 2023-2024?"
-# Matches via the "absenteeism" synonym — a second concept question so a
-# same-SQL/different-match fixture entry stays internally coherent.
-ABSENTEEISM_QUESTION = "What is the absenteeism by school in 2023-2024?"
+# Matches the concept via the "absenteeism" + "rate" tokens — a second
+# concept question (two distinct token hits) so a same-SQL/different-match
+# fixture entry stays internally coherent under the tightened matching.
+ABSENTEEISM_QUESTION = "What is the average absenteeism rate by school in 2023-2024?"
 # Shares no FTS token with the concept — the packer signals fallback.
 FALLBACK_QUESTION = "Show average GPA by course in 2023-2024."
 
