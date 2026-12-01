@@ -9,7 +9,13 @@ Turns two eval.py trace JSONL files — the flag-off control arm and the
         the entry — a broken entry with "error" set is a non-completion),
         execution_hits, exact_hits, hop2_valid_hits, and the
         retries_to_valid distribution; the treatment arm adds
-        fallback_rate (entries with ontology_fallback True over total).
+        fallback_rate plus matched_entries/fallback_entries (from its
+        recorded ontology_fallback — a turn-failed entry counts in
+        neither).
+    strata                 per-entry matched/fallback flags for both
+        arms: the treatment's flag from its recorded ontology_fallback,
+        the baseline's from the replay's fresh pack_for_query context
+        (the baseline ran flag-off, so it carries no recorded flag).
     guard_catch            per-arm offline replay of validate_hop1_sql
         over each entry's final pred_sql with a fresh
         pack_for_query(entry["question"]) context from the bundle. For a
@@ -18,14 +24,17 @@ Turns two eval.py trace JSONL files — the flag-off control arm and the
         entries carry no matched concepts and the replay supplies the
         treatment's packed context. Rejection events count by violation
         kind, and repair_success marks a replay rejection whose entry
-        still scored an execution hit. The recorded guard_rejections are
+        still scored an execution hit. Counters are ALSO kept per
+        stratum (by_stratum.matched / by_stratum.fallback), so the
+        spec's "matched stratum of baseline traces" criterion has an
+        honest denominator. The recorded guard_rejections are
         never an input — the replay recomputes independently and the
         treatment side merely reports recorded_rejection_entries as an
         agreement note (the runtime rejected earlier attempts; the replay
         validates the final SQL). In fallback mode the runtime guard
         allowlisted the BM25-pruned tables the model actually saw, so the
-        replay reads the trace's recorded pruned_tables the same way — no
-        BM25 ever re-runs here.
+        replay reads the trace's recorded pruned_tables the same way —
+        no BM25 ever re-runs here.
     post_tool_replay       re-executes each arm's final pred_sql against
         the warehouse opened read-only and runs validate_result_rows over
         the result rows, counting breaches by kind. A SQL that fails to
@@ -120,15 +129,69 @@ def arm_metrics(entries: list[dict], *, is_treatment: bool) -> dict:
         # the fallback rate is a treatment-only metric.
         fallbacks = sum(1 for entry in entries if entry.get("ontology_fallback") is True)
         metrics["fallback_rate"] = fallbacks / len(entries) if entries else 0.0
+        # Recorded stratum entry counts (final-review I1): a turn-failed
+        # entry carries no recorded flag, so it counts in neither — its
+        # replay-derived flag still shows up in report["strata"].
+        metrics["matched_entries"] = sum(
+            1 for entry in entries if entry.get("ontology_fallback") is False
+        )
+        metrics["fallback_entries"] = fallbacks
     return metrics
+
+
+# ── Strata (final-review I1) ────────────────────────────────────────────
+
+
+def _entry_stratum(entry: dict, ctx: PackedContext) -> str:
+    """'matched' or 'fallback' — one entry's ontology stratum.
+
+    The treatment arm records its runtime stratum (ontology_fallback),
+    so the recorded flag decides; the baseline ran flag-off and carries
+    no key, so the replay's freshly packed context decides — the same
+    context the guard replay validates against.
+    """
+    if "ontology_fallback" in entry:
+        return "fallback" if entry["ontology_fallback"] else "matched"
+    return "fallback" if ctx.fallback else "matched"
+
+
+def question_strata(
+    entries: list[dict],
+    pack_for_query: Callable[..., PackedContext],
+) -> dict[str, str]:
+    """Per-question matched/fallback flags for one arm's entries.
+
+    Every entry is flagged — including turn-failed entries with no
+    pred_sql — so the spec's 'matched stratum of baseline traces'
+    criterion has an honest denominator.
+    """
+    strata: dict[str, str] = {}
+    for entry in entries:
+        ctx = pack_for_query(entry["question"])
+        strata[entry["id"]] = _entry_stratum(entry, ctx)
+    return strata
 
 
 # ── Offline guard replay ───────────────────────────────────────────────
 
 
+def _new_stratum_counters() -> dict:
+    """One stratum's guard-catch counters (final-review I1)."""
+    return {"replayed": 0, "rejected": 0, "by_kind": Counter(), "repair_success": 0}
+
+
+def _freeze_stratum_counters(bucket: dict) -> dict:
+    return {
+        "replayed": bucket["replayed"],
+        "rejected": bucket["rejected"],
+        "by_kind": dict(sorted(bucket["by_kind"].items())),
+        "repair_success": bucket["repair_success"],
+    }
+
+
 def replay_guard(
     entries: list[dict],
-    pack_for_query: Callable[[str], PackedContext],
+    pack_for_query: Callable[..., PackedContext],
 ) -> dict:
     """Replay validate_hop1_sql over each entry's final pred_sql, per arm.
 
@@ -138,8 +201,13 @@ def replay_guard(
     BM25-pruned tables the model actually saw, so the replay passes the
     trace's recorded pruned_tables as extra_allowed_tables exactly the
     same way; no BM25 logic ever runs in this module.
+
+    Counters are kept per stratum as well (final-review I1): the
+    matched-stratum buckets are the spec's guard-catch denominator, and
+    the fallback buckets show the allowlisted re-hearings separately.
     """
     by_kind: Counter[str] = Counter()
+    by_stratum = {"matched": _new_stratum_counters(), "fallback": _new_stratum_counters()}
     replayed = rejected = repair_success = 0
     for entry in entries:
         sql = entry.get("pred_sql")
@@ -148,26 +216,34 @@ def replay_guard(
         ctx = pack_for_query(entry["question"])
         extras = list(entry["pruned_tables"]) if ctx.fallback and "pruned_tables" in entry else None
         result = validate_hop1_sql(sql, ctx, extra_allowed_tables=extras)
+        stratum_bucket = by_stratum[_entry_stratum(entry, ctx)]
         replayed += 1
+        stratum_bucket["replayed"] += 1
         if not result.is_valid:
             rejected += 1
+            stratum_bucket["rejected"] += 1
             for violation in result.violations:
                 by_kind[violation.kind] += 1
+                stratum_bucket["by_kind"][violation.kind] += 1
             # A rejection of the final SQL whose run still scored an
             # execution hit: the guard flagged it, the answer held anyway.
             if entry.get("execution_match") is True:
                 repair_success += 1
+                stratum_bucket["repair_success"] += 1
     return {
         "replayed": replayed,
         "rejected": rejected,
         "by_kind": dict(sorted(by_kind.items())),
         "repair_success": repair_success,
+        "by_stratum": {
+            stratum: _freeze_stratum_counters(bucket) for stratum, bucket in by_stratum.items()
+        },
     }
 
 
 def replay_post_tool(
     entries: list[dict],
-    pack_for_query: Callable[[str], PackedContext],
+    pack_for_query: Callable[..., PackedContext],
     conn: duckdb.DuckDBPyConnection,
 ) -> dict:
     """Re-execute each entry's final pred_sql read-only, then guard the rows.
@@ -271,6 +347,14 @@ def compare_runs(
         1 for entry in treatment if entry.get("guard_rejections")
     )
 
+    # Per-entry stratum flags (final-review I1): the treatment's from its
+    # recorded ontology_fallback, the baseline's from the replay's fresh
+    # pack_for_query — the same context the guard replay validates against.
+    strata = {
+        arm: question_strata(entries, pack.pack_for_query)
+        for arm, entries in (("baseline", baseline), ("treatment", treatment))
+    }
+
     conn = duckdb.connect(str(warehouse_path), read_only=True)
     try:
         post_tool_replay = {
@@ -285,6 +369,7 @@ def compare_runs(
         "treatment": arm_metrics(treatment, is_treatment=True),
         "guard_catch": guard_catch,
         "post_tool_replay": post_tool_replay,
+        "strata": strata,
         "flips": find_flips(baseline, treatment),
     }
 
@@ -330,10 +415,15 @@ def main() -> None:
     for arm in ("baseline", "treatment"):
         guard = report["guard_catch"][arm]
         post = report["post_tool_replay"][arm]
+        matched = guard["by_stratum"]["matched"]
         print(
             f"{arm} replay: guard rejected {guard['rejected']}/{guard['replayed']} {guard['by_kind']}, "
             f"post-tool breaches {post['breaches_by_kind']} "
             f"({post['not_executable']} not executable)"
+        )
+        print(
+            f"{arm} matched stratum: rejected {matched['rejected']}/{matched['replayed']} "
+            f"{matched['by_kind']}"
         )
     print(f"flips: {len(report['flips'])}")
 

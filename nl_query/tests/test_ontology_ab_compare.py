@@ -535,6 +535,60 @@ def test_guard_catch_treatment_recomputes_independently(ab_report):
     assert guard_catch["recorded_rejection_entries"] == 2
 
 
+# ── guard_catch by_stratum: matched vs fallback (final-review I1) ──────
+
+
+def test_guard_catch_separates_matched_and_fallback_strata(ab_report):
+    """Per-stratum counters make the spec's 'matched stratum of baseline
+    traces' criterion evaluable: q2's missing filter and q4's
+    hallucinated table are matched-stratum catches, while the fallback
+    entry q6 replays against its recorded pruned-table allowlist and
+    catches nothing."""
+    baseline = ab_report["guard_catch"]["baseline"]
+    assert baseline["by_stratum"]["matched"] == {
+        "replayed": 4,
+        "rejected": 2,
+        "by_kind": {"missing_required_filter": 1, "unauthorized_table": 1},
+        "repair_success": 1,
+    }
+    assert baseline["by_stratum"]["fallback"] == {
+        "replayed": 1,
+        "rejected": 0,
+        "by_kind": {},
+        "repair_success": 0,
+    }
+
+    treatment = ab_report["guard_catch"]["treatment"]
+    assert treatment["by_stratum"]["matched"]["replayed"] == 4
+    assert treatment["by_stratum"]["matched"]["rejected"] == 0
+    assert treatment["by_stratum"]["fallback"]["replayed"] == 1
+    assert treatment["by_stratum"]["fallback"]["rejected"] == 0
+
+
+def test_report_carries_per_entry_stratum_flags(ab_report):
+    """report['strata'] flags every entry per arm: the treatment's flag
+    comes from its recorded ontology_fallback, the baseline's (flag-off,
+    no recorded key) from the replay's fresh pack_for_query context."""
+    strata = ab_report["strata"]
+    assert strata["baseline"]["q6"] == "fallback"
+    for question_id in ("q1", "q2", "q3", "q4", "q5"):
+        assert strata["baseline"][question_id] == "matched", question_id
+    assert strata["treatment"]["q6"] == "fallback"
+    for question_id in ("q1", "q2", "q3", "q4", "q5"):
+        assert strata["treatment"][question_id] == "matched", question_id
+
+
+def test_treatment_metrics_count_stratum_entries(ab_report):
+    """The treatment arm counts its recorded strata (turn-failed entries
+    carry no recorded flag, so q3 counts in neither)."""
+    treatment = ab_report["treatment"]
+    assert treatment["matched_entries"] == 4
+    assert treatment["fallback_entries"] == 1
+    # Baseline ran flag-off: no recorded stratum, no such keys.
+    assert "matched_entries" not in ab_report["baseline"]
+    assert "fallback_entries" not in ab_report["baseline"]
+
+
 # ── post_tool_replay: read-only re-execution + result guard ─────────────
 
 
