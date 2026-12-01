@@ -57,6 +57,11 @@ dependencies = [
     "requests>=2.33.0",
     "tqdm>=4.65.0",
 
+    # NL query layer (ontology guardrails): DuckDB-dialect SQL AST
+    # parsing for the pre-tool guard (nl_query/ontology_guards.py).
+    # Previously transitive; declared explicit for the guard's contract.
+    "sqlglot>=29",
+
     # Security
     "cryptography>=48.0.1",
     # Constrain transitive urllib3 (via requests/dbt) to fix GHSA-qccp-gfcp-xxvc,
