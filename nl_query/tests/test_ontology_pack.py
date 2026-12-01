@@ -6,8 +6,10 @@ ontology-guardrails task (Python port of source-spec §6.1 ontology_pruner.rs):
   - FTS5 concept matching via a synonym question, packing the §4.4 block:
     [METRICS] (SQL: + REQUIRED FILTER: lines, k note) / [TABLES]
     (alias + inline anchors) / [JOINS] / [RULES] (k footer)
-  - a school mention activates the school dim and its join edge;
-    without it the pack stays single-table
+  - a school mention activates the bundle-resolved school dim and its join
+    edge (the reference-pinned singular name for Rust parity, the
+    dim_school prefix for the certified plural, nothing for a bundle
+    without one); without a school mention the pack stays single-table
   - budget stops: every pass stays inside its token budget, so
     estimated_tokens <= 750, and concept-mentioned columns survive
     column pruning when the budget cuts the tail
@@ -38,6 +40,7 @@ from ontology_pack import (
     OntologyPack,
     build_fts5_or_query,
     mentions_school,
+    resolve_school_dim,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +56,8 @@ CHRONIC_IDS = {
     "metric.cde_chronic_absenteeism",
     "metric.chronic_absenteeism_student_level",
 }
+CERTIFIED_DIM_SCHOOLS = "main_core.dim_schools"
+CERTIFIED_SCHOOL_JOIN = "mart.cds_code = sch.cds_code"
 
 TOKEN_BUDGET_TOTAL = BUDGET_CONCEPTS + BUDGET_JOINS + BUDGET_COLUMNS + BUDGET_FOOTER
 
@@ -268,6 +273,24 @@ def test_mentions_school():
     assert mentions_school("") is False
 
 
+def test_resolve_school_dim_prefers_pinned_then_prefix():
+    """The school dim resolves from the bundle's tables, never a phantom.
+
+    (a) Rust parity: the reference-pinned main_core.dim_school wins when
+        the bundle curates it (even alongside a plural sibling).
+    (b) prefix tolerance: the certified main_core.dim_schools resolves.
+    (c) a bundle with no dim_school* table activates nothing.
+    """
+    assert resolve_school_dim({"main_core.dim_school", FACT_TABLE}) == ["main_core.dim_school"]
+    assert resolve_school_dim({"main_core.dim_schools", FACT_TABLE}) == ["main_core.dim_schools"]
+    assert resolve_school_dim({"main_core.dim_school", "main_core.dim_schools"}) == [
+        "main_core.dim_school"
+    ]
+    assert resolve_school_dim({"dim_schools", FACT_TABLE}) == ["dim_schools"]
+    assert resolve_school_dim({FACT_TABLE, "main_core.districts"}) == []
+    assert resolve_school_dim(set()) == []
+
+
 # ── Constructor contract ───────────────────────────────────────────────
 
 
@@ -289,7 +312,12 @@ def test_corrupt_db_raises_databaseerror(tmp_path):
 
 
 def test_synonym_question_packs_full_block(tmp_path):
-    """A synonym question matches the concept and packs the full §4.4 block."""
+    """A synonym question matches the concept and packs the full §4.4 block.
+
+    The fixture curates the reference-pinned main_core.dim_school, so this
+    also pins Rust parity: a bundle with the singular name still activates
+    it and its join edge on a school mention.
+    """
     pack = OntologyPack(_compile_text(tmp_path, FIXTURE_YAML))
 
     ctx = pack.pack_for_query("chronic attendance rate by school")
@@ -356,6 +384,18 @@ def test_no_school_mention_packs_single_table(tmp_path):
     assert SCHOOL_TABLE not in ctx.prompt_block
 
 
+def test_school_mention_without_dim_activates_nothing(tmp_path):
+    """A school question on a bundle with no dim_school* table adds no phantom."""
+    pack = OntologyPack(_compile_text(tmp_path, _wide_fixture_yaml(), "wide"))
+
+    ctx = pack.pack_for_query("chronic attendance rate by school")
+
+    assert ctx.fallback is False
+    assert {c["table_name"] for c in ctx.columns} == {FACT_TABLE}
+    assert ctx.joins == []
+    assert "[JOINS]" not in ctx.prompt_block
+
+
 def test_column_budget_stops_after_priority_columns(tmp_path):
     """Pass 3 stops at BUDGET_COLUMNS: concept columns survive, the tail is cut."""
     pack = OntologyPack(_compile_text(tmp_path, _wide_fixture_yaml(), "wide"))
@@ -401,4 +441,13 @@ def test_certified_yaml_bundle_answers_chronic_absenteeism(tmp_path):
     assert len(ctx.matched_concepts) <= MAX_CONCEPTS
     assert "k>=5" in ctx.prompt_block
     assert "Suppress groups with COUNT(DISTINCT student_id_hash) < 5." in ctx.prompt_block
+
+    # The school dim resolves from the bundle: the certified bundle curates
+    # main_core.dim_schools (not the reference's pinned singular name), so
+    # a school question packs its columns and the mart <-> dim_schools join
+    # edge instead of silently losing them to a phantom table.
+    assert CERTIFIED_DIM_SCHOOLS in {c["table_name"] for c in ctx.columns}
+    assert any(j["join_sql"] == CERTIFIED_SCHOOL_JOIN for j in ctx.joins)
+    assert f"- {CERTIFIED_SCHOOL_JOIN}" in ctx.prompt_block
+    assert f"- {CERTIFIED_DIM_SCHOOLS} (sch):" in ctx.prompt_block
     assert ctx.estimated_tokens <= TOKEN_BUDGET_TOTAL

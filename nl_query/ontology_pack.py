@@ -10,8 +10,8 @@ source spec §6.1):
      concepts_fts (porter unicode61), best bm25() first, capped at
      MAX_CONCEPTS
   2. Joins     (<= 100 tokens) — exact join edges whose endpoints are both
-     in the active table set (required tables + the school dim when the
-     question mentions a school)
+     in the active table set (required tables + the bundle-resolved
+     school dim when the question mentions a school)
   3. Columns   (<= 370 tokens) — active-table columns prioritized by
      concept-SQL mention > role key > dim/flag > rest, select_ok enforced
      (key columns are packed for join context but never rendered)
@@ -65,8 +65,13 @@ MAX_CONCEPTS = 3
 MAX_ANCHORS_PER_COL = 8
 
 # School dimension activated when the question mentions a school-ish word.
-# Pinned to the reference pruner's table name.
+# The dim resolves from the bundle at open time (see resolve_school_dim):
+# prefer the reference-pinned name (Rust parity for bundles that curate
+# it), then any table whose unqualified name starts with dim_school — the
+# certified bundle curates main_core.dim_schools. A bundle with no school
+# dim activates nothing (no phantom tables).
 SCHOOL_DIM_TABLE = "main_core.dim_school"
+SCHOOL_DIM_PREFIX = "dim_school"
 SCHOOL_KEYWORDS = ("school", "campus", "site", "elementary", "middle", "high")
 
 
@@ -123,6 +128,22 @@ def mentions_school(question: str) -> bool:
     """True when the question mentions a school-level keyword (§6.1)."""
     q = question.lower()
     return any(keyword in q for keyword in SCHOOL_KEYWORDS)
+
+
+def resolve_school_dim(tables: set[str]) -> list[str]:
+    """Resolve the school-dim table(s) to activate on a school mention.
+
+    Preference order (deterministic): the reference-pinned name when the
+    bundle curates it (Rust parity), then any table whose unqualified name
+    starts with dim_school (e.g. the certified main_core.dim_schools),
+    sorted by name. A bundle without a school dim resolves to nothing — no
+    phantom table is ever activated.
+    """
+    if SCHOOL_DIM_TABLE in tables:
+        return [SCHOOL_DIM_TABLE]
+    return sorted(
+        table for table in tables if table.rsplit(".", 1)[-1].startswith(SCHOOL_DIM_PREFIX)
+    )
 
 
 def _json_list(raw: str | None) -> list[str]:
@@ -188,7 +209,12 @@ def _format_hop1_block(
 
 
 class OntologyPack:
-    """Read-only packer over a compiled ontology_bundle.db (Task 1 artifact)."""
+    """Read-only packer over a compiled ontology_bundle.db (Task 1 artifact).
+
+    The school dim is resolved from the bundle's tables at open time
+    (see resolve_school_dim), so a school mention activates the dim the
+    bundle actually curates.
+    """
 
     _CONCEPTS_SQL = """
         SELECT c.id, c.kind, c.label, c.sql_expr, c.required_tables_json,
@@ -225,6 +251,10 @@ class OntologyPack:
                 self._k_anonymity_min = int(k_raw)
             except ValueError:
                 self._k_anonymity_min = 5
+            bundle_tables = {
+                row[0] for row in conn.execute("SELECT DISTINCT table_name FROM columns")
+            }
+            self._school_dim_tables = resolve_school_dim(bundle_tables)
         except sqlite3.DatabaseError:
             conn.close()
             raise
@@ -260,7 +290,7 @@ class OntologyPack:
 
         active_tables = {table for c in concepts for table in c["required_tables"]}
         if mentions_school(question):
-            active_tables.add(SCHOOL_DIM_TABLE)
+            active_tables.update(self._school_dim_tables)
 
         joins, used_joins = self._select_joins(active_tables, BUDGET_JOINS)
         total_tokens += used_joins
