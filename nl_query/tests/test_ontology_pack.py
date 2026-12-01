@@ -1,0 +1,404 @@
+"""test_ontology_pack.py — Concept-first prompt packer (nl_query/ontology_pack.py).
+
+Covers the OntologyPack.pack_for_query() contract pinned by the
+ontology-guardrails task (Python port of source-spec §6.1 ontology_pruner.rs):
+
+  - FTS5 concept matching via a synonym question, packing the §4.4 block:
+    [METRICS] (SQL: + REQUIRED FILTER: lines, k note) / [TABLES]
+    (alias + inline anchors) / [JOINS] / [RULES] (k footer)
+  - a school mention activates the school dim and its join edge;
+    without it the pack stays single-table
+  - budget stops: every pass stays inside its token budget, so
+    estimated_tokens <= 750, and concept-mentioned columns survive
+    column pruning when the budget cuts the tail
+  - MAX_CONCEPTS caps pass 1 when a question matches too many concepts
+  - no concept match -> fallback=True with an empty prompt_block
+    (the BM25-DDL signal for the caller)
+  - constructor contract: FileNotFoundError on a missing db path,
+    sqlite3.DatabaseError on a corrupt bundle file
+  - the committed certification YAML (schema/ossie_cde_indicators.yaml)
+    compiles through Task 1's compile_bundle and answers a
+    chronic-absenteeism question with the certified concept (the YAML is
+    committed, so no warehouse and no skipif are needed)
+
+Fixture bundles are compiled into tmp_path; data/ is never touched.
+"""
+
+import importlib.util
+import sqlite3
+from pathlib import Path
+
+import pytest
+from ontology_pack import (
+    BUDGET_COLUMNS,
+    BUDGET_CONCEPTS,
+    BUDGET_FOOTER,
+    BUDGET_JOINS,
+    MAX_CONCEPTS,
+    OntologyPack,
+    build_fts5_or_query,
+    mentions_school,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+COMPILER_PATH = REPO_ROOT / "scripts" / "compile_ontology.py"
+CERTIFIED_YAML_PATH = REPO_ROOT / "schema" / "ossie_cde_indicators.yaml"
+
+BUNDLE_VERSION = "2026.12.01-pack-test"
+FACT_TABLE = "main_analytics.fact_attendance_summary"
+SCHOOL_TABLE = "main_core.dim_school"
+METRIC_ID = "metric.chronic_absenteeism_rate"
+JOIN_SQL = "att.school_code = sch.school_code"
+CHRONIC_IDS = {
+    "metric.cde_chronic_absenteeism",
+    "metric.chronic_absenteeism_student_level",
+}
+
+TOKEN_BUDGET_TOTAL = BUDGET_CONCEPTS + BUDGET_JOINS + BUDGET_COLUMNS + BUDGET_FOOTER
+
+FIXTURE_YAML = f"""\
+version: {BUNDLE_VERSION}
+
+datasets:
+  - name: {FACT_TABLE}
+    alias: att
+    grain: student_year
+    columns:
+      - name: student_id_hash
+        type: VARCHAR
+        role: key
+        pii: hashed
+        select_ok: false
+      - name: school_code
+        type: VARCHAR
+        role: dim
+        select_ok: true
+      - name: subgroup_code
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: [SED, EL, SWD, ALL]
+      - name: eligible_days
+        type: INT
+        role: measure
+        select_ok: true
+      - name: is_chronic_absent
+        type: BOOLEAN
+        role: flag
+        select_ok: true
+
+  - name: {SCHOOL_TABLE}
+    alias: sch
+    grain: school
+    columns:
+      - name: school_code
+        type: VARCHAR
+        role: key
+        select_ok: true
+      - name: school_name
+        type: VARCHAR
+        role: dim
+        select_ok: true
+      - name: grade_span
+        type: VARCHAR
+        role: dim
+        select_ok: true
+
+metrics:
+  - id: {METRIC_ID}
+    label: Chronic Absenteeism Rate
+    sql_expr: "SUM(CASE WHEN is_chronic_absent THEN 1 ELSE 0 END) * 1.0 / NULLIF(COUNT(DISTINCT student_id_hash), 0)"
+    synonyms:
+      - chronic
+      - chronically absent
+      - attendance rate
+    required_tables:
+      - {FACT_TABLE}
+    required_filters:
+      - "eligible_days >= 31"
+    unit: rate_0_1
+    requires_k_suppression: true
+
+relationships:
+  - left: {FACT_TABLE}
+    right: {SCHOOL_TABLE}
+    sql: "{JOIN_SQL}"
+    cardinality: many_to_one
+"""
+
+WIDE_FILLER_COUNT = 40
+
+
+def _wide_fixture_yaml() -> str:
+    """One concept + a 40-column filler table: enough to blow BUDGET_COLUMNS."""
+    fillers = "\n".join(
+        f"      - name: filler_dim_col_{i:02d}\n"
+        f"        type: VARCHAR\n"
+        f"        role: dim\n"
+        f"        select_ok: true\n"
+        f"        anchors: [A, B, C]"
+        for i in range(WIDE_FILLER_COUNT)
+    )
+    return f"""\
+version: wide-{BUNDLE_VERSION}
+
+datasets:
+  - name: {FACT_TABLE}
+    alias: att
+    grain: student_year
+    columns:
+      - name: student_id_hash
+        type: VARCHAR
+        role: key
+        pii: hashed
+        select_ok: false
+      - name: eligible_days
+        type: INT
+        role: measure
+        select_ok: true
+      - name: is_chronic_absent
+        type: BOOLEAN
+        role: flag
+        select_ok: true
+{fillers}
+
+metrics:
+  - id: {METRIC_ID}
+    label: Chronic Absenteeism Rate
+    sql_expr: "COUNT(CASE WHEN is_chronic_absent THEN 1 ELSE 0 END)"
+    synonyms:
+      - chronic attendance rate
+    required_tables:
+      - {FACT_TABLE}
+    required_filters:
+      - "eligible_days >= 31"
+    unit: count
+"""
+
+
+def _multi_concept_yaml() -> str:
+    """Four concepts sharing one synonym: a question matching all of them."""
+    metrics = "\n\n".join(
+        f"  - id: metric.indicator_{i}\n"
+        f"    label: Packed Indicator {i}\n"
+        f'    sql_expr: "COUNT(*) + {i}"\n'
+        f"    synonyms:\n"
+        f"      - indicator\n"
+        f"    required_tables:\n"
+        f"      - {FACT_TABLE}\n"
+        f"    unit: count\n"
+        for i in range(4)
+    )
+    return f"""\
+version: multi-{BUNDLE_VERSION}
+
+datasets:
+  - name: {FACT_TABLE}
+    alias: att
+    grain: student_year
+    columns:
+      - name: student_id_hash
+        type: VARCHAR
+        role: key
+        pii: hashed
+        select_ok: false
+      - name: eligible_days
+        type: INT
+        role: measure
+        select_ok: true
+
+metrics:
+{metrics}
+"""
+
+
+def _load_compiler():
+    """Import scripts/compile_ontology.py by path (it is not a package member)."""
+    spec = importlib.util.spec_from_file_location("compile_ontology", COMPILER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _compile_text(tmp_path: Path, yaml_text: str, stem: str = "fixture") -> str:
+    """Write yaml_text and compile it into a bundle db under tmp_path."""
+    compiler = _load_compiler()
+    yaml_path = tmp_path / f"{stem}.yaml"
+    yaml_path.write_text(yaml_text, encoding="utf-8")
+    db_out = tmp_path / f"{stem}.db"
+    compiler.compile_bundle(yaml_path, tmp_path / f"{stem}.json", db_out, version=BUNDLE_VERSION)
+    return str(db_out)
+
+
+def _compile_certified(tmp_path: Path) -> str:
+    """Compile the committed certification YAML into a bundle db under tmp_path."""
+    compiler = _load_compiler()
+    db_out = tmp_path / "certified.db"
+    compiler.compile_bundle(CERTIFIED_YAML_PATH, tmp_path / "certified.json", db_out)
+    return str(db_out)
+
+
+# ── Helpers ────────────────────────────────────────────────────────────
+
+
+def test_budget_constants_pinned():
+    """The four pass budgets sum to the 750-token hop-1 contract."""
+    assert (BUDGET_CONCEPTS, BUDGET_JOINS, BUDGET_COLUMNS, BUDGET_FOOTER) == (220, 100, 370, 60)
+    assert MAX_CONCEPTS == 3
+    assert TOKEN_BUDGET_TOTAL == 750
+
+
+def test_build_fts5_or_query():
+    """The FTS query is quoted alnum/_ tokens (len >= 2) joined with " OR "."""
+    assert build_fts5_or_query("Chronic-Attendance RATE, by school!") == (
+        '"chronic" OR "attendance" OR "rate" OR "by" OR "school"'
+    )
+    assert build_fts5_or_query("student_id_hash") == '"student_id_hash"'
+    assert build_fts5_or_query("a I?") is None
+    assert build_fts5_or_query("") is None
+
+
+def test_mentions_school():
+    """School-ish keywords flip the school dim on; plain words do not."""
+    assert mentions_school("chronic rate by school") is True
+    assert mentions_school("CAMPUS enrollment") is True
+    assert mentions_school("elementary site breakdown") is True
+    assert mentions_school("middle and high comparisons") is True
+    assert mentions_school("district attendance by grade") is False
+    assert mentions_school("") is False
+
+
+# ── Constructor contract ───────────────────────────────────────────────
+
+
+def test_missing_db_path_raises_filenotfound(tmp_path):
+    """Constructor fails fast with a clear message when the bundle is absent."""
+    with pytest.raises(FileNotFoundError, match="ontology bundle not found"):
+        OntologyPack(str(tmp_path / "missing.db"))
+
+
+def test_corrupt_db_raises_databaseerror(tmp_path):
+    """A non-SQLite bundle file surfaces sqlite3.DatabaseError at construction."""
+    bad = tmp_path / "corrupt.db"
+    bad.write_bytes(b"not a sqlite database, just bytes" * 8)
+    with pytest.raises(sqlite3.DatabaseError):
+        OntologyPack(str(bad))
+
+
+# ── pack_for_query ─────────────────────────────────────────────────────
+
+
+def test_synonym_question_packs_full_block(tmp_path):
+    """A synonym question matches the concept and packs the full §4.4 block."""
+    pack = OntologyPack(_compile_text(tmp_path, FIXTURE_YAML))
+
+    ctx = pack.pack_for_query("chronic attendance rate by school")
+
+    assert ctx.fallback is False
+    assert ctx.bundle_version == BUNDLE_VERSION
+    assert ctx.k_anonymity_min == 5
+    assert [c["id"] for c in ctx.matched_concepts] == [METRIC_ID]
+
+    # Pass 2: the school mention activates the dim table and its join edge.
+    assert [j["join_sql"] for j in ctx.joins] == [JOIN_SQL]
+    assert {c["table_name"] for c in ctx.columns} == {FACT_TABLE, SCHOOL_TABLE}
+
+    block = ctx.prompt_block
+    assert block.startswith("[METRICS]\n- Chronic Absenteeism Rate (unit: rate_0_1, k>=5):")
+    assert "[METRICS]" in block
+    assert "  SQL: SUM(CASE WHEN is_chronic_absent THEN 1 ELSE 0 END)" in block
+    assert "  REQUIRED FILTER: eligible_days >= 31" in block
+    assert "[TABLES]" in block
+    assert f"- {FACT_TABLE} (att):" in block
+    assert f"- {SCHOOL_TABLE} (sch):" in block
+    assert "subgroup_code (VARCHAR; values: 'SED','EL','SWD','ALL')" in block
+    assert "[JOINS]" in block
+    assert f"- {JOIN_SQL}" in block
+    assert "[RULES]" in block
+    assert "Suppress groups with COUNT(DISTINCT student_id_hash) < 5." in block
+
+    # select_ok is enforced in the rendered tables: the hashed key is packed
+    # (it is a join-relevant key column) but never printed.
+    assert any(c["col_name"] == "student_id_hash" for c in ctx.columns)
+    tables_section = block.split("[TABLES]", 1)[1].split("[JOINS]", 1)[0]
+    assert "student_id_hash (" not in tables_section
+
+    assert 0 < ctx.estimated_tokens <= TOKEN_BUDGET_TOTAL == 750
+
+
+def test_unrelated_question_signals_fallback(tmp_path):
+    """No concept match -> fallback=True, empty prompt_block, zero tokens."""
+    pack = OntologyPack(_compile_text(tmp_path, FIXTURE_YAML))
+
+    ctx = pack.pack_for_query("what is the capital of france")
+
+    assert ctx.fallback is True
+    assert ctx.prompt_block == ""
+    assert ctx.matched_concepts == []
+    assert ctx.joins == []
+    assert ctx.columns == []
+    assert ctx.estimated_tokens == 0
+    assert ctx.bundle_version == BUNDLE_VERSION
+    assert ctx.k_anonymity_min == 5
+
+
+def test_no_school_mention_packs_single_table(tmp_path):
+    """Without a school keyword the pack keeps the single required table."""
+    pack = OntologyPack(_compile_text(tmp_path, FIXTURE_YAML))
+
+    ctx = pack.pack_for_query("chronic attendance rate by district")
+
+    assert ctx.fallback is False
+    assert [c["id"] for c in ctx.matched_concepts] == [METRIC_ID]
+    assert ctx.joins == []
+    assert {c["table_name"] for c in ctx.columns} == {FACT_TABLE}
+    assert "[JOINS]" not in ctx.prompt_block
+    assert SCHOOL_TABLE not in ctx.prompt_block
+
+
+def test_column_budget_stops_after_priority_columns(tmp_path):
+    """Pass 3 stops at BUDGET_COLUMNS: concept columns survive, the tail is cut."""
+    pack = OntologyPack(_compile_text(tmp_path, _wide_fixture_yaml(), "wide"))
+
+    ctx = pack.pack_for_query("chronic attendance rate")
+
+    names = [c["col_name"] for c in ctx.columns]
+    # Concept-SQL mention (priority 0) beats role key (priority 1) and the
+    # filler dims (priority 2): the concept columns come first.
+    assert set(names[:3]) == {"eligible_days", "is_chronic_absent", "student_id_hash"}
+    assert "filler_dim_col_23" in names
+    assert "filler_dim_col_24" not in names
+    assert "filler_dim_col_39" not in names
+    assert sum(c["token_est"] for c in ctx.columns) <= BUDGET_COLUMNS
+    assert ctx.estimated_tokens <= TOKEN_BUDGET_TOTAL
+
+
+def test_max_concepts_cap(tmp_path):
+    """Pass 1 never packs more than MAX_CONCEPTS concepts, whatever matches."""
+    pack = OntologyPack(_compile_text(tmp_path, _multi_concept_yaml(), "multi"))
+
+    ctx = pack.pack_for_query("indicator")
+
+    assert ctx.fallback is False
+    assert len(ctx.matched_concepts) == MAX_CONCEPTS
+    assert len({c["id"] for c in ctx.matched_concepts}) == MAX_CONCEPTS
+
+
+# ── Real certification bundle (Task 2 YAML) ─────────────────────────────
+
+
+def test_certified_yaml_bundle_answers_chronic_absenteeism(tmp_path):
+    """The committed certification YAML packs a chronic-absenteeism answer."""
+    pack = OntologyPack(_compile_certified(tmp_path))
+
+    ctx = pack.pack_for_query("chronic absenteeism rate by school")
+
+    assert ctx.fallback is False
+    assert ctx.bundle_version == "2026.12.01-ossie-cde"
+    assert ctx.k_anonymity_min == 5
+    matched_ids = {c["id"] for c in ctx.matched_concepts}
+    assert matched_ids & CHRONIC_IDS
+    assert len(ctx.matched_concepts) <= MAX_CONCEPTS
+    assert "k>=5" in ctx.prompt_block
+    assert "Suppress groups with COUNT(DISTINCT student_id_hash) < 5." in ctx.prompt_block
+    assert ctx.estimated_tokens <= TOKEN_BUDGET_TOTAL
