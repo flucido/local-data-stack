@@ -1,0 +1,896 @@
+{
+  "bundle_version": "2026.12.01-ossie-cde",
+  "source_sha256": "24e2ed6becf59d0954b1f8718326fab9fbdd7ccdb2f66ebb1e16b951ea63beb9",
+  "compiled_at_utc": "2026-12-01T23:01:15.705017+00:00",
+  "global_rules": {
+    "k_anonymity_min": 5,
+    "blocked_schemas": [
+      "main_privacy_sensitive"
+    ]
+  },
+  "concepts": [
+    {
+      "id": "metric.cde_chronic_absenteeism",
+      "kind": "metric",
+      "label": "Chronic Absenteeism Rate (CDE Dashboard)",
+      "synonyms": [
+        "chronic absenteeism",
+        "chronic absence",
+        "chronic absenteeism rate",
+        "chronically absent",
+        "attendance rate"
+      ],
+      "sql_expr": "AVG(ca_chronic_absent_rate_pct)",
+      "required_tables": [
+        "main_analytics.mart_cde_school_accountability"
+      ],
+      "required_filters": [],
+      "unit": "pct_0_100",
+      "requires_k_suppression": false,
+      "genui_archetypes": [
+        "KPIGrid",
+        "CategoryBarChart",
+        "TimeSeriesChart"
+      ],
+      "token_est": 27
+    },
+    {
+      "id": "metric.cde_suspension",
+      "kind": "metric",
+      "label": "Suspension Rate (CDE Dashboard)",
+      "synonyms": [
+        "suspension rate",
+        "suspension",
+        "students suspended",
+        "out-of-school suspension",
+        "OSS rate",
+        "discipline rate"
+      ],
+      "sql_expr": "AVG(su_suspension_rate_pct)",
+      "required_tables": [
+        "main_analytics.mart_cde_school_accountability"
+      ],
+      "required_filters": [],
+      "unit": "pct_0_100",
+      "requires_k_suppression": false,
+      "genui_archetypes": [
+        "KPIGrid",
+        "CategoryBarChart",
+        "TimeSeriesChart"
+      ],
+      "token_est": 24
+    },
+    {
+      "id": "metric.cde_ela",
+      "kind": "metric",
+      "label": "ELA Distance from Standard (CDE Dashboard)",
+      "synonyms": [
+        "ELA",
+        "English Language Arts",
+        "Distance from Standard",
+        "DFS",
+        "ELA status",
+        "SBAC ELA",
+        "CAASPP ELA"
+      ],
+      "sql_expr": "AVG(ela_currstatus)",
+      "required_tables": [
+        "main_analytics.mart_cde_school_accountability"
+      ],
+      "required_filters": [],
+      "unit": "score",
+      "requires_k_suppression": false,
+      "genui_archetypes": [
+        "KPIGrid",
+        "CategoryBarChart",
+        "TimeSeriesChart"
+      ],
+      "token_est": 23
+    },
+    {
+      "id": "metric.cde_elpi",
+      "kind": "metric",
+      "label": "English Learner Progress Indicator",
+      "synonyms": [
+        "ELPI",
+        "English Learner Progress",
+        "ELPAC progress",
+        "EL progress",
+        "ELPAC",
+        "english learners making progress"
+      ],
+      "sql_expr": "AVG(elpac_progressed_pct + elpac_maintained_pl4_pct)",
+      "required_tables": [
+        "main_analytics.mart_cde_school_accountability"
+      ],
+      "required_filters": [],
+      "unit": "pct_0_100",
+      "requires_k_suppression": false,
+      "genui_archetypes": [
+        "KPIGrid",
+        "CategoryBarChart",
+        "TimeSeriesChart"
+      ],
+      "token_est": 31
+    },
+    {
+      "id": "metric.chronic_absenteeism_student_level",
+      "kind": "metric",
+      "label": "Chronic Absenteeism (Student Level)",
+      "synonyms": [
+        "chronically absent students",
+        "chronic absence count",
+        "student chronic absenteeism",
+        "chronically absent count",
+        "absent 10 percent of days"
+      ],
+      "sql_expr": "COUNT(DISTINCT CASE WHEN days_absent * 1.0 / NULLIF(days_enrolled, 0) >= 0.10 THEN student_id_hash END)",
+      "required_tables": [
+        "main_core.fact_attendance"
+      ],
+      "required_filters": [
+        "days_enrolled >= 31"
+      ],
+      "unit": "count",
+      "requires_k_suppression": true,
+      "genui_archetypes": [
+        "KPIGrid",
+        "CategoryBarChart",
+        "DataTable"
+      ],
+      "token_est": 54
+    },
+    {
+      "id": "metric.discipline_incidents_student_level",
+      "kind": "metric",
+      "label": "Discipline Incidents (Student Level)",
+      "synonyms": [
+        "discipline incidents",
+        "suspension incidents",
+        "discipline events",
+        "incident count",
+        "office discipline referrals"
+      ],
+      "sql_expr": "COUNT(DISTINCT incident_id)",
+      "required_tables": [
+        "main_core.fact_discipline"
+      ],
+      "required_filters": [
+        "suspension_flag = 1"
+      ],
+      "unit": "count",
+      "requires_k_suppression": true,
+      "genui_archetypes": [
+        "KPIGrid",
+        "CategoryBarChart",
+        "DataTable"
+      ],
+      "token_est": 34
+    }
+  ],
+  "tables": {
+    "main_analytics.mart_cde_school_accountability": {
+      "alias": "mart",
+      "grain": "school_year_reporting_category",
+      "columns": [
+        {
+          "name": "cds_code",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 6
+        },
+        {
+          "name": "academic_year",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "2020-21",
+            "2021-22",
+            "2022-23",
+            "2023-24",
+            "2024-25"
+          ],
+          "token_est": 23
+        },
+        {
+          "name": "reporting_category",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "TA",
+            "SE",
+            "SD",
+            "SS",
+            "RH",
+            "RB",
+            "RA",
+            "RW"
+          ],
+          "token_est": 21
+        },
+        {
+          "name": "reporting_category_label",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 10
+        },
+        {
+          "name": "aggregate_level",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "S"
+          ],
+          "token_est": 11
+        },
+        {
+          "name": "school_id",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 6
+        },
+        {
+          "name": "school_name",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "district_name",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "county_name",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "is_suppressed",
+          "type": "BOOLEAN",
+          "role": "flag",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "ca_eligible_enrollment",
+          "type": "INTEGER",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 9
+        },
+        {
+          "name": "ca_chronic_absent_count",
+          "type": "INTEGER",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 10
+        },
+        {
+          "name": "ca_chronic_absent_rate_pct",
+          "type": "DOUBLE",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 10
+        },
+        {
+          "name": "en_cumulative_enrollment",
+          "type": "INTEGER",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 10
+        },
+        {
+          "name": "su_total_suspensions",
+          "type": "INTEGER",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 9
+        },
+        {
+          "name": "su_unique_students_suspended",
+          "type": "INTEGER",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 11
+        },
+        {
+          "name": "su_suspension_rate_pct",
+          "type": "DOUBLE",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 9
+        },
+        {
+          "name": "ela_currdenom",
+          "type": "INTEGER",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "ela_currstatus",
+          "type": "DOUBLE",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "ela_status",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "1",
+            "2",
+            "3",
+            "4",
+            "5"
+          ],
+          "token_est": 14
+        },
+        {
+          "name": "elpac_progressed_pct",
+          "type": "DOUBLE",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 9
+        },
+        {
+          "name": "elpac_maintained_pl4_pct",
+          "type": "DOUBLE",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 10
+        },
+        {
+          "name": "elpac_declined_pct",
+          "type": "DOUBLE",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 8
+        }
+      ],
+      "token_est": 243
+    },
+    "main_core.fact_attendance": {
+      "alias": "att",
+      "grain": "student_year",
+      "columns": [
+        {
+          "name": "student_id_hash",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "hashed",
+          "select_ok": false,
+          "anchors": [],
+          "token_est": 8
+        },
+        {
+          "name": "school_id",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "SCH1",
+            "SCH2",
+            "SCH3",
+            "SCH4",
+            "SCH5",
+            "SCH6"
+          ],
+          "token_est": 19
+        },
+        {
+          "name": "academic_year",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "2021-2022",
+            "2022-2023",
+            "2023-2024",
+            "2024-2025"
+          ],
+          "token_est": 22
+        },
+        {
+          "name": "days_enrolled",
+          "type": "BIGINT",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "days_present",
+          "type": "HUGEINT",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "days_absent",
+          "type": "HUGEINT",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "days_excused",
+          "type": "HUGEINT",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "days_unexcused",
+          "type": "HUGEINT",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "attendance_rate",
+          "type": "DOUBLE",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "absence_rate",
+          "type": "DOUBLE",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        }
+      ],
+      "token_est": 100
+    },
+    "main_core.fact_discipline": {
+      "alias": "dis",
+      "grain": "incident",
+      "columns": [
+        {
+          "name": "student_id_hash",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "hashed",
+          "select_ok": false,
+          "anchors": [],
+          "token_est": 8
+        },
+        {
+          "name": "school_id",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "SCH1"
+          ],
+          "token_est": 10
+        },
+        {
+          "name": "incident_id",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "academic_year",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "2021-2022",
+            "2022-2023",
+            "2023-2024",
+            "2024-2025"
+          ],
+          "token_est": 22
+        },
+        {
+          "name": "incident_date",
+          "type": "DATE",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 6
+        },
+        {
+          "name": "incident_type",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "Substance",
+            "Vandalism",
+            "Bullying",
+            "Defiance",
+            "Weapon",
+            "Theft",
+            "Harassment",
+            "Fighting"
+          ],
+          "token_est": 32
+        },
+        {
+          "name": "severity",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "Minor",
+            "Moderate",
+            "Serious"
+          ],
+          "token_est": 16
+        },
+        {
+          "name": "resolution",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "Out-of-School Suspension",
+            "In-School Suspension",
+            "Community Service",
+            "Parent Conference",
+            "Restitution"
+          ],
+          "token_est": 36
+        },
+        {
+          "name": "suspension_days",
+          "type": "INTEGER",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 8
+        },
+        {
+          "name": "suspension_flag",
+          "type": "INTEGER",
+          "role": "flag",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "1",
+            "0"
+          ],
+          "token_est": 12
+        },
+        {
+          "name": "serious_incident_flag",
+          "type": "INTEGER",
+          "role": "flag",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "0",
+            "1"
+          ],
+          "token_est": 14
+        }
+      ],
+      "token_est": 173
+    },
+    "main_core.fact_academic_records": {
+      "alias": "aca",
+      "grain": "student_course_term",
+      "columns": [
+        {
+          "name": "academic_record_sk",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 8
+        },
+        {
+          "name": "student_id_hash",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "hashed",
+          "select_ok": false,
+          "anchors": [],
+          "token_est": 8
+        },
+        {
+          "name": "teacher_id_hash",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "hashed",
+          "select_ok": false,
+          "anchors": [],
+          "token_est": 8
+        },
+        {
+          "name": "school_id",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "SCH1",
+            "SCH2",
+            "SCH3",
+            "SCH4",
+            "SCH5",
+            "SCH6"
+          ],
+          "token_est": 19
+        },
+        {
+          "name": "course_id",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "CRS-MATH-101",
+            "CRS-ELA-101"
+          ],
+          "token_est": 16
+        },
+        {
+          "name": "section_id",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "SEC-1",
+            "SEC-2"
+          ],
+          "token_est": 13
+        },
+        {
+          "name": "term",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "Fall",
+            "Spring"
+          ],
+          "token_est": 11
+        },
+        {
+          "name": "school_year",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "2021-2022",
+            "2022-2023",
+            "2023-2024",
+            "2024-2025"
+          ],
+          "token_est": 22
+        },
+        {
+          "name": "grade",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "A",
+            "B",
+            "C",
+            "D"
+          ],
+          "token_est": 12
+        },
+        {
+          "name": "credit_earned",
+          "type": "DECIMAL(2,1)",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 8
+        },
+        {
+          "name": "gpa_points",
+          "type": "DECIMAL(2,1)",
+          "role": "measure",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 8
+        },
+        {
+          "name": "is_passing",
+          "type": "BOOLEAN",
+          "role": "flag",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 6
+        }
+      ],
+      "token_est": 134
+    },
+    "main_core.dim_schools": {
+      "alias": "sch",
+      "grain": "school",
+      "columns": [
+        {
+          "name": "school_id",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [
+            "SCH1",
+            "SCH2",
+            "SCH3",
+            "SCH4",
+            "SCH5",
+            "SCH6"
+          ],
+          "token_est": 19
+        },
+        {
+          "name": "school_name",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 7
+        },
+        {
+          "name": "cds_code",
+          "type": "VARCHAR",
+          "role": "key",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 6
+        },
+        {
+          "name": "cde_school_name",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 8
+        },
+        {
+          "name": "cde_district_name",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 8
+        },
+        {
+          "name": "cde_county",
+          "type": "VARCHAR",
+          "role": "dim",
+          "pii": "none",
+          "select_ok": true,
+          "anchors": [],
+          "token_est": 6
+        }
+      ],
+      "token_est": 63
+    }
+  },
+  "joins": [
+    {
+      "left": "main_analytics.mart_cde_school_accountability",
+      "right": "main_core.dim_schools",
+      "sql": "mart.cds_code = sch.cds_code",
+      "cardinality": "many_to_one",
+      "token_est": 9
+    },
+    {
+      "left": "main_core.fact_attendance",
+      "right": "main_core.dim_schools",
+      "sql": "att.school_id = sch.school_id",
+      "cardinality": "many_to_one",
+      "token_est": 9
+    },
+    {
+      "left": "main_core.fact_discipline",
+      "right": "main_core.dim_schools",
+      "sql": "dis.school_id = sch.school_id",
+      "cardinality": "many_to_one",
+      "token_est": 9
+    },
+    {
+      "left": "main_core.fact_academic_records",
+      "right": "main_core.dim_schools",
+      "sql": "aca.school_id = sch.school_id",
+      "cardinality": "many_to_one",
+      "token_est": 9
+    }
+  ]
+}
