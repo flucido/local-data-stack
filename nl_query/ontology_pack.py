@@ -37,7 +37,13 @@ The packed block follows the §4.4 shape:
 
 A question with no concept match returns fallback=True with an empty
 prompt_block — the caller substitutes the legacy BM25-pruned DDL in that
-case (no BM25 logic lives here).
+case (no BM25 logic lives here). Passing the caller's pruned table set
+(pruned_tables=...) loads the bundle's column rows for the bundle-covered
+tables among it into the fallback context (a deliberate divergence, final-
+review I3): the guard's restricted-column check then stays live for
+fallback questions over curated tables — the context never grows
+matched_concepts or a prompt block, and the matched path ignores the
+parameter entirely.
 
 FTS matching (final-review C1(b), a deliberate divergence from the
 Rust reference, which OR-matches every token): stopword glue drops out
@@ -333,13 +339,27 @@ class OntologyPack:
         row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row[0] if row else default
 
-    def pack_for_query(self, question: str) -> PackedContext:
+    def pack_for_query(
+        self,
+        question: str,
+        pruned_tables: list[str] | None = None,
+    ) -> PackedContext:
         """Pack the certified context block for one user question.
 
         The four passes run in budget order (concepts, joins, columns,
         footer); each pass stops at its own token budget. A question with
         no concept match returns fallback=True with an empty prompt_block —
         the caller then substitutes the BM25-pruned DDL.
+
+        pruned_tables (final-review I3): the BM25-pruned table names the
+        model actually saw. On a no-concept-match the fallback context
+        loads the bundle's column rows for the bundle-covered tables among
+        them — still fallback=True, empty matched_concepts, empty
+        prompt_block, zero estimated tokens — so the guard's
+        restricted-column check keeps firing in fallback mode. None (the
+        default) keeps the bare fallback context: without the pruned set
+        the packer cannot know what the model saw. The matched path
+        ignores pruned_tables (its active set comes from the concepts).
         """
         concepts, used_concepts = self._select_concepts(question, BUDGET_CONCEPTS)
         if not concepts:
@@ -348,7 +368,7 @@ class OntologyPack:
                 k_anonymity_min=self._k_anonymity_min,
                 matched_concepts=[],
                 joins=[],
-                columns=[],
+                columns=self._fallback_columns(pruned_tables),
                 prompt_block="",
                 estimated_tokens=0,
                 fallback=True,
@@ -386,6 +406,43 @@ class OntologyPack:
             estimated_tokens=total_tokens,
             fallback=False,
         )
+
+    @staticmethod
+    def _row_to_column(row: tuple) -> dict[str, Any]:
+        """One packed column dict from a bundle columns-row select."""
+        return {
+            "table_name": row[0],
+            "table_alias": row[1],
+            "col_name": row[2],
+            "col_type": row[3],
+            "role": row[4],
+            "pii": row[5],
+            "select_ok": bool(row[6]),
+            "anchors": _json_list(row[7]),
+            "token_est": max(1, row[8]),
+        }
+
+    def _fallback_columns(self, pruned_tables: list[str] | None) -> list[dict[str, Any]]:
+        """Bundle column rows for the bundle-covered tables in the pruned set.
+
+        Final-review I3: the guard's restricted-column check keys by bare
+        name off ctx.columns, so loading these rows keeps that check live
+        for a no-concept-match question — without growing
+        matched_concepts, the prompt block, or the token estimate. Bare
+        pruned names resolve by suffix, the same way the guard's
+        allowlist resolves bare table references.
+        """
+        if not pruned_tables:
+            return []
+        wanted = {str(name).lower() for name in pruned_tables}
+        suffixes = {name.rsplit(".", 1)[-1] for name in wanted}
+        columns: list[dict[str, Any]] = []
+        for row in self._conn.execute(self._COLUMNS_SQL):
+            table = row[0].lower()
+            if table not in wanted and table.rsplit(".", 1)[-1] not in suffixes:
+                continue
+            columns.append(self._row_to_column(row))
+        return columns
 
     def _select_concepts(self, question: str, budget: int) -> tuple[list[dict[str, Any]], int]:
         """Pass 1: FTS-match certified concepts, best bm25 first, in budget.
@@ -483,17 +540,7 @@ class OntologyPack:
         for row in self._conn.execute(self._COLUMNS_SQL):
             if row[0] not in active_tables:
                 continue
-            col = {
-                "table_name": row[0],
-                "table_alias": row[1],
-                "col_name": row[2],
-                "col_type": row[3],
-                "role": row[4],
-                "pii": row[5],
-                "select_ok": bool(row[6]),
-                "anchors": _json_list(row[7]),
-                "token_est": max(1, row[8]),
-            }
+            col = self._row_to_column(row)
             if col["col_name"] in concept_sql_blob:
                 priority = 0
             elif col["role"] == "key":

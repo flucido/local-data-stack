@@ -71,9 +71,6 @@ EXPECTED_UNITS = {
 # state is pinned explicitly so certification cannot pass vacuously.
 # Move a concept out of this set when the pipeline lands its data.
 KNOWN_UNPOPULATED_CONCEPT_IDS = {"metric.cde_ela", "metric.cde_elpi"}
-# Concepts whose sources are populated today: their SQL must produce an
-# actual metric value, not merely a row.
-POPULATED_CONCEPT_IDS = (MART_CONCEPT_IDS - KNOWN_UNPOPULATED_CONCEPT_IDS) | COMPANION_CONCEPT_IDS
 
 # The six archetypes registered in the desktop GenUI component registry.
 REGISTERED_ARCHETYPES = {

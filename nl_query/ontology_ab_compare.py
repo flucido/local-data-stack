@@ -34,10 +34,14 @@ Turns two eval.py trace JSONL files — the flag-off control arm and the
         validates the final SQL). In fallback mode the runtime guard
         allowlisted the BM25-pruned tables the model actually saw, so the
         replay reads the trace's recorded pruned_tables the same way —
-        no BM25 ever re-runs here.
+        and passes them to the packer so the fallback context carries
+        the bundle-covered tables' restricted columns (final-review I3).
+        No BM25 ever re-runs here.
     post_tool_replay       re-executes each arm's final pred_sql against
         the warehouse opened read-only and runs validate_result_rows over
-        the result rows, counting breaches by kind. A SQL that fails to
+        the result rows (scoped by the executed SQL's referenced tables,
+        the same query_tables the live guard used), counting breaches by
+        kind. A SQL that fails to
         execute — or an entry with no pred_sql because the turn never
         returned — contributes no post-tool verdict and records
         not_executable instead of crashing.
@@ -68,7 +72,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import duckdb
-from ontology_guards import validate_hop1_sql, validate_result_rows
+from ontology_guards import referenced_tables, validate_hop1_sql, validate_result_rows
 from ontology_pack import OntologyPack, PackedContext
 
 if TYPE_CHECKING:
@@ -167,7 +171,7 @@ def question_strata(
     """
     strata: dict[str, str] = {}
     for entry in entries:
-        ctx = pack_for_query(entry["question"])
+        ctx = pack_for_query(entry["question"], pruned_tables=entry.get("pruned_tables"))
         strata[entry["id"]] = _entry_stratum(entry, ctx)
     return strata
 
@@ -213,7 +217,7 @@ def replay_guard(
         sql = entry.get("pred_sql")
         if sql is None:
             continue  # the turn never returned — nothing to validate
-        ctx = pack_for_query(entry["question"])
+        ctx = pack_for_query(entry["question"], pruned_tables=entry.get("pruned_tables"))
         extras = list(entry["pruned_tables"]) if ctx.fallback and "pruned_tables" in entry else None
         result = validate_hop1_sql(sql, ctx, extra_allowed_tables=extras)
         stratum_bucket = by_stratum[_entry_stratum(entry, ctx)]
@@ -261,14 +265,17 @@ def replay_post_tool(
             not_executable += 1  # the turn never returned
             continue
         attempted += 1
-        ctx = pack_for_query(entry["question"])
+        ctx = pack_for_query(entry["question"], pruned_tables=entry.get("pruned_tables"))
         try:
             df: pd.DataFrame = conn.execute(sql).df()
         except Exception:
             not_executable += 1
             continue
         executed += 1
-        post = validate_result_rows(df, ctx)
+        # Runtime parity (final-review C1): the replay scopes the
+        # concept-driven row checks by the tables of the SQL it just
+        # executed, exactly the way the live guard scoped them.
+        post = validate_result_rows(df, ctx, query_tables=referenced_tables(sql))
         for violation in post.violations:
             by_kind[violation.kind] += 1
     return {

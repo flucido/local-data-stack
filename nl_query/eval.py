@@ -267,6 +267,14 @@ def run_eval(
             entry["execution_match"] = False
             entry["exact_match"] = False
             entry["generation_sec"] = round(time.time() - t0, 2)
+            # A guard-exhausted turn stashes its accumulated rejection
+            # record on the raised exception (model_inference.
+            # OntologyGuardExhausted carries guard_channel + the list):
+            # keep it in the trace entry so the final rejection class
+            # stays observable even though the turn never returned.
+            guard_channel = getattr(e, "guard_channel", None)
+            if guard_channel is not None:
+                entry[guard_channel] = list(getattr(e, "guard_rejections", []))
 
         entry["latency_sec"] = round(time.time() - t0, 2)
         result.per_question.append(entry)

@@ -24,6 +24,7 @@ The GGUF is a standalone merged model — the adapter is already baked in.
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -37,6 +38,24 @@ from prompts import build_prompt
 
 if TYPE_CHECKING:
     from ontology_pack import OntologyPack
+
+
+class OntologyGuardExhausted(ValueError):
+    """The final retry attempt was consumed by an ontology guard rejection.
+
+    Carries the accumulated rejection record (channel + list) so the eval
+    harness's exception path can copy it into the turn-failed trace entry
+    — the most interesting rejection class (what the guard kept
+    rejecting, and on which channel) stays observable even though the
+    turn never returned. channel is the turn-dict key the record belongs
+    under ("guard_rejections" pre-tool, "post_tool_violations" post-tool).
+    """
+
+    def __init__(self, message: str, *, channel: str, rejections: list[dict]) -> None:
+        super().__init__(message)
+        self.guard_channel = channel
+        self.guard_rejections = list(rejections)
+
 
 # ── Model configuration ────────────────────────────────────────────────
 
@@ -742,7 +761,11 @@ def generate_two_hop_turn(
         full_schema = _unified_schema_cache
 
     pruned_schema = select_top_k_tables(user_question, full_schema, k=k_tables)
-    packed = ontology_pack.pack_for_query(user_question) if ontology_pack is not None else None
+    packed = (
+        ontology_pack.pack_for_query(user_question, pruned_tables=list(pruned_schema))
+        if ontology_pack is not None
+        else None
+    )
     if packed is not None and not packed.fallback:
         # Treatment arm: the packer's certified block replaces the pruned DDL.
         context_block: str = packed.prompt_block
@@ -785,6 +808,7 @@ def generate_two_hop_turn(
         attempt: int,
         guard_outcome: GuardResult | PostToolResult,
         final_message: str,
+        channel: str,
     ) -> str:
         """Record one guard rejection and feed it into the Hop 1b retry channel.
 
@@ -792,7 +816,9 @@ def generate_two_hop_turn(
         error_type / message) with the guard's `to_slm_feedback()` text in the
         message field, so a rejection consumes a retry exactly like a DuckDB
         binder error; the final attempt fails loudly instead of running a
-        rejected query.
+        rejected query — and the accumulated record rides the raised
+        OntologyGuardExhausted (channel names the turn-dict key) so the
+        harness's exception path can keep it in the trace.
         """
         feedback = guard_outcome.to_slm_feedback()
         err_payload = {
@@ -809,7 +835,11 @@ def generate_two_hop_turn(
             }
         )
         if attempt >= max_retries:
-            raise ValueError(f"{final_message}: {feedback}")
+            raise OntologyGuardExhausted(
+                f"{final_message}: {feedback}",
+                channel=channel,
+                rejections=target,
+            )
         return append_tool_turn(prompt, raw_hop1, err_payload)
 
     for attempt in range(max_retries + 1):
@@ -834,6 +864,7 @@ def generate_two_hop_turn(
                     attempt,
                     guard,
                     "Ontology guard rejected the final Hop 1 attempt",
+                    channel="guard_rejections",
                 )
                 continue
 
@@ -871,6 +902,7 @@ def generate_two_hop_turn(
                     attempt,
                     post,
                     "Ontology result guard rejected the final Hop 1 rows",
+                    channel="post_tool_violations",
                 )
                 continue
             provenance = post.provenance
@@ -936,11 +968,18 @@ def generate_two_hop_turn(
     if packed is not None:
         # Treatment arm only — with ontology_pack=None none of these keys
         # exist and the turn dict is byte-identical to the pack-free path.
+        # Fold-in 3: a fallback turn records the BM25 pruned DDL's token
+        # estimate (ceil(len/3.8), the spec's estimate formula) instead
+        # of 0, so the trace's context-size field compares across arms.
         turn.update(
             {
                 "matched_concepts": [concept["id"] for concept in packed.matched_concepts],
                 "ontology_fallback": packed.fallback,
-                "ontology_tokens": packed.estimated_tokens,
+                "ontology_tokens": (
+                    max(1, math.ceil(len(context_block) / 3.8))
+                    if packed.fallback
+                    else packed.estimated_tokens
+                ),
                 "guard_rejections": guard_rejections,
                 "post_tool_violations": post_tool_violations,
                 "provenance": provenance,

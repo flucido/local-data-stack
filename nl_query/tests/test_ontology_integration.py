@@ -27,7 +27,12 @@ test_two_hop_foundation.py — no real model, no data/ writes:
   (g) run_eval(two_hop=True, ontology_pack=...) copies the new turn keys
       into each trace entry
   (h) a guard rejection on the final attempt raises loudly instead of
-      executing a rejected query
+      executing a rejected query; the raised exception stashes the
+      accumulated rejection record (channel + list) and eval.py's
+      exception path copies it into the turn-failed trace entry
+      (fold-in 1); a fallback turn records the BM25 pruned DDL's token
+      estimate as ontology_tokens instead of 0 (fold-in 3), and its
+      provenance names the bundle-covered pruned tables (I3)
 
 The fixture certification YAML is authored over the SEEDED warehouse's
 main_core.fact_attendance (one rate_0_1 concept with a required filter
@@ -409,7 +414,11 @@ def test_fallback_question_keeps_bm25_ddl_without_starvation(seeded_conn, ontolo
 
     assert turn["ontology_fallback"] is True
     assert turn["matched_concepts"] == []
-    assert turn["ontology_tokens"] == 0
+    # Fold-in 3: a fallback turn records the BM25 pruned DDL's token
+    # estimate (ceil(len/3.8)), not 0, so the trace's context-size field
+    # compares across arms.
+    assert isinstance(turn["ontology_tokens"], int)
+    assert turn["ontology_tokens"] > 0
     # No starvation: the guard allowlisted the BM25-pruned set the model
     # actually saw, so the first shot passed and no retry burned.
     assert "main_core.fact_academic_records" in turn["pruned_tables"]
@@ -419,7 +428,12 @@ def test_fallback_question_keeps_bm25_ddl_without_starvation(seeded_conn, ontolo
     assert turn["retries_used"] == 0
     assert turn["result_summary"]["row_count"] == 2
     assert turn["provenance"]["concept_ids"] == []
-    assert turn["provenance"]["source_tables"] == []
+    # I3: the fallback context carries the bundle-covered pruned tables'
+    # columns (here main_core.fact_attendance, the fixture bundle's one
+    # curated table, which BM25 also pruned into this question's top-5),
+    # so the restricted-column check stays live in fallback mode and the
+    # provenance names those source tables.
+    assert turn["provenance"]["source_tables"] == [FACT_TABLE]
     assert turn["hop2_valid"] is True
     # No matched concepts -> no archetype allowlist constraint.
     assert turn["hop2_ontology_valid"] is True
@@ -692,6 +706,73 @@ def test_run_eval_copies_ontology_keys_into_trace(tmp_path, monkeypatch):
     assert entry["execution_match"] is True
 
 
+# ── (g, cont.) a turn-failed entry keeps its guard rejections ──────────
+
+
+def test_run_eval_records_rejections_when_turn_fails(tmp_path, monkeypatch):
+    """Fold-in 1: when the guard consumes the final attempt and the turn
+    raises, eval.py's exception path still records the stashed rejection
+    list into the trace entry — the most interesting rejection class
+    (what the guard kept rejecting) stays observable."""
+    from unittest.mock import MagicMock, patch
+
+    import eval as eval_mod
+
+    compiler = _load_compiler()
+    yaml_path = tmp_path / "certification.yaml"
+    yaml_path.write_text(FIXTURE_YAML, encoding="utf-8")
+    compiler.compile_bundle(
+        yaml_path, tmp_path / "bundle.json", tmp_path / "bundle.db", version=BUNDLE_VERSION
+    )
+    ontology_pack = OntologyPack(str(tmp_path / "bundle.db"))
+
+    warehouse = tmp_path / "warehouse.duckdb"
+    conn = duckdb.connect(str(warehouse))
+    seed_all_warehouses(conn)
+    conn.close()
+
+    test_set = tmp_path / "test.jsonl"
+    test_set.write_text(
+        json.dumps(
+            {"id": "q1", "question": CONCEPT_QUESTION, "gold_sql": VALID_SQL, "path": "core"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    traces_path = tmp_path / "traces.jsonl"
+
+    mock_llm = MagicMock()
+
+    def scripted(prompt, **_kwargs):
+        if "render_workspace_ui" in _kwargs.get("grammar") or "":
+            return {"choices": [{"text": HOP2_DATATABLE_JSON}]}
+        return {"choices": [{"text": _hop1_envelope(VIOLATING_SQL)}]}
+
+    mock_llm.side_effect = scripted
+
+    with patch("model_inference.get_model", return_value=mock_llm):
+        result = eval_mod.run_eval(
+            adapter_repo="mock-adapter",
+            test_set_path=str(test_set),
+            warehouse_path=str(warehouse),
+            two_hop=True,
+            traces_path=str(traces_path),
+            ontology_pack=ontology_pack,
+            max_retries=0,
+        )
+
+    assert result.errors == 1
+    lines = [json.loads(line) for line in traces_path.read_text().splitlines()]
+    entry = next(line for line in lines if "id" in line)
+    assert entry["id"] == "q1"
+    assert "Ontology guard rejected the final Hop 1 attempt" in entry["error"]
+    assert entry["execution_match"] is False
+    # The stashed record survives the raised turn.
+    assert entry["guard_rejections"] == [
+        {"attempt": 0, "kind": "missing_required_filter", "message": VIOLATION_FEEDBACK}
+    ]
+
+
 # ── (h) guard rejection on the final attempt raises loudly ─────────────
 
 
@@ -701,7 +782,12 @@ def test_guard_exhaustion_raises_loudly(seeded_conn, ontology_pack):
             return {"choices": [{"text": HOP2_DATATABLE_JSON}]}
         return {"choices": [{"text": _hop1_envelope(VIOLATING_SQL)}]}
 
-    with pytest.raises(ValueError, match="Ontology guard rejected the final Hop 1 attempt"):
+    # Fold-in 1: the raised exception stashes the accumulated rejection
+    # record (channel + list) so the eval harness's exception path can
+    # keep the most interesting rejection class observable in the trace.
+    with pytest.raises(
+        ValueError, match="Ontology guard rejected the final Hop 1 attempt"
+    ) as excinfo:
         generate_two_hop_turn(
             CONCEPT_QUESTION,
             conn=seeded_conn,
@@ -710,3 +796,34 @@ def test_guard_exhaustion_raises_loudly(seeded_conn, ontology_pack):
             max_retries=0,
             ontology_pack=ontology_pack,
         )
+    exc = excinfo.value
+    assert getattr(exc, "guard_channel", None) == "guard_rejections"
+    assert exc.guard_rejections == [
+        {"attempt": 0, "kind": "missing_required_filter", "message": VIOLATION_FEEDBACK}
+    ]
+
+
+def test_post_tool_exhaustion_stashes_post_tool_channel(seeded_conn, ontology_pack):
+    """The post-tool rejection channel stashes the same way: the rate
+    breach on the final attempt survives as post_tool_violations."""
+
+    def mock_llm(prompt, grammar=None, **_kwargs):
+        if grammar and "render_workspace_ui" in grammar:
+            return {"choices": [{"text": HOP2_DATATABLE_JSON}]}
+        return {"choices": [{"text": _hop1_envelope(BREACH_SQL)}]}
+
+    with pytest.raises(
+        ValueError, match="Ontology result guard rejected the final Hop 1 rows"
+    ) as excinfo:
+        generate_two_hop_turn(
+            CONCEPT_QUESTION,
+            conn=seeded_conn,
+            llm=mock_llm,
+            k_tables=5,
+            max_retries=0,
+            ontology_pack=ontology_pack,
+        )
+    exc = excinfo.value
+    assert getattr(exc, "guard_channel", None) == "post_tool_violations"
+    assert [r["kind"] for r in exc.guard_rejections] == ["rate_out_of_bounds"]
+    assert exc.guard_rejections[0]["attempt"] == 0

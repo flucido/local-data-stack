@@ -38,6 +38,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from ontology_guards import validate_hop1_sql
 from ontology_pack import (
     BUDGET_COLUMNS,
     BUDGET_CONCEPTS,
@@ -524,3 +525,75 @@ def test_generic_warehouse_nouns_never_match_alone(tmp_path):
 
     assert ctx.fallback is True
     assert ctx.matched_concepts == []
+
+
+# ── Fallback restricted-columns (final-review I3) ──────────────────────
+
+
+FALLBACK_PRUNED_TABLES = [
+    "main_core.fact_attendance",
+    "main_staging.stg_cde__enrollment",
+]
+
+
+def test_fallback_context_carries_restricted_columns_for_pruned_tables(tmp_path):
+    """I3: on a no-concept-match with the caller's BM25-pruned set, the
+    packer loads the bundle's column rows for the bundle-covered tables
+    among it — still fallback=True, no concepts, no prompt block — so
+    the guard's restricted-column check keeps firing in fallback mode."""
+    pack = OntologyPack(_compile_certified(tmp_path))
+
+    ctx = pack.pack_for_query(
+        "Show enrollment for each school across the last 3 years",
+        pruned_tables=FALLBACK_PRUNED_TABLES,
+    )
+
+    assert ctx.fallback is True
+    assert ctx.matched_concepts == []
+    assert ctx.prompt_block == ""
+    # Only the bundle-covered pruned table's columns ride along (the
+    # staging table is not in the bundle, so it contributes nothing).
+    assert {c["table_name"] for c in ctx.columns} == {"main_core.fact_attendance"}
+    hashed = [c for c in ctx.columns if c["col_name"] == "student_id_hash"]
+    assert len(hashed) == 1
+    assert hashed[0]["select_ok"] is False
+
+
+def test_fallback_context_without_pruned_tables_stays_bare(tmp_path):
+    """Without the pruned set the packer cannot know what the model saw,
+    so the fallback context stays bare (backwards-compatible shape)."""
+    pack = OntologyPack(_compile_certified(tmp_path))
+
+    ctx = pack.pack_for_query("Show enrollment for each school across the last 3 years")
+
+    assert ctx.fallback is True
+    assert ctx.columns == []
+    assert ctx.estimated_tokens == 0
+
+
+def test_fallback_restricted_column_check_fires_through_the_guard(tmp_path):
+    """The composition the spec promised: a fallback question over a
+    bundle-covered table cannot project the hashed student key
+    unchecked — the guard's existing bare-name check works unchanged
+    off the packed columns."""
+    pack = OntologyPack(_compile_certified(tmp_path))
+
+    question = "Show enrollment for each school across the last 3 years"
+    ctx = pack.pack_for_query(question, pruned_tables=FALLBACK_PRUNED_TABLES)
+    extras = FALLBACK_PRUNED_TABLES  # what the model actually saw
+
+    direct = validate_hop1_sql(
+        "SELECT student_id_hash FROM main_core.fact_attendance",
+        ctx,
+        extra_allowed_tables=extras,
+    )
+    assert [v.kind for v in direct.violations] == ["restricted_column_projection"]
+
+    # Aggregates still pass: the block is on direct projection only.
+    agg = validate_hop1_sql(
+        "SELECT COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance",
+        ctx,
+        extra_allowed_tables=extras,
+    )
+    assert agg.is_valid
+    assert agg.violations == []
