@@ -5,7 +5,11 @@ Cross-checks schema/ossie_cde_indicators.yaml against the real warehouse
 
   (a) every curated dataset and column exists in the warehouse (DESCRIBE)
   (b) every concept's sql_expr combined with its required_filters executes
-      read-only and returns >= 1 row
+      read-only and returns >= 1 row; concepts with populated sources
+      (CA, suspension, both companions) must yield a non-NULL metric
+      value, while the two concepts over known-unpopulated mart columns
+      (cde_ela, cde_elpi) have their NULL state pinned explicitly so
+      certification cannot pass vacuously
   (c) mart/CDE concepts carry requires_k_suppression == false (suppression is
       enforced at dbt build time); student-level companions carry true
   (d) no main_staging reference anywhere in the YAML (curated tables are
@@ -60,6 +64,16 @@ EXPECTED_UNITS = {
     "metric.chronic_absenteeism_student_level": "count",
     "metric.discipline_incidents_student_level": "count",
 }
+
+# Mart concepts verified unpopulated in the current warehouse snapshot:
+# upstream dbt leaves the mart's ELA/ELPAC columns NULL (see the task-2
+# report). Their queries must still execute and return a row; the NULL
+# state is pinned explicitly so certification cannot pass vacuously.
+# Move a concept out of this set when the pipeline lands its data.
+KNOWN_UNPOPULATED_CONCEPT_IDS = {"metric.cde_ela", "metric.cde_elpi"}
+# Concepts whose sources are populated today: their SQL must produce an
+# actual metric value, not merely a row.
+POPULATED_CONCEPT_IDS = (MART_CONCEPT_IDS - KNOWN_UNPOPULATED_CONCEPT_IDS) | COMPANION_CONCEPT_IDS
 
 # The six archetypes registered in the desktop GenUI component registry.
 REGISTERED_ARCHETYPES = {
@@ -163,6 +177,18 @@ class TestOntologyBundleContent:
             db.execute(f"EXPLAIN {sql}")  # schema-aware parse
             rows = db.execute(sql).fetchall()
             assert len(rows) >= 1, f"{concept['id']}: query returned no rows"
+            metric_value = rows[0][0]
+            if concept["id"] in KNOWN_UNPOPULATED_CONCEPT_IDS:
+                # Pinned: the mart's ELA/ELPAC columns are unpopulated in
+                # the current snapshot (upstream dbt issue — see report).
+                assert metric_value is None, (
+                    f"{concept['id']}: expected the known-unpopulated NULL state; "
+                    "move it to the populated set if the mart now carries data"
+                )
+            else:
+                assert (
+                    metric_value is not None
+                ), f"{concept['id']}: expected a non-NULL metric value from {table}"
 
     # ── (c) k-suppression flags ──────────────────────────────────────────
 

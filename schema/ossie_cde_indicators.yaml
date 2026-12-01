@@ -430,16 +430,32 @@ metrics:
       - ELPAC
       - english learners making progress
     # ELPI status rate = % of ELs who progressed >= 1 level OR maintained
-    # Performance Level 4. Reconstructed from the mart's stored component
-    # percentages (both share the same curr_denominator): verified against
-    # the raw CDE download, currstatus == pctcurrprogressed +
-    # pctcurrmaintainpl4 exactly.
+    # Performance Level 4 (the rill cde_elpac.yaml numerator definition).
+    # Reconstructed from the mart's stored component percentages, which
+    # share one curr_denominator at the CDE grain. Verified read-only
+    # against the raw CDE download (cde_raw.cde_elpac_dashboard): the
+    # identity currstatus = pctcurrprogressed + pctcurrmaintainpl4 is
+    # computable on only 8,851 of 43,527 published-currstatus rows, and
+    # holds there only within CDE's one-decimal rounding of currstatus
+    # (7,422 exact, 1,429 off by exactly 0.1).
+    #
+    # REACHABILITY (verified read-only 2026-12-01): the component pcts
+    # are populated ONLY on raw rows with studentgroup IS NULL and are
+    # NULL on every EL/LTEL row — the population the indicator is
+    # defined over. Staging maps studentgroup -> reporting_category and
+    # the mart joins with a plain '=' on reporting_category, so the
+    # populated rows (category NULL) can never join the mart grain.
+    # This concept therefore returns NULL on 100% of current mart rows,
+    # and stays NULL even after the staging source-name fix that does
+    # light up ELA. Pending a dbt change surfacing ELPAC curr_status (or
+    # the component pcts) at the mart grain for EL/LTEL rows; certified
+    # on the rill-faithful SQL shape, not on current data reachability.
     sql_expr: "AVG(elpac_progressed_pct + elpac_maintained_pl4_pct)"
     required_tables:
       - main_analytics.mart_cde_school_accountability
-    # Minimal: the ELPAC columns are only non-null on the EL/LTEL
-    # reporting-category rows the indicator is defined for, so AVG already
-    # restricts to the CDE-eligible population.
+    # Minimal: no filter can repair the reachability gap above, and none
+    # is needed for suppression — CDE suppression is enforced at dbt
+    # build time and AVG skips NULL values.
     required_filters: []
     unit: pct_0_100
     requires_k_suppression: false
