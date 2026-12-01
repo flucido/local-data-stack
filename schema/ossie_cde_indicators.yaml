@@ -1,0 +1,516 @@
+# =====================================================================
+# ossie_cde_indicators.yaml — Certified CDE indicator ontology source
+# =====================================================================
+# Partner-certification deliverable for the ontology-guardrails A/B
+# experiment. Compiled by scripts/compile_ontology.py into the runtime
+# artifacts (ontology_bundle.json + ontology_bundle.db).
+#
+# Content: the four California School Dashboard accountability indicator
+# concepts over main_analytics.mart_cde_school_accountability (drafted from
+# rill_project/metrics/cde_chronic_absenteeism.yaml, cde_suspension.yaml,
+# cde_ela.yaml, cde_elpac.yaml) plus two student-level companions over the
+# main_core fact tables.
+#
+# Rules honored:
+#   - Curated tables limited to main_core + main_analytics (no staging).
+#   - Mart concepts: requires_k_suppression false — CDE suppression
+#     ('*' values) is enforced at dbt build time; suppressed rates arrive
+#     as NULL and are skipped by aggregates.
+#   - Student-level companions: requires_k_suppression true, with CDE
+#     eligibility required_filters restricted to verified columns.
+#   - Hashed student keys: pii hashed, select_ok false.
+#   - Every concept carries explicit genui_archetypes.
+#
+# All column names verified against the warehouse via DESCRIBE
+# (oss_framework/data/analytics.duckdb, read-only); anchors are real
+# distinct values sampled from the warehouse.
+
+version: "2026.12.01-ossie-cde"
+
+# ─────────────────────────────────────────────────────────────────────
+# Datasets (curated table minimum)
+# ─────────────────────────────────────────────────────────────────────
+
+datasets:
+  # CDE School Accountability One Big Table (OBT):
+  # grain = cds_code × academic_year × reporting_category (school level).
+  - name: main_analytics.mart_cde_school_accountability
+    alias: mart
+    grain: school_year_reporting_category
+    columns:
+      - name: cds_code
+        type: VARCHAR
+        role: key
+        select_ok: true
+      - name: academic_year
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["2020-21", "2021-22", "2022-23", "2023-24", "2024-25"]
+      - name: reporting_category
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["TA", "SE", "SD", "SS", "RH", "RB", "RA", "RW"]
+      - name: reporting_category_label
+        type: VARCHAR
+        role: dim
+        select_ok: true
+      - name: aggregate_level
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["S"]
+      - name: school_id
+        type: VARCHAR
+        role: key
+        select_ok: true
+      - name: school_name
+        type: VARCHAR
+        role: dim
+        select_ok: true
+      - name: district_name
+        type: VARCHAR
+        role: dim
+        select_ok: true
+      - name: county_name
+        type: VARCHAR
+        role: dim
+        select_ok: true
+      - name: is_suppressed
+        type: BOOLEAN
+        role: flag
+        select_ok: true
+      # Chronic absenteeism indicator
+      - name: ca_eligible_enrollment
+        type: INTEGER
+        role: measure
+        select_ok: true
+      - name: ca_chronic_absent_count
+        type: INTEGER
+        role: measure
+        select_ok: true
+      - name: ca_chronic_absent_rate_pct
+        type: DOUBLE
+        role: measure
+        select_ok: true
+      # Cumulative enrollment (suspension denominator)
+      - name: en_cumulative_enrollment
+        type: INTEGER
+        role: measure
+        select_ok: true
+      # Suspension indicator
+      - name: su_total_suspensions
+        type: INTEGER
+        role: measure
+        select_ok: true
+      - name: su_unique_students_suspended
+        type: INTEGER
+        role: measure
+        select_ok: true
+      - name: su_suspension_rate_pct
+        type: DOUBLE
+        role: measure
+        select_ok: true
+      # ELA academic indicator (Distance from Standard)
+      - name: ela_currdenom
+        type: INTEGER
+        role: measure
+        select_ok: true
+      - name: ela_currstatus
+        type: DOUBLE
+        role: measure
+        select_ok: true
+      - name: ela_status
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["1", "2", "3", "4", "5"]
+      # ELPAC / English Learner Progress indicator components
+      - name: elpac_progressed_pct
+        type: DOUBLE
+        role: measure
+        select_ok: true
+      - name: elpac_maintained_pl4_pct
+        type: DOUBLE
+        role: measure
+        select_ok: true
+      - name: elpac_declined_pct
+        type: DOUBLE
+        role: measure
+        select_ok: true
+
+  # Student-level attendance facts: grain = student × academic_year.
+  - name: main_core.fact_attendance
+    alias: att
+    grain: student_year
+    columns:
+      - name: student_id_hash
+        type: VARCHAR
+        role: key
+        pii: hashed
+        select_ok: false
+      - name: school_id
+        type: VARCHAR
+        role: key
+        select_ok: true
+        anchors: ["SCH1", "SCH2", "SCH3", "SCH4", "SCH5", "SCH6"]
+      - name: academic_year
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["2021-2022", "2022-2023", "2023-2024", "2024-2025"]
+      - name: days_enrolled
+        type: BIGINT
+        role: measure
+        select_ok: true
+      - name: days_present
+        type: HUGEINT
+        role: measure
+        select_ok: true
+      - name: days_absent
+        type: HUGEINT
+        role: measure
+        select_ok: true
+      - name: days_excused
+        type: HUGEINT
+        role: measure
+        select_ok: true
+      - name: days_unexcused
+        type: HUGEINT
+        role: measure
+        select_ok: true
+      - name: attendance_rate
+        type: DOUBLE
+        role: measure
+        select_ok: true
+      - name: absence_rate
+        type: DOUBLE
+        role: measure
+        select_ok: true
+
+  # Student-level discipline facts: grain = one incident.
+  - name: main_core.fact_discipline
+    alias: dis
+    grain: incident
+    columns:
+      - name: student_id_hash
+        type: VARCHAR
+        role: key
+        pii: hashed
+        select_ok: false
+      - name: school_id
+        type: VARCHAR
+        role: key
+        select_ok: true
+        anchors: ["SCH1"]
+      - name: incident_id
+        type: VARCHAR
+        role: key
+        select_ok: true
+      - name: academic_year
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["2021-2022", "2022-2023", "2023-2024", "2024-2025"]
+      - name: incident_date
+        type: DATE
+        role: dim
+        select_ok: true
+      - name: incident_type
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors:
+          - Substance
+          - Vandalism
+          - Bullying
+          - Defiance
+          - Weapon
+          - Theft
+          - Harassment
+          - Fighting
+      - name: severity
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["Minor", "Moderate", "Serious"]
+      - name: resolution
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors:
+          - Out-of-School Suspension
+          - In-School Suspension
+          - Community Service
+          - Parent Conference
+          - Restitution
+      - name: suspension_days
+        type: INTEGER
+        role: measure
+        select_ok: true
+      - name: suspension_flag
+        type: INTEGER
+        role: flag
+        select_ok: true
+        anchors: [1, 0]
+      - name: serious_incident_flag
+        type: INTEGER
+        role: flag
+        select_ok: true
+        anchors: [0, 1]
+
+  # Student-level course records: grain = student × course × term.
+  - name: main_core.fact_academic_records
+    alias: aca
+    grain: student_course_term
+    columns:
+      - name: academic_record_sk
+        type: VARCHAR
+        role: key
+        select_ok: true
+      - name: student_id_hash
+        type: VARCHAR
+        role: key
+        pii: hashed
+        select_ok: false
+      - name: teacher_id_hash
+        type: VARCHAR
+        role: key
+        pii: hashed
+        select_ok: false
+      - name: school_id
+        type: VARCHAR
+        role: key
+        select_ok: true
+        anchors: ["SCH1", "SCH2", "SCH3", "SCH4", "SCH5", "SCH6"]
+      - name: course_id
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["CRS-MATH-101", "CRS-ELA-101"]
+      - name: section_id
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["SEC-1", "SEC-2"]
+      - name: term
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["Fall", "Spring"]
+      - name: school_year
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["2021-2022", "2022-2023", "2023-2024", "2024-2025"]
+      - name: grade
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["A", "B", "C", "D"]
+      - name: credit_earned
+        type: DECIMAL(2,1)
+        role: measure
+        select_ok: true
+      - name: gpa_points
+        type: DECIMAL(2,1)
+        role: measure
+        select_ok: true
+      - name: is_passing
+        type: BOOLEAN
+        role: flag
+        select_ok: true
+
+  # School dimension (SIS ↔ CDS mapping).
+  - name: main_core.dim_schools
+    alias: sch
+    grain: school
+    columns:
+      - name: school_id
+        type: VARCHAR
+        role: key
+        select_ok: true
+        anchors: ["SCH1", "SCH2", "SCH3", "SCH4", "SCH5", "SCH6"]
+      - name: school_name
+        type: VARCHAR
+        role: dim
+        select_ok: true
+      - name: cds_code
+        type: VARCHAR
+        role: key
+        select_ok: true
+      - name: cde_school_name
+        type: VARCHAR
+        role: dim
+        select_ok: true
+      - name: cde_district_name
+        type: VARCHAR
+        role: dim
+        select_ok: true
+      - name: cde_county
+        type: VARCHAR
+        role: dim
+        select_ok: true
+
+# ─────────────────────────────────────────────────────────────────────
+# Concepts
+# ─────────────────────────────────────────────────────────────────────
+
+metrics:
+  # ── California School Dashboard indicators (mart, pre-suppressed) ────
+
+  - id: metric.cde_chronic_absenteeism
+    kind: metric
+    label: Chronic Absenteeism Rate (CDE Dashboard)
+    synonyms:
+      - chronic absenteeism
+      - chronic absence
+      - chronic absenteeism rate
+      - chronically absent
+      - attendance rate
+    sql_expr: "AVG(ca_chronic_absent_rate_pct)"
+    required_tables:
+      - main_analytics.mart_cde_school_accountability
+    # Minimal: suppression is enforced at dbt build time — suppressed CDE
+    # values arrive as NULL and AVG skips them; the mart is school-level
+    # (aggregate_level is constant 'S').
+    required_filters: []
+    unit: pct_0_100
+    requires_k_suppression: false
+    genui_archetypes: ["KPIGrid", "CategoryBarChart", "TimeSeriesChart"]
+
+  - id: metric.cde_suspension
+    kind: metric
+    label: Suspension Rate (CDE Dashboard)
+    synonyms:
+      - suspension rate
+      - suspension
+      - students suspended
+      - out-of-school suspension
+      - OSS rate
+      - discipline rate
+    sql_expr: "AVG(su_suspension_rate_pct)"
+    required_tables:
+      - main_analytics.mart_cde_school_accountability
+    required_filters: []
+    unit: pct_0_100
+    requires_k_suppression: false
+    genui_archetypes: ["KPIGrid", "CategoryBarChart", "TimeSeriesChart"]
+
+  - id: metric.cde_ela
+    kind: metric
+    label: ELA Distance from Standard (CDE Dashboard)
+    synonyms:
+      - ELA
+      - English Language Arts
+      - Distance from Standard
+      - DFS
+      - ELA status
+      - SBAC ELA
+      - CAASPP ELA
+    sql_expr: "AVG(ela_currstatus)"
+    required_tables:
+      - main_analytics.mart_cde_school_accountability
+    required_filters: []
+    # Distance from Standard is a scale score (negative = below standard),
+    # not a percentage.
+    unit: score
+    requires_k_suppression: false
+    genui_archetypes: ["KPIGrid", "CategoryBarChart", "TimeSeriesChart"]
+
+  - id: metric.cde_elpi
+    kind: metric
+    label: English Learner Progress Indicator
+    synonyms:
+      - ELPI
+      - English Learner Progress
+      - ELPAC progress
+      - EL progress
+      - ELPAC
+      - english learners making progress
+    # ELPI status rate = % of ELs who progressed >= 1 level OR maintained
+    # Performance Level 4. Reconstructed from the mart's stored component
+    # percentages (both share the same curr_denominator): verified against
+    # the raw CDE download, currstatus == pctcurrprogressed +
+    # pctcurrmaintainpl4 exactly.
+    sql_expr: "AVG(elpac_progressed_pct + elpac_maintained_pl4_pct)"
+    required_tables:
+      - main_analytics.mart_cde_school_accountability
+    # Minimal: the ELPAC columns are only non-null on the EL/LTEL
+    # reporting-category rows the indicator is defined for, so AVG already
+    # restricts to the CDE-eligible population.
+    required_filters: []
+    unit: pct_0_100
+    requires_k_suppression: false
+    genui_archetypes: ["KPIGrid", "CategoryBarChart", "TimeSeriesChart"]
+
+  # ── Student-level companions (k-suppression required) ────────────────
+
+  - id: metric.chronic_absenteeism_student_level
+    kind: metric
+    label: Chronic Absenteeism (Student Level)
+    synonyms:
+      - chronically absent students
+      - chronic absence count
+      - student chronic absenteeism
+      - chronically absent count
+      - absent 10 percent of days
+    # CDE definition: a student is chronically absent when absent >= 10%
+    # of enrolled instructional days.
+    sql_expr: "COUNT(DISTINCT CASE WHEN days_absent * 1.0 / NULLIF(days_enrolled, 0) >= 0.10 THEN student_id_hash END)"
+    required_tables:
+      - main_core.fact_attendance
+    # CDE eligibility: only students enrolled >= 31 instructional days
+    # count toward the chronic absenteeism population.
+    required_filters:
+      - "days_enrolled >= 31"
+    unit: count
+    requires_k_suppression: true
+    genui_archetypes: ["KPIGrid", "CategoryBarChart", "DataTable"]
+
+  - id: metric.discipline_incidents_student_level
+    kind: metric
+    label: Discipline Incidents (Student Level)
+    synonyms:
+      - discipline incidents
+      - suspension incidents
+      - discipline events
+      - incident count
+      - office discipline referrals
+    sql_expr: "COUNT(DISTINCT incident_id)"
+    required_tables:
+      - main_core.fact_discipline
+    # CDE eligibility: only incidents that resulted in a suspension
+    # (in-school or out-of-school) are reportable discipline events for the
+    # CDE discipline indicator.
+    required_filters:
+      - "suspension_flag = 1"
+    unit: count
+    requires_k_suppression: true
+    genui_archetypes: ["KPIGrid", "CategoryBarChart", "DataTable"]
+
+# ─────────────────────────────────────────────────────────────────────
+# Relationships
+# ─────────────────────────────────────────────────────────────────────
+
+relationships:
+  - left: main_analytics.mart_cde_school_accountability
+    right: main_core.dim_schools
+    sql: "mart.cds_code = sch.cds_code"
+    cardinality: many_to_one
+
+  - left: main_core.fact_attendance
+    right: main_core.dim_schools
+    sql: "att.school_id = sch.school_id"
+    cardinality: many_to_one
+
+  - left: main_core.fact_discipline
+    right: main_core.dim_schools
+    sql: "dis.school_id = sch.school_id"
+    cardinality: many_to_one
+
+  - left: main_core.fact_academic_records
+    right: main_core.dim_schools
+    sql: "aca.school_id = sch.school_id"
+    cardinality: many_to_one
