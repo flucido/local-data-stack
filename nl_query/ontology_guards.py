@@ -35,17 +35,60 @@ Usage:
     result = validate_hop1_sql(raw_hop1_sql, packed_ctx)
     if not result.is_valid:
         feedback = result.to_slm_feedback()  # -> append_tool_turn retry
+
+Part 2 — post-tool result guard + Hop-2 GenUI validator (§6.3
+post_tool_guard.rs; the Rust RecordBatch guard maps to pandas
+per-column min/max + row-count checks on the DataFrame
+compute_result_summary already returns — this module never opens the
+warehouse or re-executes anything either):
+
+  6. Cohorts      — when a matched concept requires k suppression, a
+                    cohort-count column (count / student_n / cohort /
+                    bare n) whose integer minimum is > 0 but < k_min is
+                    a k_anonymity_breach (the Rust's min_val > 0 guard:
+                    zero means no cohort, not a breach); only
+                    integer-typed columns are checked (Rust
+                    min_integer_value downcast parity)
+  7. Rate bounds  — the matched concept's unit picks the bound a rate
+                    column (rate / pct / percent / ratio) must respect:
+                    rate_0_1 -> [0, 1.0001], pct_0_100 -> [0, 100.001],
+                    every other unit unbounded (the Rust's single
+                    rate_0_1 bound, generalized per the plan); only
+                    float-typed columns are checked
+  8. Provenance   — every result carries bundle_version, concept_ids,
+                    source_tables (deduplicated, sorted), k_anonymity_min,
+                    row_count, generated_at_utc, validated_by
+  9. Hop-2 GenUI  — validate_hop2_genui NEVER raises: the payload must
+                    be a dict with an archetype (or component) string
+                    among the six registered React archetypes, and —
+                    when concepts matched — in some concept's
+                    genui_archetypes, unless it is DataTable/FilterBar
+                    (always allowed)
+
+Part-2 violation kinds (exact strings, mirroring the Rust enums):
+    k_anonymity_breach, rate_out_of_bounds, invalid_genui_json,
+    unknown_archetype, disallowed_archetype_for_metric
+
+Part-2 usage:
+    post = validate_result_rows(df, packed_ctx)
+    ok, hop2_errors = validate_hop2_genui(payload, packed_ctx)
 """
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import sqlglot
 from ontology_pack import PackedContext
 from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 # sqlglot error messages carry the highlighted SQL echo after the
 # description line; only the description + line/col position is kept.
@@ -407,4 +450,211 @@ def _literal_u64(expr: exp.Expression | None) -> int | None:
             return int(str(expr.this))
         except ValueError:
             return None
+    return None
+
+
+# ── Public contract (§6.3) ──────────────────────────────────────────────
+
+
+# The six registered React archetypes (desktop/ui/src/components/registry/),
+# Rust REGISTERED_ARCHETYPES parity.
+REGISTERED_ARCHETYPES: tuple[str, ...] = (
+    "KPIGrid",
+    "TimeSeriesChart",
+    "CategoryBarChart",
+    "BudgetVarianceChart",
+    "DataTable",
+    "FilterBar",
+)
+
+# Rate-column upper bounds by matched concept unit: the Rust's single
+# rate_0_1 tolerance, generalized per the plan (pct_0_100 for the
+# percent-scaled mart concepts; every other unit is unbounded).
+_RATE_0_1_MAX = 1.0001
+_PCT_0_100_MAX = 100.001
+
+_VALIDATED_BY = "lfed-ontology-guard-py"
+
+
+@dataclass
+class PostToolResult:
+    """Outcome of validating the executed result rows."""
+
+    is_valid: bool
+    violations: list[GuardViolation]
+    provenance: dict
+
+    def to_slm_feedback(self) -> str:
+        """Render `- [kind] message Fix: repair_hint` lines for the SLM."""
+        return "\n".join(_feedback_line(v.kind, v.message, v.repair_hint) for v in self.violations)
+
+
+# ── The post-tool result guard (§6.3) ────────────────────────────────────
+
+
+def validate_result_rows(df: pd.DataFrame, ctx: PackedContext) -> PostToolResult:
+    """Validate the executed result DataFrame against the packed context.
+
+    Pure per-column min/max + row-count analysis over the DataFrame
+    compute_result_summary already returned (the Rust RecordBatch
+    guard's mapping) — nothing is re-executed here. The provenance
+    record is attached to every result, valid or not.
+    """
+    violations: list[GuardViolation] = []
+
+    needs_k = any(concept["requires_k_suppression"] for concept in ctx.matched_concepts)
+    rate_bound = _rate_column_bound(ctx)
+
+    for col_name, series in df.items():
+        name = str(col_name).lower()
+        dtype = getattr(series, "dtype", None)
+        dtype_kind = dtype.kind if dtype is not None else None
+        non_null = series.dropna()
+        if non_null.empty:
+            continue
+
+        if needs_k and dtype_kind in "iu" and _is_cohort_count_col(name):
+            min_val = int(non_null.min())
+            if 0 < min_val < ctx.k_anonymity_min:
+                violations.append(
+                    GuardViolation(
+                        kind="k_anonymity_breach",
+                        message=(
+                            f"Column `{col_name}` contains a cohort of size {min_val} "
+                            f"(minimum is {ctx.k_anonymity_min})."
+                        ),
+                        repair_hint=(
+                            "Filter out cohorts with fewer than "
+                            f"{ctx.k_anonymity_min} students before returning rows."
+                        ),
+                    )
+                )
+
+        if rate_bound is not None and dtype_kind == "f" and _is_rate_col(name):
+            upper, nominal_range = rate_bound
+            finite = [v for v in map(float, non_null) if math.isfinite(v)]
+            if finite:
+                min_f, max_f = min(finite), max(finite)
+                if min_f < 0.0 or max_f > upper:
+                    violations.append(
+                        GuardViolation(
+                            kind="rate_out_of_bounds",
+                            message=(
+                                f"Rate column `{col_name}` has values outside "
+                                f"{nominal_range} (min={min_f:.4f}, max={max_f:.4f})."
+                            ),
+                            repair_hint=(
+                                "Compute rate as numerator * 1.0 / NULLIF(denominator, 0) "
+                                "without multiplying by 100 or summing pre-computed rates."
+                            ),
+                        )
+                    )
+
+    provenance = {
+        "bundle_version": ctx.bundle_version,
+        "concept_ids": [concept["id"] for concept in ctx.matched_concepts],
+        "source_tables": sorted({col["table_name"] for col in ctx.columns}),
+        "k_anonymity_min": ctx.k_anonymity_min,
+        "row_count": len(df),
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "validated_by": _VALIDATED_BY,
+    }
+
+    return PostToolResult(
+        is_valid=not violations,
+        violations=violations,
+        provenance=provenance,
+    )
+
+
+# ── The Hop-2 GenUI validator (§6.3) ─────────────────────────────────────
+
+
+def validate_hop2_genui(payload: dict, ctx: PackedContext) -> tuple[bool, list[str]]:
+    """Validate the Hop-2 GenUI payload against the packed context.
+
+    Never raises — every malformed payload (non-dict, missing
+    archetype/component key, non-string value) returns
+    ``(False, [message])`` so the harness degrades to its DataTable
+    fallback instead of crashing. Messages are
+    ``- [kind] message Fix: repair_hint`` lines, the to_slm_feedback
+    shape the retry channel already consumes.
+    """
+    if not isinstance(payload, dict):
+        return False, [
+            _feedback_line(
+                "invalid_genui_json",
+                "Hop 2 payload is not a JSON object.",
+                "Return a single valid JSON object with an `archetype` field.",
+            )
+        ]
+
+    candidate = payload["archetype"] if "archetype" in payload else payload.get("component")
+    archetype = candidate if isinstance(candidate, str) else None
+    if archetype is None:
+        return False, [
+            _feedback_line(
+                "invalid_genui_json",
+                "Missing `archetype` string in Hop 2 GenUI payload.",
+                'Include `"archetype"` set to one of the registered React components.',
+            )
+        ]
+
+    errors: list[str] = []
+    if archetype not in REGISTERED_ARCHETYPES:
+        errors.append(
+            _feedback_line(
+                "unknown_archetype",
+                f"Archetype `{archetype}` is not registered in desktop/ui/.",
+                f"Use one of: {', '.join(REGISTERED_ARCHETYPES)}.",
+            )
+        )
+
+    # DataTable/FilterBar are always allowed; concepts that declare no
+    # archetypes express no preference (Rust !allowed.is_empty() parity).
+    if ctx.matched_concepts and archetype not in ("DataTable", "FilterBar"):
+        allowed: list[str] = []
+        for concept in ctx.matched_concepts:
+            for allowed_arch in concept["genui_archetypes"]:
+                if allowed_arch not in allowed:
+                    allowed.append(allowed_arch)
+        if allowed and archetype not in allowed:
+            errors.append(
+                _feedback_line(
+                    "disallowed_archetype_for_metric",
+                    f"Archetype `{archetype}` is not permitted for the matched ontology metric(s).",
+                    f"Switch `archetype` to one of: {', '.join(allowed)}.",
+                )
+            )
+
+    return (not errors), errors
+
+
+# ── Helpers (§6.3 ports) ─────────────────────────────────────────────────
+
+
+def _feedback_line(kind: str, message: str, repair_hint: str) -> str:
+    """One `- [kind] message Fix: repair_hint` line (§6.2 shape)."""
+    return f"- [{kind}] {message} Fix: {repair_hint}"
+
+
+def _is_cohort_count_col(name: str) -> bool:
+    """Rust is_cohort_count_col parity (name already lowercased)."""
+    return "count" in name or "student_n" in name or "cohort" in name or name == "n"
+
+
+def _is_rate_col(name: str) -> bool:
+    """Rust is_rate_col parity (name already lowercased)."""
+    return "rate" in name or "pct" in name or "percent" in name or "ratio" in name
+
+
+def _rate_column_bound(ctx: PackedContext) -> tuple[float, str] | None:
+    """(upper bound, nominal range) rate columns must respect, from the
+    matched concepts' units — rate_0_1 (tightest) then pct_0_100; any
+    other unit is unbounded (None, no rate check runs)."""
+    units = {concept["unit"] for concept in ctx.matched_concepts}
+    if "rate_0_1" in units:
+        return _RATE_0_1_MAX, "[0.0, 1.0]"
+    if "pct_0_100" in units:
+        return _PCT_0_100_MAX, "[0.0, 100.0]"
     return None

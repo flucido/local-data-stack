@@ -27,9 +27,34 @@ accepted), and the k guard inspecting only outer/CTE HAVINGs.
 
 All PackedContexts are hand-built (no bundle, no warehouse, no BM25).
 The guard is pure AST + string analysis: no test here executes SQL.
+
+Part 2 (§6.3 post_tool_guard.rs → validate_result_rows /
+validate_hop2_genui) picks up where the AST guard stops — AFTER DuckDB
+has executed, on the pandas DataFrame compute_result_summary already
+returned (the Rust RecordBatch guard's per-column min/max + row-count
+mapping; no warehouse here either, every frame is hand-built):
+
+  (a) a cohort-count column whose integer minimum is 0 < min < k is a
+      k_anonymity_breach (Rust min_val > 0 guard: zero is no cohort,
+      not a breach)
+  (b) rate columns out of unit bounds: rate_0_1 -> [0, 1.0001],
+      pct_0_100 -> [0, 100.001], other units unbounded
+  (c) a clean frame validates with the full provenance record
+  (d) Hop-2 GenUI: registered archetypes, metric allowlists, and the
+      never-raise malformed-payload contract (Review Focus 4)
 """
 
-from ontology_guards import GuardResult, GuardViolation, validate_hop1_sql
+from datetime import datetime
+
+import pandas as pd
+from ontology_guards import (
+    GuardResult,
+    GuardViolation,
+    PostToolResult,
+    validate_hop1_sql,
+    validate_hop2_genui,
+    validate_result_rows,
+)
 from ontology_pack import PackedContext
 
 MART_TABLE = "main_analytics.mart_cde_school_accountability"
@@ -64,7 +89,9 @@ def _col(table, alias, name, col_type, role, pii, select_ok):
     }
 
 
-def _concept(concept_id, label, sql_expr, tables, required_filters, requires_k, unit):
+def _concept(
+    concept_id, label, sql_expr, tables, required_filters, requires_k, unit, archetypes=None
+):
     """One matched-concept dict in the packer's output shape."""
     return {
         "id": concept_id,
@@ -75,7 +102,9 @@ def _concept(concept_id, label, sql_expr, tables, required_filters, requires_k, 
         "required_filters": list(required_filters),
         "unit": unit,
         "requires_k_suppression": requires_k,
-        "genui_archetypes": ["KPIGrid", "DataTable"],
+        "genui_archetypes": (
+            list(archetypes) if archetypes is not None else ["KPIGrid", "DataTable"]
+        ),
         "token_est": 30,
     }
 
@@ -135,6 +164,33 @@ COMPANION_CONCEPT = _concept(
 MART_CTX = _packed([MART_CONCEPT], MART_COLUMNS + FACT_COLUMNS)
 COMPANION_CTX = _packed([COMPANION_CONCEPT], FACT_COLUMNS)
 FALLBACK_CTX = _packed([], [])
+
+# Part-2 fixtures: the pinned post-tool context is a k-demanding
+# percent-unit concept (the student-level companions' shape), with a
+# rate_0_1 twin for the Rust's original bound and mart-shaped frames for
+# the false-positive guard (real percent-scaled values must pass).
+POST_CONCEPT = _concept(
+    "metric.chronic_absenteeism_student_level",
+    "Chronic Absenteeism Rate (Student Level)",
+    "SUM(CASE WHEN is_chronic_absent THEN 1 ELSE 0 END) * 1.0 / COUNT(DISTINCT student_id_hash)",
+    [FACT_TABLE],
+    ["eligible_days >= 31"],
+    True,
+    "pct_0_100",
+    archetypes=["KPIGrid", "CategoryBarChart"],
+)
+RATE_CONCEPT = _concept(
+    "metric.graduation_rate",
+    "Graduation Rate",
+    "AVG(graduated) * 1.0",
+    [FACT_TABLE],
+    [],
+    False,
+    "rate_0_1",
+    archetypes=["KPIGrid", "CategoryBarChart"],
+)
+POST_CTX = _packed([POST_CONCEPT], MART_COLUMNS + FACT_COLUMNS)
+RATE_CTX = _packed([RATE_CONCEPT], FACT_COLUMNS)
 
 
 # ── (a) gold-shaped mart SQL: zero violations ───────────────────────────
@@ -424,3 +480,275 @@ def test_k_guard_checks_outer_having_only():
         COMPANION_CTX,
     )
     assert [v.kind for v in derived.violations] == ["missing_k_anonymity_suppression"]
+
+
+# ── Part 2: (a) k-anonymity breach on the executed rows ───────────────────
+
+
+def test_k_anonymity_breach_on_small_cohort():
+    """A cohort-count column whose minimum is 0 < min < k is a breach."""
+    df = pd.DataFrame({"school_code": ["A", "B"], "student_count": [3, 12]})
+    result = validate_result_rows(df, POST_CTX)
+    assert isinstance(result, PostToolResult)
+    assert not result.is_valid
+    assert [v.kind for v in result.violations] == ["k_anonymity_breach"]
+    assert result.violations[0].message == (
+        "Column `student_count` contains a cohort of size 3 (minimum is 5)."
+    )
+    assert result.violations[0].repair_hint == (
+        "Filter out cohorts with fewer than 5 students before returning rows."
+    )
+
+
+def test_k_breach_zero_min_and_suppressed_frames_valid():
+    """Rust min_val > 0 guard: zero means no cohort, not a breach; a
+    frame already suppressed to >= k passes; without a k-demanding
+    concept the check is inactive entirely."""
+    zeroed = validate_result_rows(pd.DataFrame({"student_count": [0, 7]}), POST_CTX)
+    assert zeroed.is_valid
+    assert zeroed.violations == []
+    suppressed = validate_result_rows(pd.DataFrame({"student_count": [5, 9]}), POST_CTX)
+    assert suppressed.is_valid
+    # the mart concept carries no k demand, so a 3-student cohort passes
+    no_demand = validate_result_rows(pd.DataFrame({"student_count": [3, 9]}), MART_CTX)
+    assert no_demand.is_valid
+
+
+def test_k_breach_count_column_heuristics():
+    """is_cohort_count_col parity: count / student_n / cohort / bare n,
+    matched case-insensitively; other names are never k-checked."""
+    for name in ("student_count", "student_n", "cohort_size", "n", "Student_Count", "COUNT"):
+        result = validate_result_rows(pd.DataFrame({name: [3]}), POST_CTX)
+        assert [v.kind for v in result.violations] == ["k_anonymity_breach"], name
+    clean = validate_result_rows(pd.DataFrame({"enrollment_days": [3]}), POST_CTX)
+    assert clean.is_valid
+
+
+def test_k_breach_skips_non_integer_columns():
+    """Rust min_integer_value parity: only integer-typed columns are
+    k-checked (a float-typed count is not an Int/UInt Arrow array)."""
+    result = validate_result_rows(pd.DataFrame({"student_count": [3.0, 2.0]}), POST_CTX)
+    assert result.is_valid
+    assert result.violations == []
+
+
+# ── Part 2: (b) rate bounds on the executed rows ──────────────────────────
+
+
+def test_rate_out_of_bounds_rate_0_1_unit():
+    """Rust parity: a rate_0_1 concept bounds rate columns to [0, 1.0001]."""
+    df = pd.DataFrame({"chronic_rate": [0.2, 1.5]})
+    result = validate_result_rows(df, RATE_CTX)
+    assert [v.kind for v in result.violations] == ["rate_out_of_bounds"]
+    assert result.violations[0].message == (
+        "Rate column `chronic_rate` has values outside [0.0, 1.0] (min=0.2000, max=1.5000)."
+    )
+    assert result.violations[0].repair_hint == (
+        "Compute rate as numerator * 1.0 / NULLIF(denominator, 0) "
+        "without multiplying by 100 or summing pre-computed rates."
+    )
+    # a negative rate breaches via the min < 0.0 arm
+    negative = validate_result_rows(pd.DataFrame({"chronic_rate": [-0.2, 0.8]}), RATE_CTX)
+    assert [v.kind for v in negative.violations] == ["rate_out_of_bounds"]
+    # the 1.0001 tolerance edge itself passes (max > 1.0001 strictly)
+    edge = validate_result_rows(pd.DataFrame({"chronic_rate": [0.0, 1.0001]}), RATE_CTX)
+    assert edge.is_valid
+
+
+def test_rate_out_of_bounds_pct_0_100_unit():
+    """The plan's generalization: a pct_0_100 concept bounds rate columns
+    to [0, 100.001] — 150 breaches while percent-scaled mart values pass
+    (a false positive here would tank the treatment arm's mart questions)."""
+    breach = validate_result_rows(pd.DataFrame({"chronic_pct": [150.0]}), POST_CTX)
+    assert [v.kind for v in breach.violations] == ["rate_out_of_bounds"]
+    assert breach.violations[0].message == (
+        "Rate column `chronic_pct` has values outside [0.0, 100.0] (min=150.0000, max=150.0000)."
+    )
+    # the unit picks the bound, not the column name: under a pct_0_100
+    # concept a rate-named column holds percent-scaled values
+    rate_named = validate_result_rows(pd.DataFrame({"chronic_rate": [1.5]}), POST_CTX)
+    assert rate_named.is_valid
+    # real mart-shaped percent values must never trip the guard
+    mart = validate_result_rows(
+        pd.DataFrame({"school_code": ["A", "B"], "ca_chronic_absent_rate_pct": [12.7, 9.5]}),
+        MART_CTX,
+    )
+    assert mart.is_valid
+    assert mart.violations == []
+    # the 100.001 tolerance edge itself passes
+    edge = validate_result_rows(pd.DataFrame({"chronic_pct": [100.001]}), POST_CTX)
+    assert edge.is_valid
+    # rate_0_1 is the tightest when both units match (fail closed)
+    both_units = _packed([RATE_CONCEPT, POST_CONCEPT], FACT_COLUMNS)
+    mixed = validate_result_rows(pd.DataFrame({"chronic_pct": [50.0]}), both_units)
+    assert [v.kind for v in mixed.violations] == ["rate_out_of_bounds"]
+
+
+def test_rate_check_skips_non_finite_and_unbounded_units():
+    """NaN-only rate columns are skipped (Rust is_finite filter) and
+    non-rate units are unbounded — no rate check runs at all."""
+    nan_only = validate_result_rows(pd.DataFrame({"ratio": [float("nan")] * 2}), POST_CTX)
+    assert nan_only.is_valid
+    # the companion concept's unit is count: other units are unbounded
+    unbounded = validate_result_rows(pd.DataFrame({"ratio": [150.0]}), COMPANION_CTX)
+    assert unbounded.is_valid
+
+
+# ── Part 2: (c) clean frame → valid + provenance ─────────────────────────
+
+
+def test_clean_frame_valid_with_provenance():
+    """A clean result validates and carries the full provenance record."""
+    df = pd.DataFrame(
+        {"school_code": ["A", "B"], "student_count": [12, 40], "chronic_pct": [8.3, 91.2]}
+    )
+    result = validate_result_rows(df, POST_CTX)
+    assert result.is_valid
+    assert result.violations == []
+    provenance = result.provenance
+    assert set(provenance) == {
+        "bundle_version",
+        "concept_ids",
+        "source_tables",
+        "k_anonymity_min",
+        "row_count",
+        "generated_at_utc",
+        "validated_by",
+    }
+    assert provenance["bundle_version"] == BUNDLE_VERSION
+    assert provenance["concept_ids"] == ["metric.chronic_absenteeism_student_level"]
+    assert provenance["source_tables"] == sorted({MART_TABLE, FACT_TABLE})
+    assert provenance["k_anonymity_min"] == K_MIN
+    assert provenance["row_count"] == 2
+    assert provenance["validated_by"] == "lfed-ontology-guard-py"
+    generated_at = datetime.fromisoformat(provenance["generated_at_utc"])
+    assert generated_at.utcoffset() is not None  # ISO 8601 with a UTC offset
+
+
+def test_empty_frame_valid_zero_rows():
+    """A zero-row frame is valid; per-column min checks skip empty columns."""
+    df = pd.DataFrame(
+        {
+            "school_code": pd.Series([], dtype="object"),
+            "student_count": pd.Series([], dtype="int64"),
+        }
+    )
+    result = validate_result_rows(df, POST_CTX)
+    assert result.is_valid
+    assert result.violations == []
+    assert result.provenance["row_count"] == 0
+
+
+def test_post_tool_feedback_lines():
+    """PostToolResult.to_slm_feedback renders the same `- [kind] ...` lines
+    the retry channel consumes, violations in column order."""
+    df = pd.DataFrame({"student_count": [3], "chronic_pct": [150.0]})
+    result = validate_result_rows(df, POST_CTX)
+    assert result.to_slm_feedback() == (
+        "- [k_anonymity_breach] Column `student_count` contains a cohort of size 3 "
+        "(minimum is 5). Fix: Filter out cohorts with fewer than 5 students before "
+        "returning rows.\n"
+        "- [rate_out_of_bounds] Rate column `chronic_pct` has values outside [0.0, 100.0] "
+        "(min=150.0000, max=150.0000). Fix: Compute rate as numerator * 1.0 / "
+        "NULLIF(denominator, 0) without multiplying by 100 or summing pre-computed rates."
+    )
+    # a valid result renders an empty feedback string
+    clean = validate_result_rows(pd.DataFrame({"student_count": [7]}), POST_CTX)
+    assert clean.to_slm_feedback() == ""
+
+
+# ── Part 2: (d) Hop-2 GenUI archetype validation ─────────────────────────
+
+
+def test_hop2_valid_archetypes_pass():
+    """A registered archetype allowed by the matched concept is ok; the
+    `component` key alias works; DataTable/FilterBar always pass."""
+    ok, errors = validate_hop2_genui({"archetype": "KPIGrid", "metrics": []}, POST_CTX)
+    assert ok is True
+    assert errors == []
+    rate_ok, rate_errors = validate_hop2_genui({"archetype": "KPIGrid"}, RATE_CTX)
+    assert rate_ok is True
+    assert rate_errors == []
+    alias_ok, alias_errors = validate_hop2_genui({"component": "KPIGrid"}, POST_CTX)
+    assert alias_ok is True
+    assert alias_errors == []
+    # DataTable/FilterBar are exempt from the metric allowlist
+    for archetype in ("DataTable", "FilterBar"):
+        always_ok, always_errors = validate_hop2_genui({"archetype": archetype}, POST_CTX)
+        assert always_ok is True, archetype
+        assert always_errors == []
+    # fallback ctx (no matched concepts) accepts any registered archetype
+    fallback_ok, fallback_errors = validate_hop2_genui(
+        {"archetype": "BudgetVarianceChart"}, FALLBACK_CTX
+    )
+    assert fallback_ok is True
+    assert fallback_errors == []
+
+
+def test_hop2_unknown_archetype():
+    """An archetype outside the six registered React components is unknown
+    (Rust parity: the metric allowlist is still consulted after it)."""
+    ok, errors = validate_hop2_genui({"archetype": "GaugeChart"}, POST_CTX)
+    assert ok is False
+    assert errors == [
+        "- [unknown_archetype] Archetype `GaugeChart` is not registered in desktop/ui/. "
+        "Fix: Use one of: KPIGrid, TimeSeriesChart, CategoryBarChart, "
+        "BudgetVarianceChart, DataTable, FilterBar.",
+        "- [disallowed_archetype_for_metric] Archetype `GaugeChart` is not permitted for "
+        "the matched ontology metric(s). Fix: Switch `archetype` to one of: "
+        "KPIGrid, CategoryBarChart.",
+    ]
+
+
+def test_hop2_disallowed_archetype_for_metric():
+    """A registered archetype outside every matched concept's allowlist is
+    disallowed (DataTable/FilterBar are the always-allowed exceptions)."""
+    ok, errors = validate_hop2_genui({"archetype": "TimeSeriesChart"}, POST_CTX)
+    assert ok is False
+    assert errors == [
+        "- [disallowed_archetype_for_metric] Archetype `TimeSeriesChart` is not permitted "
+        "for the matched ontology metric(s). Fix: Switch `archetype` to one of: "
+        "KPIGrid, CategoryBarChart."
+    ]
+
+
+def test_hop2_malformed_payloads_never_raise():
+    """Review Focus 4: every malformed input returns (False, [message]) —
+    non-dict payloads, a dict without archetype/component, and non-string
+    archetype values all degrade instead of raising."""
+    for bad in (None, [], "KPIGrid", 42, [{"archetype": "KPIGrid"}]):
+        ok, errors = validate_hop2_genui(bad, POST_CTX)
+        assert ok is False, bad
+        assert len(errors) == 1, bad
+        assert errors[0].startswith(
+            "- [invalid_genui_json] Hop 2 payload is not a JSON object. Fix: "
+        ), bad
+    missing_ok, missing_errors = validate_hop2_genui({"title": "Absenteeism"}, POST_CTX)
+    assert missing_ok is False
+    assert missing_errors == [
+        "- [invalid_genui_json] Missing `archetype` string in Hop 2 GenUI payload. "
+        'Fix: Include `"archetype"` set to one of the registered React components.'
+    ]
+    for payload in ({"archetype": 42}, {"component": ["KPIGrid"]}, {}):
+        ok, errors = validate_hop2_genui(payload, POST_CTX)
+        assert ok is False, payload
+        assert errors[0].startswith("- [invalid_genui_json]"), payload
+
+
+def test_hop2_empty_concept_allowlist_skips_metric_check():
+    """Rust parity: concepts with no genui_archetypes express no metric
+    preference, so any registered archetype passes the allowlist check."""
+    no_preference = _concept(
+        "metric.bare",
+        "Bare Metric",
+        "COUNT(*)",
+        [FACT_TABLE],
+        [],
+        False,
+        "count",
+        archetypes=[],
+    )
+    ctx = _packed([no_preference], FACT_COLUMNS)
+    ok, errors = validate_hop2_genui({"archetype": "TimeSeriesChart"}, ctx)
+    assert ok is True
+    assert errors == []
