@@ -31,6 +31,7 @@ from pathlib import Path
 import duckdb
 from data_engine import extract_sql, validate_sql
 from model_inference import generate_sql
+from ontology_pack import OntologyPack
 
 
 @dataclasses.dataclass
@@ -127,6 +128,7 @@ def run_eval(
     two_hop: bool = False,
     prune_k: int = 5,
     max_retries: int = 2,
+    ontology_pack: OntologyPack | None = None,
 ) -> EvalResult:
     """Run the eval harness against a test set with a specified adapter.
 
@@ -134,6 +136,12 @@ def run_eval(
         traces_path: If set, write one JSON line per question with full
             trace data (raw output, extracted SQL, gold, match, latency,
             device, error) for offline review.
+        ontology_pack: If set (the `--ontology-bundle` treatment arm), pass
+            the packer into `generate_two_hop_turn` and copy the ontology
+            turn keys (`matched_concepts`, `ontology_fallback`,
+            `ontology_tokens`, `guard_rejections`, `post_tool_violations`,
+            `provenance`, `hop2_ontology_valid`) into each trace entry.
+            None (the default) keeps the flag-off path byte-identical.
     """
     items = load_test_set(test_set_path)
     result = EvalResult(total=len(items))
@@ -190,6 +198,7 @@ def run_eval(
                     k_tables=prune_k,
                     max_retries=max_retries,
                     max_tokens=max_tokens,
+                    ontology_pack=ontology_pack,
                 )
                 pred_sql = turn["pred_sql"]
                 raw_output = turn["raw_hop1"]
@@ -200,6 +209,19 @@ def run_eval(
                 entry["retries_used"] = retries_used
                 entry["hop2_valid"] = bool(turn["hop2_valid"])
                 entry["hop2_call"] = turn["hop2_call"]
+                # Ontology treatment arm only: copy the new turn keys into
+                # the trace (flag-off turns carry none of them).
+                for key in (
+                    "matched_concepts",
+                    "ontology_fallback",
+                    "ontology_tokens",
+                    "guard_rejections",
+                    "post_tool_violations",
+                    "provenance",
+                    "hop2_ontology_valid",
+                ):
+                    if key in turn:
+                        entry[key] = turn[key]
                 entry["generation_sec"] = round(time.time() - t0, 2)
                 if turn["hop2_valid"]:
                     result.hop2_ui_valid_hits += 1
@@ -286,6 +308,19 @@ def run_eval(
     return result
 
 
+def _load_ontology_pack(bundle_json_path: str | None) -> OntologyPack | None:
+    """Construct the OntologyPack from --ontology-bundle's JSON artifact path.
+
+    The runtime SQLite bundle is the same directory/stem with a `.db` suffix
+    (compile_ontology.py's default artifact pair), so the flag takes the
+    git-diffable JSON path and the packer opens the derived `.db`. A missing
+    bundle fails fast here rather than silently running the control arm.
+    """
+    if not bundle_json_path:
+        return None
+    return OntologyPack(str(Path(bundle_json_path).with_suffix(".db")))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run NL->SQL eval")
     parser.add_argument("--test-set", default="eval_test_set.jsonl")
@@ -306,6 +341,16 @@ def main():
         "--two-hop",
         action="store_true",
         help="Enable Two-Hop GBNF + Top-K Schema Pruning + Self-Healing SQL + Hop 2 UI evaluation",
+    )
+    parser.add_argument(
+        "--ontology-bundle",
+        default=None,
+        help=(
+            "Path to the compiled ontology bundle JSON. Swaps the pruned DDL for the "
+            "packer's certified block and enables the ontology guards (the treatment "
+            "arm); the SQLite packer path is derived by swapping the .json suffix "
+            "for .db. Omit for the flag-off control arm."
+        ),
     )
     parser.add_argument("--prune-k", type=int, default=5, help="Top-K tables to prune per prompt")
     parser.add_argument("--max-retries", type=int, default=2, help="Max self-healing SQL retries")
@@ -333,6 +378,7 @@ def main():
         two_hop=args.two_hop,
         prune_k=args.prune_k,
         max_retries=args.max_retries,
+        ontology_pack=_load_ontology_pack(args.ontology_bundle),
     )
 
     if args.output:

@@ -29,10 +29,14 @@ import threading
 import time
 from collections.abc import Generator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
 
 from prompts import build_prompt
+
+if TYPE_CHECKING:
+    from ontology_pack import OntologyPack
 
 # ── Model configuration ────────────────────────────────────────────────
 
@@ -669,6 +673,7 @@ def generate_two_hop_turn(
     k_tables: int = 5,
     max_retries: int = 2,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    ontology_pack: OntologyPack | None = None,
 ) -> dict:
     """Run the Two-Hop + Self-Healing SQL & Generative UI loop in Python.
 
@@ -679,6 +684,21 @@ def generate_two_hop_turn(
          appending DuckDB's `Candidate bindings` error hint onto the ChatML prompt.
       4. Dynamic `compile_hop2_gbnf(output_columns)` compilation and Hop 2 `render_workspace_ui`
          generation + `validate_hop2_call` verification.
+
+    With `ontology_pack` set (the `--ontology-bundle` treatment arm), the packer
+    runs once per turn: a concept-matched question swaps the pruned DDL for the
+    packer's certified `prompt_block`, while a no-concept-match fallback keeps
+    today's BM25 DDL and allowlists the pruned tables for the guards. The
+    pre-tool SQL guard and post-tool result guard run around
+    `compute_result_summary` — deliberately outside its try/except, so an
+    unexpected guard exception is a loud failure, never a retry — and their
+    rejections feed the same `append_tool_turn` self-healing channel DuckDB
+    binder errors use. The turn dict gains `matched_concepts`,
+    `ontology_fallback`, `ontology_tokens`, `guard_rejections`,
+    `post_tool_violations`, `provenance`, and `hop2_ontology_valid` (the GenUI
+    verdict, separate from the baseline `hop2_valid` accounting). With
+    `ontology_pack=None` (the default) none of those keys exist and the turn
+    is byte-identical to the pack-free path.
     """
     import sys
 
@@ -687,6 +707,13 @@ def generate_two_hop_turn(
         sys.path.insert(0, str(repo_root))
 
     from data_engine import compute_result_summary, extract_sql, format_duckdb_error
+    from ontology_guards import (
+        GuardResult,
+        PostToolResult,
+        validate_hop1_sql,
+        validate_hop2_genui,
+        validate_result_rows,
+    )
     from prompts import append_tool_turn, build_two_hop_prompt
 
     from training.gbnf_compiler import (
@@ -714,8 +741,14 @@ def generate_two_hop_turn(
         full_schema = _unified_schema_cache
 
     pruned_schema = select_top_k_tables(user_question, full_schema, k=k_tables)
-    pruned_ddl = format_pruned_ddl(pruned_schema)
-    chatml_prompt = build_two_hop_prompt(user_question, pruned_ddl)
+    packed = ontology_pack.pack_for_query(user_question) if ontology_pack is not None else None
+    if packed is not None and not packed.fallback:
+        # Treatment arm: the packer's certified block replaces the pruned DDL.
+        context_block: str = packed.prompt_block
+    else:
+        # Flag off, or a no-concept-match fallback: today's BM25 DDL path.
+        context_block = format_pruned_ddl(pruned_schema)
+    chatml_prompt = build_two_hop_prompt(user_question, context_block)
     hop1_gbnf = compile_hop1_gbnf()
 
     def _invoke_with_optional_grammar(prompt_text: str, gbnf_text: str):
@@ -738,27 +771,104 @@ def generate_two_hop_turn(
             )
 
     self_healing_errors: list[dict] = []
+    guard_rejections: list[dict] = []
+    post_tool_violations: list[dict] = []
+    provenance: dict | None = None
     final_sql = ""
     raw_hop1 = ""
     result_summary: dict | None = None
 
+    def _reject_via_retry_channel(
+        prompt: str,
+        target: list[dict],
+        attempt: int,
+        guard_outcome: GuardResult | PostToolResult,
+        final_message: str,
+    ) -> str:
+        """Record one guard rejection and feed it into the Hop 1b retry channel.
+
+        The synthetic payload mirrors `format_duckdb_error`'s keys (status /
+        error_type / message) with the guard's `to_slm_feedback()` text in the
+        message field, so a rejection consumes a retry exactly like a DuckDB
+        binder error; the final attempt fails loudly instead of running a
+        rejected query.
+        """
+        feedback = guard_outcome.to_slm_feedback()
+        err_payload = {
+            "status": "error",
+            "error_type": "OntologyGuardError",
+            "message": feedback,
+        }
+        self_healing_errors.append(err_payload)
+        target.append(
+            {
+                "attempt": attempt,
+                "kind": ",".join(v.kind for v in guard_outcome.violations),
+                "message": feedback,
+            }
+        )
+        if attempt >= max_retries:
+            raise ValueError(f"{final_message}: {feedback}")
+        return append_tool_turn(prompt, raw_hop1, err_payload)
+
     for attempt in range(max_retries + 1):
         resp = _invoke_with_optional_grammar(chatml_prompt, hop1_gbnf)
         raw_hop1 = resp["choices"][0]["text"]
+
+        # Pre-tool ontology guard — outside the try/except on purpose: a
+        # rejection is a model error feeding the retry channel, but an
+        # unexpected guard exception must propagate as a loud failure
+        # instead of being mistaken for one. In fallback mode the guard
+        # allowlists the BM25-pruned tables the model actually saw.
+        if packed is not None:
+            guard = validate_hop1_sql(
+                extract_sql(raw_hop1),
+                packed,
+                extra_allowed_tables=list(pruned_schema) if packed.fallback else None,
+            )
+            if not guard.is_valid:
+                chatml_prompt = _reject_via_retry_channel(
+                    chatml_prompt,
+                    guard_rejections,
+                    attempt,
+                    guard,
+                    "Ontology guard rejected the final Hop 1 attempt",
+                )
+                continue
+
         try:
-            final_sql, _df, result_summary = compute_result_summary(
+            final_sql, result_df, result_summary = compute_result_summary(
                 conn,
                 raw_hop1,
                 query_id=f"q_attempt_{attempt}",
             )
-            chatml_prompt = append_tool_turn(chatml_prompt, raw_hop1, result_summary)
-            break
         except Exception as exc:
             err_payload = format_duckdb_error(exc)
             self_healing_errors.append(err_payload)
             if attempt >= max_retries:
                 raise
             chatml_prompt = append_tool_turn(chatml_prompt, raw_hop1, err_payload)
+            continue
+
+        # Post-tool ontology guard on the executed rows — also outside the
+        # try/except: k-anonymity / rate-bound violations reject the result
+        # through the same retry channel, and the provenance record is
+        # attached on success (fallback turns carry it too, concept-free).
+        if packed is not None:
+            post = validate_result_rows(result_df, packed)
+            if not post.is_valid:
+                chatml_prompt = _reject_via_retry_channel(
+                    chatml_prompt,
+                    post_tool_violations,
+                    attempt,
+                    post,
+                    "Ontology result guard rejected the final Hop 1 rows",
+                )
+                continue
+            provenance = post.provenance
+
+        chatml_prompt = append_tool_turn(chatml_prompt, raw_hop1, result_summary)
+        break
 
     assert result_summary is not None
     output_cols = [c["name"] for c in result_summary.get("columns", [])]
@@ -767,6 +877,7 @@ def generate_two_hop_turn(
     hop2_call: dict | None = None
     hop2_valid = False
     hop2_errors: list[str] = []
+    hop2_ontology_valid: bool | None = None
     try:
         import json
 
@@ -781,14 +892,26 @@ def generate_two_hop_turn(
                     hop2_call = candidate_hop2
                     hop2_valid = True
                     hop2_errors = []
+                    if packed is not None:
+                        # Ontology GenUI verdict — recorded separately from
+                        # hop2_valid so the baseline hop-2 accounting stays
+                        # comparable: every component of the generated call
+                        # must be a registered archetype the matched
+                        # metric(s) permit (DataTable/FilterBar exempt).
+                        hop2_ontology_valid = all(
+                            validate_hop2_genui(component, packed)[0]
+                            for component in candidate_hop2["arguments"]["components"]
+                        )
     except Exception:
         hop2_call = None
 
     if hop2_call is None:
         hop2_call = synthesize_semantic_hop2_ui(user_question, result_summary)
         hop2_valid, hop2_errors = validate_hop2_call(hop2_call, result_summary=result_summary)
+        # hop2_ontology_valid stays None: the payload came from fallback
+        # synthesis, not model generation.
 
-    return {
+    turn = {
         "question": user_question,
         "pruned_tables": list(pruned_schema.keys()),
         "raw_hop1": raw_hop1,
@@ -802,3 +925,18 @@ def generate_two_hop_turn(
         "hop2_valid": hop2_valid,
         "hop2_errors": hop2_errors,
     }
+    if packed is not None:
+        # Treatment arm only — with ontology_pack=None none of these keys
+        # exist and the turn dict is byte-identical to the pack-free path.
+        turn.update(
+            {
+                "matched_concepts": [concept["id"] for concept in packed.matched_concepts],
+                "ontology_fallback": packed.fallback,
+                "ontology_tokens": packed.estimated_tokens,
+                "guard_rejections": guard_rejections,
+                "post_tool_violations": post_tool_violations,
+                "provenance": provenance,
+                "hop2_ontology_valid": hop2_ontology_valid,
+            }
+        )
+    return turn
