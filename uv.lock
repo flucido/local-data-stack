@@ -2036,8 +2036,8 @@ nl-query = [
 requires-dist = [
     { name = "accelerate", marker = "extra == 'nl-query'", specifier = ">=1.0.0" },
     { name = "bitsandbytes", marker = "extra == 'nl-query'", specifier = ">=0.44.0" },
-    { name = "black", marker = "extra == 'all'", specifier = ">=23.0.0" },
-    { name = "black", marker = "extra == 'dev'", specifier = ">=23.0.0" },
+    { name = "black", marker = "extra == 'all'", specifier = ">=24.0.0,<26.0.0" },
+    { name = "black", marker = "extra == 'dev'", specifier = ">=24.0.0,<26.0.0" },
     { name = "cryptography", specifier = ">=48.0.1" },
     { name = "dbt-duckdb", specifier = ">=1.6.0" },
     { name = "deltalake", specifier = ">=0.10.0" },
