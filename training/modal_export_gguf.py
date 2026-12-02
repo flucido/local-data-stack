@@ -111,7 +111,12 @@ def _ensure_lfm3_converter_support(ckpt_dir: Path) -> None:
     gpu="A100-80GB",
     cpu=8.0,
     memory=65536,
-    ephemeral_disk=200 * 1024,
+    # Modal's ephemeral-disk request bounds now start at 524,288 MiB
+    # (512 GiB) — the 200 GiB Task-13 set is rejected at deploy/registration
+    # ("Function disk request out of bounds"). 512 GiB comfortably holds
+    # the merged bf16 (~28 GB) + f16 GGUF (~28 GB) + Q4 (~8.4 GB) +
+    # llama.cpp build artifacts.
+    ephemeral_disk=512 * 1024,
     volumes={"/vol": train_vol, "/gguf": gguf_vol},
     secrets=[modal.Secret.from_name("huggingface-secret")],
     timeout=14400,
