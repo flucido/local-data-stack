@@ -102,6 +102,34 @@ def _ensure_lfm3_converter_support(ckpt_dir: Path) -> None:
         conv_script.write_text(patched, encoding="utf-8")
 
 
+def _dequantize_merged_model(merged_model: Any, dtype: Any) -> Any:
+    """Dequantize a bnb-4bit merged model to plain tensors before saving.
+
+    peft's `merge_and_unload` on a bitsandbytes base folds the LoRA deltas
+    INTO the 4-bit weights (dequant→add→requant per module — its own
+    rounding-error warning), so the merged model still carries
+    `bitsandbytes.nn.Linear4bit` modules. transformers 5.x then cannot save
+    it: `save_pretrained` tries to revert the load-time weight conversions
+    (`revert_weight_conversion`) and the quantization op has no
+    `reverse_op` (NotImplementedError — the 2026-12-02 export run
+    ta-01M8VKAYA6WYEQ9AX2JXAB5QTR died there). The GGUF converter needs
+    real tensors anyway, so use transformers' own QLoRA-merge helpers:
+    `hf_quantizer.dequantize` (bitsandbytes `dequantize_and_replace`,
+    documented for "specific usecases such as QLoRA adapters merging"),
+    then `remove_quantization_config` (drops `hf_quantizer`, `config.
+    quantization_config`, `quantization_method`, and the
+    `_weight_conversions` records) — so `save_pretrained` writes a clean
+    bf16 checkpoint. A model without a quantizer (the non-bnb branches)
+    passes through untouched.
+    """
+    hf_quantizer = getattr(merged_model, "hf_quantizer", None)
+    if hf_quantizer is None:
+        return merged_model
+    merged_model = hf_quantizer.dequantize(merged_model, dtype=dtype)
+    hf_quantizer.remove_quantization_config(merged_model)
+    return merged_model
+
+
 @app.function(
     image=export_image,
     # GPU + RAM + ephemeral disk: the 14B branch's merge is a dequantize
@@ -175,7 +203,8 @@ def export_two_hop_gguf(
     print(f"☁️ Downloading base checkpoint: {branch_cfg.base_model_id}")
     base_dir = snapshot_download(repo_id=branch_cfg.base_model_id, token=hf_token)
 
-    # 1. Merge-LoRA-then-quantize: peft merge_and_unload -> merged bf16 on disk
+    # 1. Merge-LoRA-then-quantize: peft merge_and_unload -> dequantize to
+    # plain bf16 -> merged bf16 on disk
     merged_dir = Path("/tmp/merged-bf16")
     if merged_dir.exists():
         shutil.rmtree(merged_dir)
@@ -186,12 +215,22 @@ def export_two_hop_gguf(
         dtype=torch.bfloat16,
         trust_remote_code=True,
         # The 14B base is recorded as a bnb-4bit checkpoint: it loads in
-        # its 4-bit form (CUDA) and peft dequantizes during the merge.
+        # its 4-bit form (CUDA). peft merges the adapter INTO those
+        # quantized weights (dequant→add→requant per module, its own
+        # rounding-error warning) — the merge does NOT dequantize the
+        # model, so the dequantize step below must run before saving.
         device_map="cuda:0",
     )
     merged_model = PeftModel.from_pretrained(base_model, str(work_adapter))
     merged_model = merged_model.merge_and_unload()
     merged_model.config.use_cache = True
+    # The merged model still holds bitsandbytes Linear4bit modules with
+    # the folded deltas; transformers 5.x cannot save that form (its
+    # save path tries to revert the load-time quantization conversions
+    # and fails with NotImplementedError) and the GGUF converter needs
+    # real tensors anyway — dequantize via transformers' own QLoRA-merge
+    # helpers before the save.
+    merged_model = _dequantize_merged_model(merged_model, dtype=torch.bfloat16)
     merged_model.save_pretrained(str(merged_dir), safe_serialization=True)
     del merged_model, base_model
     torch.cuda.empty_cache()
