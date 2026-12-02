@@ -130,6 +130,30 @@ def _dequantize_merged_model(merged_model: Any, dtype: Any) -> Any:
     return merged_model
 
 
+# The base-snapshot files that must never ride along into a merged save:
+# its own config.json (the merged save wrote the dequantized model's own
+# config) and its own sharded-weights index — a weight map for the base's
+# model-0000X-of-NNNNNN.safetensors layout that does not match the merged
+# dir's layout, and which convert_hf_to_gguf.py trusts blindly when
+# present (FileNotFoundError on the referenced shards).
+_BASE_AUX_SKIP = frozenset({"config.json", "model.safetensors.index.json"})
+
+
+def _copy_base_aux_files(base_dir: Path, merged_dir: Path) -> None:
+    """Ship the base's tokenizer/vocab/template files into the merged
+    save (the GGUF converter needs the vocab alongside the weights),
+    skipping the files that describe the BASE's own weight layout and
+    never overwriting anything the merged save already wrote."""
+    for fname in os.listdir(base_dir):
+        if fname in _BASE_AUX_SKIP:
+            continue
+        if fname.endswith((".json", ".model", ".txt", ".jinja")):
+            src_f = Path(base_dir) / fname
+            dst_f = merged_dir / fname
+            if src_f.is_file() and not dst_f.exists():
+                shutil.copy2(src_f, dst_f)
+
+
 @app.function(
     image=export_image,
     # GPU + RAM + ephemeral disk: the 14B branch's merge is a dequantize
@@ -236,16 +260,11 @@ def export_two_hop_gguf(
     torch.cuda.empty_cache()
 
     # The GGUF converter needs the tokenizer files (vocab) alongside the
-    # merged weights; skip the base's config.json — the merged save already
-    # wrote the dequantized model's own.
-    for fname in os.listdir(base_dir):
-        if fname == "config.json":
-            continue
-        if fname.endswith((".json", ".model", ".txt", ".jinja")):
-            src_f = Path(base_dir) / fname
-            dst_f = merged_dir / fname
-            if src_f.is_file() and not dst_f.exists():
-                shutil.copy2(src_f, dst_f)
+    # merged weights; the base's own config.json and its sharded-weights
+    # index stay behind (the merged save wrote the dequantized model's
+    # own config, and the base's index describes weight files that do
+    # not exist in the merged dir).
+    _copy_base_aux_files(base_dir, merged_dir)
 
     _ensure_lfm3_converter_support(merged_dir)
 

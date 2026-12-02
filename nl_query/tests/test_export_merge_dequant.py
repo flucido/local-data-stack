@@ -176,3 +176,67 @@ def test_export_wiring_dequantizes_between_merge_and_save():
     save = body.find("merged_model.save_pretrained(str(merged_dir)")
     assert -1 not in (merge, dequant, save)
     assert merge < dequant < save, "dequantize must run between merge and save"
+
+
+# ── the base-aux copy step (tokenizer files in; stale weight maps out) ─────
+
+
+def _make_base_dir(root: Path) -> Path:
+    """A fake bnb-4bit base snapshot: tokenizer files plus the two files
+    that must never ride along into a merged save — its own config.json
+    and its own sharded-weights index (weight map for the base's
+    model-0000X-of-00002.safetensors, which do not exist in the merged
+    dir and which convert_hf_to_gguf.py trusts blindly)."""
+    base = root / "base_snapshot"
+    base.mkdir()
+    for fname in (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt",
+        "chat_template.jinja",
+        "generation_config.json",
+        "config.json",
+        "model.safetensors.index.json",
+    ):
+        (base / fname).write_text("{}" if fname.endswith(".json") else "x", encoding="utf-8")
+    return base
+
+
+def test_copy_base_aux_files_ships_tokenizer_but_not_weight_maps(tmp_path):
+    base = _make_base_dir(tmp_path)
+    merged = tmp_path / "merged-bf16"
+    merged.mkdir()
+    (merged / "model.safetensors").write_bytes(b"\x00" * 16)  # the merged save
+    (merged / "config.json").write_text('{"dtype": "bfloat16"}', encoding="utf-8")  # its own config
+
+    modal_export_gguf._copy_base_aux_files(base, merged)
+
+    shipped = {p.name for p in merged.iterdir()}
+    # tokenizer/vocab/template/config files ride along …
+    assert {
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt",
+        "chat_template.jinja",
+        "generation_config.json",
+    } <= shipped
+    # … but never the base's config.json (the merged save wrote its own)
+    # and never the base's stale weight-map index — the merged dir holds
+    # the merged save's own layout, and convert_hf_to_gguf.py trusts a
+    # present index blindly (FileNotFoundError on the referenced shards,
+    # the 2026-12-02 attempt-2 export failure).
+    assert "model.safetensors.index.json" not in shipped
+    assert (merged / "config.json").read_text(encoding="utf-8") == '{"dtype": "bfloat16"}'
+
+
+def test_copy_base_aux_files_never_overwrites_merged_artifacts(tmp_path):
+    base = _make_base_dir(tmp_path)
+    merged = tmp_path / "merged-bf16"
+    merged.mkdir()
+    (merged / "tokenizer_config.json").write_text("MERGED-OWN", encoding="utf-8")
+
+    modal_export_gguf._copy_base_aux_files(base, merged)
+
+    assert (merged / "tokenizer_config.json").read_text(encoding="utf-8") == "MERGED-OWN"
