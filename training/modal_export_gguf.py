@@ -1,16 +1,27 @@
 """
-modal_export_gguf.py — Isolated Modal Container for `LiquidAI/LFM3-1.7B` Calibrated `Q8_0` GGUF Export.
+modal_export_gguf.py — Isolated Modal Container for the Two-Hop GGUF Export,
+branch-parameterized via `training/train_config.py` (Task 13).
+
+Merge-LoRA-then-quantize: the train script publishes a peft LoRA adapter; this
+container merges it back into the branch's base checkpoint (peft
+`merge_and_unload`) before quantizing, and the export tier is per-branch —
+`qwen2.5-coder-14b` → `Q4_K_M` (a 14B Q8_0 does not fit the 16 GB desktop),
+`lfm2.5-8b-a1b` → `Q8_0`.
 
 Follows `hackathonDocs/TRAINING_PLAYBOOK.md` Rule #6 and Product Spec §6.5:
   1. Runs in an isolated Modal container (`lfed-lfm3-gguf-exporter`) separate from the training container.
-  2. Converts `/vol/checkpoints/lfm3-1.7b-two-hop-bf16` (or downloads `KDDSTLC/lfed-lfm3-1.7b-two-hop-bf16`)
-     to `f16` GGUF via `llama.cpp/convert_hf_to_gguf.py`.
-  3. Computes an importance matrix (`imatrix.dat`) with `llama-imatrix` over the 200-sample
-     Two-Hop domain calibration corpus (`/vol/calibration_sql_genui.txt`) when supported by the
-     architecture, and quantizes to `Q8_0` (`lfed-lfm3-1.7b-two-hop-Q8_0.gguf`, ~1.84 GB) so the
-     13 width-7 depthwise short-convolution (`Lfm3ShortConv`) kernels suffer zero precision loss.
-  4. Copies the final GGUF to `/gguf/lfed-lfm3-1.7b-two-hop-Q8_0.gguf` (`lfed-gguf-export` volume)
-     and publishes to Hugging Face Hub (`KDDSTLC/lfed-lfm3-1.7b-two-hop-gguf`).
+  2. Resolves the branch config, downloads the trained LoRA adapter from
+     `/vol/checkpoints/<branch>-two-hop-adapter` (or the branch's Hub
+     `bf16_repo` as fallback) and the base checkpoint from its recorded id.
+  3. Merges adapter into base (`merge_and_unload`) → bf16 on disk → `f16` GGUF
+     via `llama.cpp/convert_hf_to_gguf.py`, computes an importance matrix
+     (`imatrix.dat`) with `llama-imatrix` over the 200-sample Two-Hop domain
+     calibration corpus when supported by the architecture, and quantizes to
+     the branch's export tier.
+  4. Copies the final GGUF to `/gguf/lfed-<branch>-two-hop-<tier>.gguf`
+     (`lfed-gguf-export` volume) and publishes to Hugging Face Hub (the
+     branch's `gguf_repo` — NEW ids, distinct from the frozen
+     `KDDSTLC/lfed-lfm3-1.7b-*` set).
 """
 
 from __future__ import annotations
@@ -18,6 +29,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -25,9 +37,6 @@ from typing import Any
 import modal
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-HF_BF16_MODEL_REPO = "KDDSTLC/lfed-lfm3-1.7b-two-hop-bf16"
-HF_GGUF_REPO = "KDDSTLC/lfed-lfm3-1.7b-two-hop-gguf"
-GGUF_FILENAME = "lfed-lfm3-1.7b-two-hop-Q8_0.gguf"
 
 app = modal.App("lfed-lfm3-gguf-exporter")
 train_vol = modal.Volume.from_name("lfed-training-data", create_if_missing=True)
@@ -40,6 +49,13 @@ export_image = (
         "ninja>=1.11.0",
         "torch>=2.5.0",
         "transformers>=5.12.0",
+        # Task 13: peft merges the trained adapter into the base;
+        # bitsandbytes loads the legacy 14B base checkpoint in its
+        # recorded 4-bit form (dequantize-merge needs it); accelerate
+        # backs device_map.
+        "peft>=0.14.0",
+        "bitsandbytes>=0.45.0",
+        "accelerate>=1.2.0",
         "huggingface_hub>=0.28.0",
         "safetensors>=0.4.5",
         "sentencepiece>=0.2.0",
@@ -51,6 +67,13 @@ export_image = (
         "python3 -c \"import urllib.request, tarfile; urllib.request.urlretrieve('https://github.com/ggml-org/llama.cpp/archive/refs/heads/master.tar.gz', '/tmp/llama.tar.gz'); tf=tarfile.open('/tmp/llama.tar.gz'); tf.extractall('/opt'); import os; os.rename('/opt/llama.cpp-master', '/opt/llama.cpp')\"",
         "cmake -S /opt/llama.cpp -B /opt/llama.cpp/build -DGGML_CUDA=OFF -DLLAMA_CURL=OFF",
         "cmake --build /opt/llama.cpp/build --config Release -j $(nproc) --target llama-quantize llama-imatrix",
+    )
+    .add_local_dir(
+        str(PROJECT_ROOT / "training"),
+        remote_path="/root/project/training",
+        # train_config.py must be importable in-container (the branch
+        # lookups); no data side-effects need to ship.
+        ignore=["*.jsonl", "__pycache__", "*.pyc"],
     )
     .add_local_file(
         str(PROJECT_ROOT / "training" / "calibration_sql_genui.txt"),
@@ -81,47 +104,116 @@ def _ensure_lfm3_converter_support(ckpt_dir: Path) -> None:
 
 @app.function(
     image=export_image,
+    # GPU + RAM + ephemeral disk: the 14B branch's merge is a dequantize
+    # (its base is recorded as a bnb-4bit checkpoint — CUDA-only), and its
+    # merged bf16 (~28 GB) + f16 GGUF intermediate (~28 GB) far exceed the
+    # 1.7B-era defaults.
+    gpu="A100-80GB",
     cpu=8.0,
-    memory=32768,
+    memory=65536,
+    ephemeral_disk=200 * 1024,
     volumes={"/vol": train_vol, "/gguf": gguf_vol},
     secrets=[modal.Secret.from_name("huggingface-secret")],
-    timeout=7200,
+    timeout=14400,
 )
-def export_lfm3_q8_gguf(
-    quant_type: str = "Q8_0",
+def export_two_hop_gguf(
+    branch: str = "qwen2.5-coder-14b",
     use_imatrix: bool = True,
     push_to_hf: bool = True,
 ) -> dict[str, Any]:
-    """Convert fine-tuned `LiquidAI/LFM3-1.7B` bf16 checkpoint to calibrated `Q8_0` GGUF and push to HF."""
+    """Merge the branch's trained LoRA adapter into its base checkpoint,
+    convert to f16 GGUF, calibrate with llama-imatrix, and quantize to the
+    branch's pinned tier (14B → `Q4_K_M`, 8B → `Q8_0`).
+
+    `branch` is a `train_config.BASES` key: the base checkpoint id, the
+    adapter's home (volume or the branch's Hub `bf16_repo`), the quant
+    tier, and the target `gguf_repo` all come from the branch config —
+    a config lookup, not a code path.
+    """
+    import torch
     from huggingface_hub import HfApi, snapshot_download
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM
+
+    if "/root/project" not in sys.path:
+        sys.path.insert(0, "/root/project")
+
+    from training.train_config import resolve_branch
 
     t0 = time.time()
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+
+    branch_cfg = resolve_branch(branch)
+    if branch_cfg.preflight_note:
+        print(f"⚠️  Branch '{branch}' viability caveat: {branch_cfg.preflight_note}")
+
+    # The published GGUF filename mirrors the legacy scheme:
+    # lfed-<branch>-two-hop-<tier>.gguf, derived from the gguf repo id.
+    repo_slug = branch_cfg.gguf_repo.split("/")[-1].removesuffix("-gguf")
+    gguf_filename = f"{repo_slug}-{branch_cfg.export_tier}.gguf"
+
     train_vol.reload()
 
-    vol_ckpt = Path("/vol/checkpoints/lfm3-1.7b-two-hop-bf16")
-    work_ckpt = Path("/tmp/lfm3-bf16-src")
-    if work_ckpt.exists():
-        shutil.rmtree(work_ckpt)
+    # 0. The trained LoRA adapter: training volume first, Hub fallback
+    vol_adapter = Path(f"/vol/checkpoints/{branch}-two-hop-adapter")
+    work_adapter = Path("/tmp/lora-adapter-src")
+    if work_adapter.exists():
+        shutil.rmtree(work_adapter)
 
-    if vol_ckpt.exists() and any(vol_ckpt.glob("*.safetensors")):
-        print(f"📂 Copying fine-tuned bf16 checkpoint from Modal volume: {vol_ckpt}")
-        shutil.copytree(str(vol_ckpt), str(work_ckpt))
+    if vol_adapter.exists() and (vol_adapter / "adapter_config.json").exists():
+        print(f"📂 Copying trained LoRA adapter from Modal volume: {vol_adapter}")
+        shutil.copytree(str(vol_adapter), str(work_adapter))
     else:
-        print(f"☁️ Downloading fine-tuned bf16 checkpoint from HF Hub: {HF_BF16_MODEL_REPO}")
-        snapshot_download(repo_id=HF_BF16_MODEL_REPO, local_dir=str(work_ckpt), token=hf_token)
+        print(f"☁️ Downloading trained LoRA adapter from HF Hub: {branch_cfg.bf16_repo}")
+        snapshot_download(repo_id=branch_cfg.bf16_repo, local_dir=str(work_adapter), token=hf_token)
 
-    _ensure_lfm3_converter_support(work_ckpt)
+    print(f"☁️ Downloading base checkpoint: {branch_cfg.base_model_id}")
+    base_dir = snapshot_download(repo_id=branch_cfg.base_model_id, token=hf_token)
 
-    f16_gguf = Path("/tmp/lfed-lfm3-1.7b-two-hop-f16.gguf")
-    q8_gguf = Path(f"/tmp/{GGUF_FILENAME}")
-    imatrix_path = Path("/tmp/lfm3_imatrix.dat")
+    # 1. Merge-LoRA-then-quantize: peft merge_and_unload -> merged bf16 on disk
+    merged_dir = Path("/tmp/merged-bf16")
+    if merged_dir.exists():
+        shutil.rmtree(merged_dir)
+    merged_dir.mkdir(parents=True, exist_ok=True)
+    print(f"🔀 Merging LoRA adapter (r={branch_cfg.lora_r}) into {branch_cfg.base_model_id}...")
+    base_model = AutoModelForCausalLM.from_pretrained(
+        base_dir,
+        dtype=torch.bfloat16,
+        trust_remote_code=True,
+        # The 14B base is recorded as a bnb-4bit checkpoint: it loads in
+        # its 4-bit form (CUDA) and peft dequantizes during the merge.
+        device_map="cuda:0",
+    )
+    merged_model = PeftModel.from_pretrained(base_model, str(work_adapter))
+    merged_model = merged_model.merge_and_unload()
+    merged_model.config.use_cache = True
+    merged_model.save_pretrained(str(merged_dir), safe_serialization=True)
+    del merged_model, base_model
+    torch.cuda.empty_cache()
 
-    # 1. Convert HF bf16 -> f16 GGUF
+    # The GGUF converter needs the tokenizer files (vocab) alongside the
+    # merged weights; skip the base's config.json — the merged save already
+    # wrote the dequantized model's own.
+    for fname in os.listdir(base_dir):
+        if fname == "config.json":
+            continue
+        if fname.endswith((".json", ".model", ".txt", ".jinja")):
+            src_f = Path(base_dir) / fname
+            dst_f = merged_dir / fname
+            if src_f.is_file() and not dst_f.exists():
+                shutil.copy2(src_f, dst_f)
+
+    _ensure_lfm3_converter_support(merged_dir)
+
+    f16_gguf = Path(f"/tmp/{repo_slug}-f16.gguf")
+    quant_gguf = Path(f"/tmp/{gguf_filename}")
+    imatrix_path = Path("/tmp/two_hop_imatrix.dat")
+
+    # 2. Convert merged bf16 -> f16 GGUF
     cmd_convert = [
         "python3",
         "/opt/llama.cpp/convert_hf_to_gguf.py",
-        str(work_ckpt),
+        str(merged_dir),
         "--outfile",
         str(f16_gguf),
         "--outtype",
@@ -132,7 +224,7 @@ def export_lfm3_q8_gguf(
     f16_size_mb = round(f16_gguf.stat().st_size / (1024 * 1024), 1)
     print(f"✅ Created f16 GGUF ({f16_size_mb} MB): {f16_gguf}")
 
-    # 2. Compute calibration importance matrix with llama-imatrix if requested
+    # 3. Compute calibration importance matrix with llama-imatrix if requested
     imatrix_used = False
     cal_file = Path("/opt/calibration_sql_genui.txt")
     if use_imatrix and cal_file.exists():
@@ -159,67 +251,71 @@ def export_lfm3_q8_gguf(
         else:
             print(f"⚠️ llama-imatrix skipped/fallback (code {res.returncode}): {res.stderr[-300:]}")
 
-    # 3. Quantize f16 -> Q8_0
+    # 4. Quantize f16 -> the branch's pinned tier (14B Q4_K_M, 8B Q8_0)
     cmd_quant = ["/opt/llama.cpp/build/bin/llama-quantize"]
     if imatrix_used:
         cmd_quant.extend(["--imatrix", str(imatrix_path)])
-    cmd_quant.extend([str(f16_gguf), str(q8_gguf), quant_type])
+    cmd_quant.extend([str(f16_gguf), str(quant_gguf), branch_cfg.export_tier])
 
-    print(f"⚙️ Quantizing to {quant_type}: {' '.join(cmd_quant)}")
+    print(f"⚙️ Quantizing to {branch_cfg.export_tier}: {' '.join(cmd_quant)}")
     subprocess.run(cmd_quant, check=True)
-    q8_size_mb = round(q8_gguf.stat().st_size / (1024 * 1024), 1)
-    print(f"✅ Quantized {quant_type} GGUF ({q8_size_mb} MB): {q8_gguf}")
+    quant_size_mb = round(quant_gguf.stat().st_size / (1024 * 1024), 1)
+    print(f"✅ Quantized {branch_cfg.export_tier} GGUF ({quant_size_mb} MB): {quant_gguf}")
 
-    # 4. Copy to Modal Volume `lfed-gguf-export` using shutil.copy2 (never os.rename across mounts)
-    vol_dest = Path(f"/gguf/{GGUF_FILENAME}")
-    shutil.copy2(str(q8_gguf), str(vol_dest))
+    # 5. Copy to Modal Volume `lfed-gguf-export` using shutil.copy2 (never os.rename across mounts)
+    vol_dest = Path(f"/gguf/{gguf_filename}")
+    shutil.copy2(str(quant_gguf), str(vol_dest))
     gguf_vol.commit()
     print(f"💾 Saved GGUF to Modal volume `lfed-gguf-export`: {vol_dest}")
 
-    # 5. Upload to Hugging Face Hub (`KDDSTLC/lfed-lfm3-1.7b-two-hop-gguf`)
+    # 6. Upload to Hugging Face Hub (the branch's NEW gguf repo)
     if push_to_hf:
-        print(f"☁️ Uploading {GGUF_FILENAME} to Hugging Face Hub ({HF_GGUF_REPO})...")
+        print(f"☁️ Uploading {gguf_filename} to Hugging Face Hub ({branch_cfg.gguf_repo})...")
         api = HfApi(token=hf_token)
-        api.create_repo(repo_id=HF_GGUF_REPO, repo_type="model", exist_ok=True)
+        api.create_repo(repo_id=branch_cfg.gguf_repo, repo_type="model", exist_ok=True)
         api.upload_file(
-            path_or_fileobj=str(q8_gguf),
-            path_in_repo=GGUF_FILENAME,
-            repo_id=HF_GGUF_REPO,
+            path_or_fileobj=str(quant_gguf),
+            path_in_repo=gguf_filename,
+            repo_id=branch_cfg.gguf_repo,
             repo_type="model",
-            commit_message=f"Upload calibrated {quant_type} GGUF for LiquidAI/LFM3-1.7B Two-Hop ({q8_size_mb} MB)",
+            commit_message=(
+                f"Upload calibrated {branch_cfg.export_tier} GGUF for the {branch} "
+                f"two-hop branch ({quant_size_mb} MB)"
+            ),
         )
         readme_md = f"""---
-base_model: {HF_BF16_MODEL_REPO}
+base_model: {branch_cfg.bf16_repo}
 tags:
   - gguf
-  - lfm3
+  - two-hop
   - duckdb
   - text-to-sql
   - generative-ui
 ---
 
-# {HF_GGUF_REPO}
+# {branch_cfg.gguf_repo}
 
-Calibrated `{quant_type}` GGUF export (`{q8_size_mb} MB`) of **`{HF_BF16_MODEL_REPO}`** (`LiquidAI/LFM3-1.7B` fine-tuned in native `bfloat16` on 3,000 verified Multi-Turn Two-Hop trajectories across K-12 Education and Personal Finance & Budget).
+Calibrated `{branch_cfg.export_tier}` GGUF export (`{quant_size_mb} MB`) of **`{branch_cfg.bf16_repo}`** — the `{branch}` branch: LoRA r{branch_cfg.lora_r} over `{branch_cfg.base_model_id}`, merged via peft `merge_and_unload` before quantization, trained on the verified Multi-Turn Two-Hop trajectories across K-12 Education and Personal Finance & Budget.
 """
         Path("/tmp/README_GGUF.md").write_text(readme_md, encoding="utf-8")
         api.upload_file(
             path_or_fileobj="/tmp/README_GGUF.md",
             path_in_repo="README.md",
-            repo_id=HF_GGUF_REPO,
+            repo_id=branch_cfg.gguf_repo,
             repo_type="model",
             commit_message="Add GGUF model card",
         )
-        print(f"✅ Published GGUF: https://huggingface.co/{HF_GGUF_REPO}")
+        print(f"✅ Published GGUF: https://huggingface.co/{branch_cfg.gguf_repo}")
 
     elapsed = round(time.time() - t0, 1)
     return {
-        "hf_gguf_repo": HF_GGUF_REPO,
-        "gguf_filename": GGUF_FILENAME,
-        "quant_type": quant_type,
+        "branch": branch,
+        "hf_gguf_repo": branch_cfg.gguf_repo,
+        "gguf_filename": gguf_filename,
+        "quant_type": branch_cfg.export_tier,
         "imatrix_used": imatrix_used,
         "f16_size_mb": f16_size_mb,
-        "q8_size_mb": q8_size_mb,
+        "gguf_size_mb": quant_size_mb,
         "volume_path": str(vol_dest),
         "elapsed_sec": elapsed,
     }

@@ -1,11 +1,22 @@
 """
-modal_train_slm.py — Regime A Native bfloat16 Full Fine-Tuning (FFT) + Execution-Guided GRPO
-for `LiquidAI/LFM3-1.7B` on Modal `A100-80GB`.
+modal_train_slm.py — LoRA r64 Two-Hop Training + Execution-Guided GRPO on Modal
+`A100-80GB`, branch-parameterized via `training/train_config.py` (Task 13).
+
+The model-upgrade spike retrains the two-hop recipe on a stronger base. Full
+fine-tuning does not fit one 80 GB card at 14B or 8B, so both branches train
+via LoRA r64 — the regime the legacy 14B lineage already proved. The branch
+(`qwen2.5-coder-14b` or `lfm2.5-8b-a1b`) is a `train_config.BASES` lookup:
+base checkpoint id, LoRA rank, and Hub repos all come from the branch config,
+never from a code path here.
 
 Follows all operational rules from `hackathonDocs/TRAINING_PLAYBOOK.md` and the Product Spec:
   1. Deploy via `modal deploy training/modal_train_slm.py` and trigger via `.spawn()` (never `modal run`).
-  2. Native `torch.bfloat16` 100% Full Fine-Tuning (no 4-bit QLoRA quantization noise on LFM3's
-     13 width-7 gated short-convolution LIV blocks + 11 GQA attention layers).
+  2. LoRA r64 over the branch's base checkpoint (`build_lora_config`: alpha 2*r,
+     attention+MLP projections, dropout 0.05) applied via peft `get_peft_model`;
+     the base stays frozen, and the Stage 2 GRPO optimizer covers LoRA
+     parameters only. The 14B base checkpoint id is the legacy lineage's own
+     record (`unsloth/qwen2.5-coder-14b-instruct-bnb-4bit`,
+     `models/lora-warehouse-r64/adapter_config.json`).
   3. Exact turn-level completion-only loss masking:
        - `system`, `user`, `tool`, and Split B erroneous SQL turns (`loss_mask=False`) -> `labels = -100`
        - Valid Hop 1/1b (`execute_duckdb_query`) and Hop 2 (`render_workspace_ui`) turns -> `labels = input_ids`
@@ -14,9 +25,11 @@ Follows all operational rules from `hackathonDocs/TRAINING_PLAYBOOK.md` and the 
      the four prompt states `build_grpo_prompt_states` samples: fresh Hop 1 questions,
      post-success Hop 2 prefixes, post-DuckDB-error repair states, and post-guard-rejection
      repair states (the pinned 50/25/25 mix, guard reward contexts on the guard-aware states).
-  5. `save_strategy="no"` during Trainer loop; saves final checkpoint to `/tmp`, copies via
-     `shutil` to `/vol/checkpoints/lfm3-1.7b-two-hop-bf16`, commits volume, and uploads to
-     Hugging Face Hub (`KDDSTLC/lfed-lfm3-1.7b-two-hop-bf16`).
+  5. `save_strategy="no"` during Trainer loop; saves the final LoRA adapter checkpoint to
+     `/tmp/<branch>-two-hop-adapter`, copies via `shutil` to
+     `/vol/checkpoints/<branch>-two-hop-adapter`, commits volume, and uploads the adapter to
+     Hugging Face Hub (the branch's `bf16_repo` — NEW ids, distinct from the frozen
+     `KDDSTLC/lfed-lfm3-1.7b-*` set; the export script merges it before quantizing).
 """
 
 from __future__ import annotations
@@ -40,9 +53,7 @@ if TYPE_CHECKING:
     from training.reward_fn import GuardRewardContext
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-BASE_MODEL_ID = "LiquidAI/LFM3-1.7B"
 HF_DATASET_REPO = "KDDSTLC/lfed-lfm3-two-hop-trajectories"
-HF_BF16_MODEL_REPO = "KDDSTLC/lfed-lfm3-1.7b-two-hop-bf16"
 MODAL_VOLUME_NAME = "lfed-training-data"
 
 # The compiled ontology bundle the GRPO guard contexts load from — the
@@ -65,6 +76,11 @@ train_image = (
     .pip_install(
         "torch>=2.5.0",
         "transformers>=5.12.0",
+        # Task 13: LoRA r64 via peft; bitsandbytes loads the legacy 14B
+        # base checkpoint (unsloth/qwen2.5-coder-14b-instruct-bnb-4bit)
+        # in its recorded 4-bit form (the lineage's own regime).
+        "peft>=0.14.0",
+        "bitsandbytes>=0.45.0",
         "accelerate>=1.2.0",
         "datasets>=3.2.0",
         "huggingface_hub>=0.28.0",
@@ -574,7 +590,12 @@ def run_execution_guided_grpo_pass(
 
     conn = get_reward_conn()
     device = next(model.parameters()).device
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    # LoRA-only scope (Task 13): a peft-wrapped model freezes the base, so
+    # the requires_grad-filtered set is exactly the LoRA parameters. A plain
+    # (non-peft) model keeps today's full-parameter behavior — every param
+    # is trainable — which keeps the pass's own trace tests honest.
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.01)
 
     rng = random.Random(42)
     prompt_states = build_grpo_prompt_states(trajectories, rng, num_prompts=num_prompts)
@@ -674,19 +695,31 @@ def run_execution_guided_grpo_pass(
     gpu="A100-80GB",
     volumes={"/vol": volume},
     secrets=[modal.Secret.from_name("huggingface-secret")],
-    timeout=14400,
+    # Modal's ceiling: the 14B LoRA branch's projection (~13 A100-h per
+    # Stage-1's receipts) far exceeds the legacy 1.7B FFT's ~1 h run, so
+    # the old 4 h cap would kill the run mid-SFT.
+    timeout=86400,
 )
-def train_lfm3_two_hop(
+def train_two_hop(
+    branch: str = "qwen2.5-coder-14b",
     num_epochs: float = 3.0,
     learning_rate: float = 2e-5,
     max_seq_length: int = 3072,
     grpo_prompts: int = 96,
     push_to_hf: bool = True,
 ) -> dict[str, Any]:
-    """Run Regime A native bfloat16 Full Fine-Tuning + Execution-Guided GRPO on `LiquidAI/LFM3-1.7B`."""
+    """Run LoRA r64 SFT + Execution-Guided GRPO on one spike branch.
+
+    `branch` is a `train_config.BASES` key — `qwen2.5-coder-14b` or
+    `lfm2.5-8b-a1b`: the base checkpoint id, LoRA rank, and the Hub repos
+    to publish all come from the branch config (a config lookup, not a
+    code path). The published artifact is the peft LoRA adapter; the
+    export script merges it into the base before quantizing.
+    """
     import torch
     from datasets import Dataset
     from huggingface_hub import HfApi, snapshot_download
+    from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments
 
     if "/root/project" not in sys.path:
@@ -694,11 +727,19 @@ def train_lfm3_two_hop(
     if "/root/project/nl_query" not in sys.path:
         sys.path.insert(0, "/root/project/nl_query")
 
+    from training.train_config import build_lora_config, resolve_branch
+
     t0 = time.time()
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
 
-    print(f"🚀 Loading {BASE_MODEL_ID} in native bfloat16 (Regime A: 100% Full Fine-Tuning)...")
-    base_snapshot_dir = snapshot_download(repo_id=BASE_MODEL_ID, token=hf_token)
+    branch_cfg = resolve_branch(branch)
+    if branch_cfg.preflight_note:
+        print(f"⚠️  Branch '{branch}' viability caveat: {branch_cfg.preflight_note}")
+    print(
+        f"🚀 Loading {branch_cfg.base_model_id} (branch '{branch}', "
+        f"LoRA r={branch_cfg.lora_r})..."
+    )
+    base_snapshot_dir = snapshot_download(repo_id=branch_cfg.base_model_id, token=hf_token)
 
     tokenizer = AutoTokenizer.from_pretrained(
         base_snapshot_dir,
@@ -716,10 +757,16 @@ def train_lfm3_two_hop(
     model.config.use_cache = False
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
+    # LoRA r64 wrap (the legacy 14B lineage's regime): the branch config's
+    # kwargs dict applied to peft.LoraConfig. The base stays frozen — only
+    # the adapter trains, which is what fits one 80 GB card at 14B/8B.
+    model = get_peft_model(model, LoraConfig(**build_lora_config(branch_cfg.lora_r)))
+
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(
-        f"✅ Model loaded on {torch.cuda.get_device_name(0)}: {trainable_params:,}/{total_params:,} trainable params (100% FFT)"
+        f"✅ Model loaded on {torch.cuda.get_device_name(0)} (branch '{branch}'): "
+        f"{trainable_params:,}/{total_params:,} trainable params (LoRA r={branch_cfg.lora_r})"
     )
 
     # 1. Load 3,000 verified multi-turn Two-Hop trajectories
@@ -808,52 +855,49 @@ def train_lfm3_two_hop(
         )
         print(f"✅ Stage 2 GRPO complete: {grpo_metrics}")
 
-    # 4. Save final bf16 weights + custom LFM3 modeling files to /tmp then copy to /vol (Rule #3)
-    local_save_dir = Path("/tmp/lfm3-1.7b-two-hop-bf16")
+    # 4. Save the final LoRA adapter checkpoint to /tmp then copy to /vol (Rule #3)
+    local_save_dir = Path(f"/tmp/{branch}-two-hop-adapter")
     if local_save_dir.exists():
         shutil.rmtree(local_save_dir)
     local_save_dir.mkdir(parents=True, exist_ok=True)
 
     model.config.use_cache = True
+    # A peft model's save_pretrained writes the adapter (adapter_model.safetensors
+    # + adapter_config.json carrying the base checkpoint id) — exactly the
+    # artifact the export script merges before quantizing.
     model.save_pretrained(str(local_save_dir), safe_serialization=True)
     tokenizer.save_pretrained(str(local_save_dir))
 
-    # Copy custom remote-code Python files and jinja template from base snapshot so HF repo is self-contained
-    for fname in os.listdir(base_snapshot_dir):
-        if fname.endswith((".py", ".jinja")) or fname in (
-            "special_tokens_map.json",
-            "generation_config.json",
-        ):
-            src_f = Path(base_snapshot_dir) / fname
-            dst_f = local_save_dir / fname
-            if src_f.is_file() and not dst_f.exists():
-                shutil.copy2(src_f, dst_f)
-
-    vol_ckpt_dir = Path("/vol/checkpoints/lfm3-1.7b-two-hop-bf16")
+    vol_ckpt_dir = Path(f"/vol/checkpoints/{branch}-two-hop-adapter")
     if vol_ckpt_dir.exists():
         shutil.rmtree(vol_ckpt_dir)
     vol_ckpt_dir.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(str(local_save_dir), str(vol_ckpt_dir))
     volume.commit()
-    print(f"💾 Committed bf16 checkpoint to Modal volume: {vol_ckpt_dir}")
+    print(f"💾 Committed LoRA adapter checkpoint to Modal volume: {vol_ckpt_dir}")
 
-    # 5. Push to Hugging Face Hub (`KDDSTLC/lfed-lfm3-1.7b-two-hop-bf16`)
+    # 5. Push the LoRA adapter to Hugging Face Hub (the branch's bf16 repo — a NEW id)
     if push_to_hf:
-        print(f"☁️ Uploading bf16 model to Hugging Face Hub ({HF_BF16_MODEL_REPO})...")
+        print(f"☁️ Uploading LoRA adapter to Hugging Face Hub ({branch_cfg.bf16_repo})...")
         api = HfApi(token=hf_token)
-        api.create_repo(repo_id=HF_BF16_MODEL_REPO, repo_type="model", exist_ok=True)
+        api.create_repo(repo_id=branch_cfg.bf16_repo, repo_type="model", exist_ok=True)
         api.upload_folder(
             folder_path=str(local_save_dir),
-            repo_id=HF_BF16_MODEL_REPO,
+            repo_id=branch_cfg.bf16_repo,
             repo_type="model",
-            commit_message=f"Upload LiquidAI/LFM3-1.7B Two-Hop bf16 checkpoint (train_loss={sft_loss:.4f}, eval_loss={eval_loss:.4f})",
+            commit_message=(
+                f"Upload {branch} two-hop LoRA r{branch_cfg.lora_r} adapter "
+                f"(train_loss={sft_loss:.4f}, eval_loss={eval_loss:.4f})"
+            ),
         )
-        print(f"✅ Published bf16 model: https://huggingface.co/{HF_BF16_MODEL_REPO}")
+        print(f"✅ Published LoRA adapter: https://huggingface.co/{branch_cfg.bf16_repo}")
 
     elapsed = round(time.time() - t0, 1)
     summary = {
-        "base_model": BASE_MODEL_ID,
-        "hf_bf16_repo": HF_BF16_MODEL_REPO,
+        "branch": branch,
+        "base_model": branch_cfg.base_model_id,
+        "lora_r": branch_cfg.lora_r,
+        "hf_bf16_repo": branch_cfg.bf16_repo,
         "volume_checkpoint": str(vol_ckpt_dir),
         "train_samples": len(train_ds),
         "eval_samples": len(eval_ds),
@@ -862,7 +906,7 @@ def train_lfm3_two_hop(
         **grpo_metrics,
         "elapsed_sec": elapsed,
     }
-    Path("/vol/checkpoints/lfm3_training_metrics.json").write_text(
+    Path(f"/vol/checkpoints/{branch}_training_metrics.json").write_text(
         json.dumps(summary, indent=2), encoding="utf-8"
     )
     volume.commit()
