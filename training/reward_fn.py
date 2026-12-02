@@ -7,6 +7,15 @@ Scores candidate `LiquidAI/LFM3-1.7B` completions during online GRPO training:
       * +1.0 for clean DuckDB execution with `row_count > 0`
       * +1.5 for exact result-set execution match (`EX`) against `gold_sql`
       * -1.0 for malformed JSON or DuckDB `BinderError` / `CatalogError` / `ParserError`
+      * guard terms (optional `guard_ctx` — additive shaping around the
+        execution core; matched-stratum rollouts only, fallback skips them
+        entirely): +0.25 guard-clean first attempt, +0.5 guard-clean
+        repair after a guard rejection, -0.5 a guard violation surviving
+        on the final attempt, -1.0 guard exhaustion (every attempt
+        rejected — the flat malformed-SQL shape). Ordering rules
+        (spec 3b): exec-match (+1.5) stays the largest single positive
+        term, the repair bonus stays below it, and the exhaustion
+        penalty matches the malformed-SQL penalty.
   - Hop 2 (`render_workspace_ui`):
       * +1.0 for valid Hop 2 JSON tool-call envelope (`validate_hop2_call`) with 100% valid
         column bindings against the Hop 1 `output_columns`
@@ -22,17 +31,29 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import duckdb
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+# The ontology guard/packer are flat nl_query/ modules — the same
+# cross-package path pattern training/seed_warehouses.py and
+# training/trajectory_context.py already use. The guard itself is
+# imported lazily (inside _apply_guard_terms) so reward_fn's import
+# footprint — and the Modal GRPO image's dependency set — stays exactly
+# today's until a caller actually passes guard_ctx.
+if str(PROJECT_ROOT / "nl_query") not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / "nl_query"))
 
 from training.gbnf_compiler import validate_hop1_call, validate_hop2_call  # noqa: E402
 from training.seed_warehouses import seed_all_warehouses  # noqa: E402
+
+if TYPE_CHECKING:
+    from ontology_pack import PackedContext
 
 _REWARD_CONN: duckdb.DuckDBPyConnection | None = None
 
@@ -44,6 +65,93 @@ def get_reward_conn() -> duckdb.DuckDBPyConnection:
         _REWARD_CONN = duckdb.connect(":memory:")
         seed_all_warehouses(_REWARD_CONN)
     return _REWARD_CONN
+
+
+# ── Guard terms (spike spec §3b) ─────────────────────────────────────────
+#
+# Additive shaping around the execution core: the deterministic pre-tool
+# ontology guards (nl_query/ontology_guards.py) become cheap, non-gameable
+# GRPO signal. Orderings are spec-pinned: exec-match (+1.5) stays the
+# largest single positive term, the repair bonus stays below it, and the
+# exhaustion penalty matches the malformed-SQL penalty.
+
+GUARD_CLEAN_FIRST_BONUS = 0.25
+GUARD_REPAIR_BONUS = 0.5
+GUARD_FINAL_VIOLATION_PENALTY = -0.5
+GUARD_EXHAUSTION_PENALTY = -1.0
+
+# Task 4's TrainingContext stratum vocabulary ("matched" | "fallback");
+# duplicated as a literal so reward_fn's import footprint stays unchanged
+# (trajectory_context pulls sqlglot at module import).
+_GUARD_STRATUM_MATCHED = "matched"
+
+
+@dataclass
+class GuardRewardContext:
+    """Per-rollout guard state for the hop-1 guard reward terms.
+
+    packed is the question's PackedContext — the packer's per-question
+    output carrying the allowlists/units the guard checks against, the
+    same object the runtime pre-tool gate validates with. None means no
+    certified context is at hand, so no guard term can fire. stratum is
+    the rollout's routing stratum; fallback-stratum rollouts skip guard
+    terms entirely, mirroring inference where the fallback-mode guard
+    runs context-free. attempt_index is 0-based, the final attempt is
+    attempt_index == max_attempts - 1, and guard_rejection_in_prompt
+    says the retry prompt already carries an ontology guard rejection
+    (a repair state — and, on a dirty final attempt, the signature that
+    every attempt was guard-rejected).
+    """
+
+    packed: PackedContext | None
+    stratum: str
+    attempt_index: int
+    max_attempts: int
+    guard_rejection_in_prompt: bool
+
+
+def _apply_guard_terms(base: float, pred_sql: str, guard_ctx: GuardRewardContext) -> float:
+    """Shape one hop-1 score with the guard terms.
+
+    Additive around the execution core — whatever it scored — with one
+    terminal exception: exhaustion REPLACES the score with the flat
+    malformed-SQL shape, because a rollout whose every attempt the
+    guard rejected never executed anything (a counterfactual
+    execution-match must not rescue it).
+
+    The guard is the runtime's own entry function run on the completion's
+    extracted SQL — detection is never reimplemented here. Lazy import
+    so the module's import-time dependencies stay today's until a caller
+    actually wires guard terms in.
+    """
+    if guard_ctx.packed is None or guard_ctx.stratum != _GUARD_STRATUM_MATCHED:
+        # Fallback-stratum rollouts skip guard terms entirely (Review
+        # Focus 2: the inference guards run context-free in fallback
+        # mode); a matched rollout without a packed context has nothing
+        # to validate against either.
+        return base
+
+    from ontology_guards import validate_hop1_sql
+
+    guard = validate_hop1_sql(pred_sql, guard_ctx.packed)
+
+    if guard.is_valid:
+        if guard_ctx.attempt_index == 0 and not guard_ctx.guard_rejection_in_prompt:
+            return base + GUARD_CLEAN_FIRST_BONUS
+        if guard_ctx.guard_rejection_in_prompt:
+            return base + GUARD_REPAIR_BONUS
+        return base
+
+    if guard_ctx.attempt_index != guard_ctx.max_attempts - 1:
+        # An intermediate guard rejection costs the retry the runtime
+        # already feeds back through the repair channel; the eventual
+        # repair bonus or final penalty scores the outcome.
+        return base
+    if guard_ctx.guard_rejection_in_prompt:
+        # The prompt carries the earlier rejections and the final
+        # attempt is dirty too: every attempt was guard-rejected.
+        return GUARD_EXHAUSTION_PENALTY
+    return base + GUARD_FINAL_VIOLATION_PENALTY
 
 
 def _clean_completion(text: str) -> str:
@@ -58,8 +166,15 @@ def score_hop1_completion(
     completion: str,
     gold_sql: str | None = None,
     conn: duckdb.DuckDBPyConnection | None = None,
+    guard_ctx: GuardRewardContext | None = None,
 ) -> float:
-    """Compute verifiable reward for a Hop 1 `execute_duckdb_query` completion."""
+    """Compute verifiable reward for a Hop 1 `execute_duckdb_query` completion.
+
+    guard_ctx (None by default) turns on the guard terms — additive
+    shaping around the unchanged execution core, matched-stratum
+    rollouts only; None keeps this function byte-identical to the
+    un-guarded scorer the existing GRPO path and tests consume.
+    """
     cleaned = _clean_completion(completion)
     is_valid, err = validate_hop1_call(cleaned)
     if not is_valid:
@@ -73,26 +188,34 @@ def score_hop1_completion(
     try:
         pred_rows = db.execute(f"SELECT * FROM (\n{pred_sql}\n) AS _pred LIMIT 500").fetchall()
     except Exception:
-        return -1.0
-
-    if len(pred_rows) > 0:
-        reward += 1.0
+        # The execution core's flat failure. pred_sql stays alive so the
+        # guard terms can still shape this completion — the guard verdict
+        # is orthogonal to the execution verdict (a guard-clean shape
+        # must not tie with a guard-dirty one inside a GRPO group of
+        # execution failures).
+        reward = -1.0
     else:
-        reward += 0.1
+        if len(pred_rows) > 0:
+            reward += 1.0
+        else:
+            reward += 0.1
 
-    if gold_sql:
-        try:
-            gold_clean = gold_sql.strip().rstrip(";")
-            gold_rows = db.execute(
-                f"SELECT * FROM (\n{gold_clean}\n) AS _gold LIMIT 500"
-            ).fetchall()
-            # Multiset, not set: duplicate rows and row counts are part of the
-            # result. Collapsing to a set let a lost GROUP BY or a fan-out join
-            # collect the full execution-match reward.
-            if Counter(tuple(r) for r in pred_rows) == Counter(tuple(r) for r in gold_rows):
-                reward += 1.5
-        except Exception:
-            pass
+        if gold_sql:
+            try:
+                gold_clean = gold_sql.strip().rstrip(";")
+                gold_rows = db.execute(
+                    f"SELECT * FROM (\n{gold_clean}\n) AS _gold LIMIT 500"
+                ).fetchall()
+                # Multiset, not set: duplicate rows and row counts are part of the
+                # result. Collapsing to a set let a lost GROUP BY or a fan-out join
+                # collect the full execution-match reward.
+                if Counter(tuple(r) for r in pred_rows) == Counter(tuple(r) for r in gold_rows):
+                    reward += 1.5
+            except Exception:
+                pass
+
+    if guard_ctx is not None:
+        reward = _apply_guard_terms(reward, pred_sql, guard_ctx)
 
     return round(reward, 4)
 
