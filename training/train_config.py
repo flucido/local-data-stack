@@ -85,11 +85,21 @@ def resolve_branch(name: str) -> TrainBranchConfig:
         raise ValueError(f"Unknown training branch {name!r}; known branches: {known}") from None
 
 
-def build_lora_config(lora_r: int) -> dict[str, Any]:
+def build_lora_config(lora_r: int, base_model_id: str) -> dict[str, Any]:
     """peft `LoraConfig` kwargs for one LoRA rank: alpha 2*r, dropout 0.05,
     the standard attention+MLP projection list (the legacy r64 lineage's own
-    target set). A plain dict on purpose — no library objects here; the
-    Modal scripts apply it as `peft.LoraConfig(**build_lora_config(r))`.
+    target set), and `base_model_name_or_path` pinned to the branch's Hub
+    model id. A plain dict on purpose — no library objects here; the Modal
+    scripts apply it as `peft.LoraConfig(**build_lora_config(r, base_id))`.
+
+    `base_model_id` must be the branch config's own id string, never a
+    resolved filesystem path: peft copies this field into
+    `adapter_config.json` and the auto-generated model card's YAML
+    (`base_model:` + the `base_model:adapter:` tag), and the Hub's
+    validate-yaml endpoint rejects paths ("Use a model id from
+    https://hf.co/models" — the failure that killed the 2026-12-02 run's
+    adapter push when the config defaulted to the container's
+    snapshot-cache path).
     """
     return {
         "r": lora_r,
@@ -106,4 +116,5 @@ def build_lora_config(lora_r: int) -> dict[str, Any]:
         ],
         "bias": "none",
         "task_type": "CAUSAL_LM",
+        "base_model_name_or_path": base_model_id,
     }

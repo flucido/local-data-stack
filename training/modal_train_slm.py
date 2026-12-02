@@ -758,9 +758,14 @@ def train_two_hop(
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     # LoRA r64 wrap (the legacy 14B lineage's regime): the branch config's
-    # kwargs dict applied to peft.LoraConfig. The base stays frozen — only
-    # the adapter trains, which is what fits one 80 GB card at 14B/8B.
-    model = get_peft_model(model, LoraConfig(**build_lora_config(branch_cfg.lora_r)))
+    # kwargs dict applied to peft.LoraConfig. `base_model_name_or_path` is
+    # the branch's Hub model id — the base stays frozen, only the adapter
+    # trains, and peft's adapter_config/model card record the id, never the
+    # container's resolved snapshot path (which the Hub's card validator
+    # rejects).
+    model = get_peft_model(
+        model, LoraConfig(**build_lora_config(branch_cfg.lora_r, branch_cfg.base_model_id))
+    )
 
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)

@@ -104,7 +104,7 @@ def test_8b_branch_pins_tier_and_carries_preflight_caveat():
 
 
 def test_build_lora_config_r64_is_the_legacy_regime():
-    kwargs = build_lora_config(64)
+    kwargs = build_lora_config(64, LEGACY_14B_BASE_ID)
     assert kwargs["r"] == 64
     assert kwargs["lora_alpha"] == 128
     assert kwargs["lora_dropout"] == 0.05
@@ -122,8 +122,24 @@ def test_build_lora_config_r64_is_the_legacy_regime():
 
 
 def test_build_lora_config_alpha_scales_with_rank():
-    assert build_lora_config(32)["lora_alpha"] == 64
-    assert build_lora_config(64)["lora_alpha"] == 128
+    assert build_lora_config(32, LEGACY_14B_BASE_ID)["lora_alpha"] == 64
+    assert build_lora_config(64, LEGACY_14B_BASE_ID)["lora_alpha"] == 128
+
+
+def test_build_lora_config_pins_base_model_id_for_the_card():
+    """`base_model_name_or_path` is the branch's Hub model id, verbatim —
+    peft copies it into `adapter_config.json` and the auto-generated model
+    card's YAML, and the Hub's validate-yaml endpoint rejects anything
+    that is not a model id (the 2026-12-02 run died uploading a card whose
+    base_model was the container's resolved snapshot-cache PATH)."""
+    for cfg in BASES.values():
+        kwargs = build_lora_config(cfg.lora_r, cfg.base_model_id)
+        assert kwargs["base_model_name_or_path"] == cfg.base_model_id
+        # Never a resolved filesystem path: no leading slash, no cache or
+        # snapshot path fragments.
+        assert not kwargs["base_model_name_or_path"].startswith("/")
+        assert "snapshots" not in kwargs["base_model_name_or_path"]
+        assert ".cache" not in kwargs["base_model_name_or_path"]
 
 
 def test_branch_repos_are_new_ids_distinct_from_frozen_lfm3():
