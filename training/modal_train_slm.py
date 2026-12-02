@@ -10,7 +10,10 @@ Follows all operational rules from `hackathonDocs/TRAINING_PLAYBOOK.md` and the 
        - `system`, `user`, `tool`, and Split B erroneous SQL turns (`loss_mask=False`) -> `labels = -100`
        - Valid Hop 1/1b (`execute_duckdb_query`) and Hop 2 (`render_workspace_ui`) turns -> `labels = input_ids`
   4. Stage 2 Execution-Guided GRPO alignment pass using `training/reward_fn.py` against the
-     seeded DuckDB warehouse (`G=4` rollouts per prompt, group-normalized policy gradient).
+     seeded DuckDB warehouse (`G=4` rollouts per prompt, group-normalized policy gradient) over
+     the four prompt states `build_grpo_prompt_states` samples: fresh Hop 1 questions,
+     post-success Hop 2 prefixes, post-DuckDB-error repair states, and post-guard-rejection
+     repair states (the pinned 50/25/25 mix, guard reward contexts on the guard-aware states).
   5. `save_strategy="no"` during Trainer loop; saves final checkpoint to `/tmp`, copies via
      `shutil` to `/vol/checkpoints/lfm3-1.7b-two-hop-bf16`, commits volume, and uploads to
      Hugging Face Hub (`KDDSTLC/lfed-lfm3-1.7b-two-hop-bf16`).
@@ -26,15 +29,33 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import modal
+
+if TYPE_CHECKING:
+    # The guard reward context's type only — the runtime import stays
+    # lazy inside the sampler (reward_fn pulls duckdb + the seed
+    # warehouse at module import; nothing here needs it at import time).
+    from training.reward_fn import GuardRewardContext
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BASE_MODEL_ID = "LiquidAI/LFM3-1.7B"
 HF_DATASET_REPO = "KDDSTLC/lfed-lfm3-two-hop-trajectories"
 HF_BF16_MODEL_REPO = "KDDSTLC/lfed-lfm3-1.7b-two-hop-bf16"
 MODAL_VOLUME_NAME = "lfed-training-data"
+
+# The compiled ontology bundle the GRPO guard contexts load from — the
+# JSON artifact path; the SQLite pack opens its .db sibling (the same
+# derivation modal_generate.py's --ontology-bundle default uses).
+DEFAULT_ONTOLOGY_BUNDLE = PROJECT_ROOT / "schema" / "ontology_bundle.json"
+
+# The runtime two-hop loop's retry semantics (generate_two_hop_turn's
+# max_retries default 2): a fresh question plus two retries = three
+# total attempts. Every guard reward context the sampler builds carries
+# max_attempts = GRPO_MAX_ATTEMPTS.
+GRPO_MAX_RETRIES = 2
+GRPO_MAX_ATTEMPTS = GRPO_MAX_RETRIES + 1
 
 app = modal.App("lfed-lfm3-trainer")
 volume = modal.Volume.from_name(MODAL_VOLUME_NAME, create_if_missing=True)
@@ -54,6 +75,10 @@ train_image = (
         "duckdb>=1.1.0",
         "pandas>=2.2.0",
         "numpy>=1.26.0",
+        # Task 8's guard reward lazily imports the runtime ontology
+        # guard (sqlglot-based) once the GRPO sampler draws guard-aware
+        # states — the dependency the reward's import footprint defers.
+        "sqlglot>=29",
     )
     .add_local_dir(
         str(PROJECT_ROOT / "training"),
@@ -64,6 +89,15 @@ train_image = (
         str(PROJECT_ROOT / "nl_query"),
         remote_path="/root/project/nl_query",
         ignore=["*.jsonl", "__pycache__", "*.pyc", ".coverage"],
+    )
+    .add_local_dir(
+        str(PROJECT_ROOT / "schema"),
+        remote_path="/root/project/schema",
+        # No *.json/*.db ignores: the compiled ontology bundle and its
+        # .db sibling must both ship so DEFAULT_ONTOLOGY_BUNDLE resolves
+        # in-container (PROJECT_ROOT = /root/project) — the datagen
+        # image's mount convention.
+        ignore=["__pycache__", "*.pyc"],
     )
 )
 
@@ -153,6 +187,363 @@ class CompletionOnlyPadCollator:
         }
 
 
+# ── Stage 2 prompt-state sampling: fresh / post-error / post-rejection ────
+#
+# The GRPO pass trains on four prompt states, not just fresh questions:
+# the two repair kinds the regenerated training data teaches (post-
+# DuckDB-error and post-guard-rejection prefixes) join today's fresh
+# hop-1 prompts and post-success hop-2 prefixes, in the pinned mix.
+
+# The four state kinds (the spike's pinned literals).
+HOP1_FRESH = "hop1_fresh"
+HOP2_POST_SUCCESS = "hop2_post_success"
+HOP1_POST_DUCKDB_ERROR = "hop1_post_duckdb_error"
+HOP1_POST_GUARD_REJECTION = "hop1_post_guard_rejection"
+
+# The retry-channel discriminator: every guard rejection — the D-split
+# generator's payloads and the runtime's _reject_via_retry_channel —
+# carries this error_type, while DuckDB's own failures carry
+# format_duckdb_error's vocabulary (BinderError / CatalogError /
+# ParserError / ...). The D-split's clause_misplace kind rides the
+# DuckDB channel on purpose: its tool turn is a real ParserError.
+GUARD_REJECTION_ERROR_TYPE = "OntologyGuardError"
+
+# The mix over the sampling of prompt states (tunable): the fresh bucket
+# keeps today's step-parity alternation (its even slots take the
+# post-success hop-2 prefix), the two repair kinds take a quarter each.
+MIX_FRESH = 0.5
+MIX_POST_ERROR = 0.25
+MIX_POST_REJECTION = 0.25
+
+# trajectory_context.STRATUM_MATCHED, duplicated as a literal so this
+# module's import footprint stays stdlib-only (trajectory_context pulls
+# sqlglot at module import — the same rationale as reward_fn's
+# _GUARD_STRATUM_MATCHED).
+_MATCHED_STRATUM = "matched"
+
+# Lazily-opened ontology packs, cached per bundle path (a 96-prompt pass
+# asks for one packed context per guard-aware state over the same
+# read-only SQLite bundle).
+_GUARD_PACKS: dict[str, Any] = {}
+
+
+@dataclass
+class PromptState:
+    """One sampled GRPO prompt: the ChatML prefix, its state kind, and
+    the scoring inputs the pass hands the reward functions.
+
+    state_kind is one of the four pinned kinds. gold_sql is the hop-1
+    gold the rollout is scored against (None on hop-2 states).
+    guard_ctx carries the guard reward terms (Task 8) and is set only on
+    post-rejection and matched-fresh states — the two states with guard
+    history to shape. output_columns is the hop-2 scoring input the pass
+    has always read from the trajectory's metadata (None elsewhere).
+    """
+
+    prompt_str: str
+    state_kind: str
+    gold_sql: str | None
+    guard_ctx: GuardRewardContext | None
+    output_columns: list[str] | None = None
+
+
+def _chatml_prefix(prefix_msgs: list[dict[str, Any]]) -> str:
+    """Render a ChatML prompt prefix — byte-identical to the loop the
+    GRPO pass below has always built (role/content turns, content
+    stripped, then the open assistant header)."""
+    prompt_str = ""
+    for m in prefix_msgs:
+        prompt_str += f"<|im_start|>{m['role']}\n{m['content'].strip()}<|im_end|>\n"
+    return prompt_str + "<|im_start|>assistant\n"
+
+
+def _msgs3_payload(msgs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Parse the msgs[3] tool turn's JSON payload, or None when the turn
+    is absent, not JSON, or not an object."""
+    if len(msgs) < 4 or msgs[3].get("role") != "tool":
+        return None
+    content = msgs[3].get("content")
+    if not isinstance(content, str):
+        return None
+    try:
+        payload = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _repair_state_kind(msgs: list[dict[str, Any]]) -> str | None:
+    """Classify a Split B/D-shaped trajectory's msgs[3] tool turn.
+
+    The Split B/D message shape is msgs[2] an erroneous assistant
+    attempt + msgs[3] the channel's real feedback; the payload's
+    error_type is the one reliable discriminator between the channels —
+    guard rejections carry OntologyGuardError, DuckDB's own failures
+    carry format_duckdb_error's vocabulary. Returns the repair state
+    kind, or None when the shape does not hold.
+    """
+    if len(msgs) < 4 or msgs[2].get("role") != "assistant" or msgs[3].get("role") != "tool":
+        return None
+    payload = _msgs3_payload(msgs)
+    if payload is None or payload.get("status") != "error":
+        return None
+    if payload.get("error_type") == GUARD_REJECTION_ERROR_TYPE:
+        return HOP1_POST_GUARD_REJECTION
+    return HOP1_POST_DUCKDB_ERROR
+
+
+def _hop2_prefix_available(msgs: list[dict[str, Any]]) -> bool:
+    """Today's exact hop-2 condition: a fifth message exists and msgs[3]
+    is the successful query's tool summary (the compact '"status":"ok"'
+    marker the pass has always matched on)."""
+    return (
+        len(msgs) >= 5
+        and msgs[3].get("role") == "tool"
+        and '"status":"ok"' in str(msgs[3].get("content") or "")
+    )
+
+
+def _question_of(item: dict[str, Any]) -> str:
+    """The trajectory's question — the metadata field, or the user turn
+    it was copied from (every split asserts messages[1] == question)."""
+    question = item.get("question")
+    if not isinstance(question, str) or not question.strip():
+        msgs = item.get("messages") or []
+        question = msgs[1]["content"] if len(msgs) >= 2 else ""
+    return str(question).strip()
+
+
+def _guard_pack() -> Any | None:
+    """The compiled ontology pack over DEFAULT_ONTOLOGY_BUNDLE, opened
+    lazily and cached per bundle path.
+
+    None — one printed warning per path — when the bundle is not on
+    disk: prompt states still sample (their prefixes come from the
+    trajectories), and every guard context then carries packed=None,
+    which reward_fn's skip gate scores exactly like today's ungated
+    pass. A missing bundle must never silently look like a guarded run.
+    """
+    bundle_key = str(DEFAULT_ONTOLOGY_BUNDLE)
+    if bundle_key in _GUARD_PACKS:
+        return _GUARD_PACKS[bundle_key]
+    json_path = Path(bundle_key)
+    db_path = json_path.with_suffix(".db")
+    pack = None
+    if json_path.exists() and db_path.exists():
+        if str(PROJECT_ROOT / "nl_query") not in sys.path:
+            sys.path.insert(0, str(PROJECT_ROOT / "nl_query"))
+        from ontology_pack import OntologyPack
+
+        pack = OntologyPack(str(db_path))
+    else:
+        print(
+            f"  [GRPO sampler] ontology bundle not found at {json_path} — guard "
+            "contexts carry packed=None (no guard reward terms will fire)"
+        )
+    _GUARD_PACKS[bundle_key] = pack
+    return pack
+
+
+def _certified_packed(pack: Any | None, question: str) -> Any | None:
+    """The certified packed context for one question — the D generator's
+    own pack_for_query(question) derivation (no pruned set: the matched
+    card ignores it) — or None when no pack is open or the packer no
+    longer matches the question. Guard terms must never shape against a
+    fallback context the rejection did not come from.
+    """
+    if pack is None or not question:
+        return None
+    try:
+        packed = pack.pack_for_query(question)
+    except Exception:
+        return None
+    return None if packed.fallback else packed
+
+
+def _fresh_state(item: dict[str, Any], pack: Any | None) -> PromptState:
+    """A fresh hop-1 prompt (system + user turns). Matched-stratum
+    trajectories carry the guard context: attempt 0 of
+    GRPO_MAX_ATTEMPTS, no rejection in the prompt; fallback-stratum
+    trajectories carry None (no certified context to validate
+    against — the reward's own fallback exemption).
+    """
+    from training.reward_fn import GuardRewardContext
+
+    guard_ctx = None
+    if str(item.get("stratum") or "") == _MATCHED_STRATUM:
+        guard_ctx = GuardRewardContext(
+            packed=_certified_packed(pack, _question_of(item)),
+            stratum=_MATCHED_STRATUM,
+            attempt_index=0,
+            max_attempts=GRPO_MAX_ATTEMPTS,
+            guard_rejection_in_prompt=False,
+        )
+    return PromptState(
+        prompt_str=_chatml_prefix(item["messages"][:2]),
+        state_kind=HOP1_FRESH,
+        gold_sql=item.get("gold_sql"),
+        guard_ctx=guard_ctx,
+    )
+
+
+def _hop2_state(item: dict[str, Any]) -> PromptState:
+    """A post-success hop-2 prompt: the prefix ends at the successful
+    query's tool summary, and the rollout scores via
+    score_hop2_completion over the item's output_columns, as today."""
+    return PromptState(
+        prompt_str=_chatml_prefix(item["messages"][:4]),
+        state_kind=HOP2_POST_SUCCESS,
+        gold_sql=None,
+        guard_ctx=None,
+        output_columns=list(item.get("output_columns") or []),
+    )
+
+
+def _error_state(item: dict[str, Any]) -> PromptState:
+    """A post-DuckDB-error repair prompt: the prefix ends at the error
+    tool turn; the rollout is an unguided retry (no guard context — the
+    prompt carries a DuckDB failure, not a guard rejection)."""
+    return PromptState(
+        prompt_str=_chatml_prefix(item["messages"][:4]),
+        state_kind=HOP1_POST_DUCKDB_ERROR,
+        gold_sql=item.get("gold_sql"),
+        guard_ctx=None,
+    )
+
+
+def _rejection_state(item: dict[str, Any], pack: Any | None) -> PromptState:
+    """A post-guard-rejection repair prompt: the prefix ends at the
+    guard's retry-channel tool turn, so the rollout is the runtime's
+    second attempt (index 1 of max_retries + 1) with the rejection
+    already in the prompt — the state the repair bonus keys on. A
+    D-shaped item without a stratum field can only be matched (the
+    OntologyGuardError payload is the matched-mode retry channel's).
+    """
+    from training.reward_fn import GuardRewardContext
+
+    stratum = str(item.get("stratum") or _MATCHED_STRATUM)
+    return PromptState(
+        prompt_str=_chatml_prefix(item["messages"][:4]),
+        state_kind=HOP1_POST_GUARD_REJECTION,
+        gold_sql=item.get("gold_sql"),
+        guard_ctx=GuardRewardContext(
+            packed=_certified_packed(pack, _question_of(item)),
+            stratum=stratum,
+            attempt_index=1,
+            max_attempts=GRPO_MAX_ATTEMPTS,
+            guard_rejection_in_prompt=True,
+        ),
+    )
+
+
+def build_grpo_prompt_states(
+    trajectories: list[dict[str, Any]],
+    rng: random.Random,
+    num_prompts: int = 96,
+) -> list[PromptState]:
+    """Sample the GRPO pass's prompt states over the four kinds.
+
+    Classification is by message shape, never by metadata: every valid
+    two-hop trajectory (system + user up front) supplies the fresh
+    bucket; a msgs[3] tool turn carrying a DuckDB error payload supplies
+    the post-error bucket; one carrying the guard's OntologyGuardError
+    payload supplies the post-rejection bucket; a msgs[3] ok summary
+    supplies the hop-2 prefixes. One trajectory may feed several buckets
+    (its fresh prompt and its repair state are different states).
+
+    The mix is over the SAMPLING of states: floor shares for the two
+    repair kinds, the fresh bucket absorbing the rounding remainder,
+    each share capped by its supply. A missing split's share redistributes
+    deterministically — round-robin over the buckets that still have
+    supply, in the pinned bucket order — and when total supply falls
+    short of num_prompts the sampler returns what exists (today's
+    min(num_prompts, len(trajectories)) shape). Within the fresh bucket
+    the even slots take the hop-2 prefix, exactly today's step-parity
+    alternation, falling through to a fresh hop-1 prompt when the hop-2
+    supply runs out.
+
+    The rng draws (in fixed order: hop-2 supply, fresh supply, error
+    supply, rejection supply) make the whole sampler deterministic for a
+    seeded rng.
+    """
+    fresh_pool: list[dict[str, Any]] = []
+    hop2_pool: list[dict[str, Any]] = []
+    error_pool: list[dict[str, Any]] = []
+    rejection_pool: list[dict[str, Any]] = []
+    for item in trajectories:
+        msgs = item.get("messages") or []
+        if not isinstance(msgs, list) or len(msgs) < 2:
+            continue
+        if msgs[0].get("role") != "system" or msgs[1].get("role") != "user":
+            continue
+        fresh_pool.append(item)
+        repair_kind = _repair_state_kind(msgs)
+        if repair_kind == HOP1_POST_GUARD_REJECTION:
+            rejection_pool.append(item)
+        elif repair_kind == HOP1_POST_DUCKDB_ERROR:
+            error_pool.append(item)
+        # a repair-shaped msgs[3] can never also be a hop-2 summary, and
+        # vice versa (error vs ok payload) — keep the pools disjoint
+        elif _hop2_prefix_available(msgs):
+            hop2_pool.append(item)
+
+    supplies = {
+        "fresh": len(fresh_pool),
+        "post_error": len(error_pool),
+        "post_rejection": len(rejection_pool),
+    }
+    targets = {
+        "post_error": int(num_prompts * MIX_POST_ERROR),
+        "post_rejection": int(num_prompts * MIX_POST_REJECTION),
+    }
+    # the fresh share absorbs the rounding remainder (the mix's largest
+    # bucket); every share is then capped by its supply
+    targets["fresh"] = max(0, num_prompts - targets["post_error"] - targets["post_rejection"])
+    for name in targets:
+        targets[name] = min(targets[name], supplies[name])
+
+    # Shortfall redistribution: a missing split's share spreads
+    # deterministically (round-robin, pinned bucket order) across the
+    # buckets that still have supply.
+    leftover = num_prompts - sum(targets.values())
+    while leftover > 0:
+        progressed = False
+        for name in ("fresh", "post_error", "post_rejection"):
+            if leftover == 0:
+                break
+            if targets[name] < supplies[name]:
+                targets[name] += 1
+                leftover -= 1
+                progressed = True
+        if not progressed:
+            break
+
+    pack = _guard_pack()
+    states: list[PromptState] = []
+
+    # Fresh bucket: hop-2 prefixes on the even slots (today's parity),
+    # falling through to fresh hop-1 prompts when the supply runs out.
+    hop2_used = min(targets["fresh"] // 2, len(hop2_pool))
+    hop2_iter = iter(rng.sample(hop2_pool, hop2_used) if hop2_used else [])
+    fresh_iter = iter(
+        rng.sample(fresh_pool, targets["fresh"] - hop2_used) if targets["fresh"] else []
+    )
+    for slot in range(1, targets["fresh"] + 1):
+        if slot % 2 == 0:
+            hop2_item = next(hop2_iter, None)
+            if hop2_item is not None:
+                states.append(_hop2_state(hop2_item))
+                continue
+        states.append(_fresh_state(next(fresh_iter), pack))
+
+    for item in rng.sample(error_pool, targets["post_error"]):
+        states.append(_error_state(item))
+    for item in rng.sample(rejection_pool, targets["post_rejection"]):
+        states.append(_rejection_state(item, pack))
+
+    return states
+
+
 def run_execution_guided_grpo_pass(
     model: Any,
     tokenizer: Any,
@@ -162,12 +553,18 @@ def run_execution_guided_grpo_pass(
     lr: float = 5e-6,
     max_new_tokens: int = 220,
 ) -> dict[str, float]:
-    """Run Stage 2 execution-guided GRPO alignment over Hop 1 and Hop 2 prompts using `reward_fn.py`.
+    """Run Stage 2 execution-guided GRPO alignment over the four prompt
+    states `build_grpo_prompt_states` samples — fresh Hop 1 questions,
+    post-success Hop 2 prefixes, post-DuckDB-error repair states, and
+    post-guard-rejection repair states — using `reward_fn.py`.
 
-    For each prompt:
+    For each PromptState:
       1. Sample `G=4` completions from the policy model (`temperature=0.7, top_p=0.95`).
-      2. Score each completion with `score_hop1_completion` (real DuckDB execution + gold EX match)
-         or `score_hop2_completion` (column binding + semantic chart appropriateness).
+      2. Score each completion with `score_hop1_completion` (real DuckDB
+         execution + gold EX match, shaped by the state's guard reward
+         context on fresh and post-rejection prompts) or
+         `score_hop2_completion` (column binding + semantic chart
+         appropriateness on post-success prompts).
       3. Compute group-relative advantages `A_i = (R_i - mean(R)) / (std(R) + 1e-4)`.
       4. Update policy weights when reward variance > 0.
     """
@@ -180,7 +577,7 @@ def run_execution_guided_grpo_pass(
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
 
     rng = random.Random(42)
-    sampled = rng.sample(trajectories, min(num_prompts, len(trajectories)))
+    prompt_states = build_grpo_prompt_states(trajectories, rng, num_prompts=num_prompts)
 
     im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
     eos_ids = [
@@ -191,20 +588,8 @@ def run_execution_guided_grpo_pass(
     total_rollouts = 0
     updated_groups = 0
 
-    for step_idx, item in enumerate(sampled, 1):
-        msgs = item["messages"]
-        # Alternate between Hop 1 SQL prompts and Hop 2 UI prompts
-        use_hop2 = (step_idx % 2 == 0) and len(msgs) >= 5 and msgs[3]["role"] == "tool"
-        if use_hop2 and '"status":"ok"' in msgs[3]["content"]:
-            prefix_msgs = msgs[:4]
-        else:
-            prefix_msgs = msgs[:2]
-            use_hop2 = False
-
-        prompt_str = ""
-        for m in prefix_msgs:
-            prompt_str += f"<|im_start|>{m['role']}\n{m['content'].strip()}<|im_end|>\n"
-        prompt_str += "<|im_start|>assistant\n"
+    for step_idx, state in enumerate(prompt_states, 1):
+        prompt_str = state.prompt_str
 
         prompt_ids = tokenizer.encode(prompt_str, return_tensors="pt").to(device)
         prompt_len = prompt_ids.shape[1]
@@ -231,10 +616,12 @@ def run_execution_guided_grpo_pass(
             comp_text = tokenizer.decode(comp_ids, skip_special_tokens=False)
             if "<|im_end|>" in comp_text:
                 comp_text = comp_text.split("<|im_end|>")[0]
-            if use_hop2:
-                r = score_hop2_completion(comp_text, output_columns=item.get("output_columns", []))
+            if state.state_kind == HOP2_POST_SUCCESS:
+                r = score_hop2_completion(comp_text, output_columns=state.output_columns or [])
             else:
-                r = score_hop1_completion(comp_text, gold_sql=item.get("gold_sql"), conn=conn)
+                r = score_hop1_completion(
+                    comp_text, gold_sql=state.gold_sql, conn=conn, guard_ctx=state.guard_ctx
+                )
             rewards.append(r)
             total_reward += r
             total_rollouts += 1
@@ -271,7 +658,7 @@ def run_execution_guided_grpo_pass(
         if step_idx % 16 == 0:
             avg_r = total_reward / max(1, total_rollouts)
             print(
-                f"  [GRPO {step_idx}/{len(sampled)}] avg_reward={avg_r:.3f} "
+                f"  [GRPO {step_idx}/{len(prompt_states)}] avg_reward={avg_r:.3f} "
                 f"updated_groups={updated_groups} last_rewards={[round(x, 2) for x in rewards]}"
             )
 
