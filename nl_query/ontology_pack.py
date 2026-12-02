@@ -34,6 +34,7 @@ The packed block follows the §4.4 shape:
 
     [RULES]
     - DuckDB SQL only. Suppress groups with COUNT(DISTINCT student_id_hash) < 5.
+    - Place HAVING before ORDER BY/LIMIT: SELECT … GROUP BY x HAVING COUNT(DISTINCT student_id_hash) >= 5 ORDER BY …
 
 A question with no concept match returns fallback=True with an empty
 prompt_block — the caller substitutes the legacy BM25-pruned DDL in that
@@ -391,6 +392,9 @@ class OntologyPack:
         footer = (
             "[RULES]\n- DuckDB SQL only. Suppress groups with "
             f"COUNT(DISTINCT student_id_hash) < {self._k_anonymity_min}."
+            "\n- Place HAVING before ORDER BY/LIMIT: SELECT … GROUP BY x "
+            f"HAVING COUNT(DISTINCT student_id_hash) >= {self._k_anonymity_min} "
+            "ORDER BY …"
         )
         total_tokens += min(BUDGET_FOOTER, _estimate_tokens(footer))
 

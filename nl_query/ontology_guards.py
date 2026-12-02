@@ -249,8 +249,10 @@ def validate_hop1_sql(
                     f"{ctx.k_anonymity_min} cohort guard."
                 ),
                 repair_hint=(
-                    "Add `HAVING COUNT(DISTINCT student_id_hash) >= "
-                    f"{ctx.k_anonymity_min}` to the aggregated query."
+                    "Place HAVING COUNT(DISTINCT student_id_hash) >= "
+                    f"{ctx.k_anonymity_min} directly after GROUP BY, before "
+                    "ORDER BY/LIMIT: SELECT … GROUP BY x HAVING COUNT(DISTINCT "
+                    f"student_id_hash) >= {ctx.k_anonymity_min} ORDER BY …"
                 ),
             )
         )

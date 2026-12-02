@@ -330,7 +330,14 @@ def test_k_suppression_shapes():
         f"Query invokes a suppressed metric without a k >= {K_MIN} cohort guard."
     )
     assert missing.violations[0].repair_hint == (
-        f"Add `HAVING COUNT(DISTINCT student_id_hash) >= {K_MIN}` to the aggregated query."
+        f"Place HAVING COUNT(DISTINCT student_id_hash) >= {K_MIN} directly after "
+        f"GROUP BY, before ORDER BY/LIMIT: SELECT … GROUP BY x HAVING "
+        f"COUNT(DISTINCT student_id_hash) >= {K_MIN} ORDER BY …"
+    )
+    assert "before ORDER BY" in missing.violations[0].repair_hint
+    assert (
+        f"SELECT … GROUP BY x HAVING COUNT(DISTINCT student_id_hash) >= {K_MIN} ORDER BY …"
+        in missing.violations[0].repair_hint
     )
 
     guarded = validate_hop1_sql(f"{COMPANION_SQL} {COMPANION_K_HAVING}", COMPANION_CTX)

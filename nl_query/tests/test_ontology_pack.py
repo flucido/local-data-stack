@@ -360,6 +360,11 @@ def test_synonym_question_packs_full_block(tmp_path):
     assert f"- {JOIN_SQL}" in block
     assert "[RULES]" in block
     assert "Suppress groups with COUNT(DISTINCT student_id_hash) < 5." in block
+    assert "before ORDER BY" in block
+    assert (
+        "Place HAVING before ORDER BY/LIMIT: SELECT … GROUP BY x "
+        "HAVING COUNT(DISTINCT student_id_hash) >= 5 ORDER BY …" in block
+    )
 
     # select_ok is enforced in the rendered tables: the hashed key is packed
     # (it is a join-relevant key column) but never printed.
@@ -459,6 +464,11 @@ def test_certified_yaml_bundle_answers_chronic_absenteeism(tmp_path):
     assert len(ctx.matched_concepts) <= MAX_CONCEPTS
     assert "k>=5" in ctx.prompt_block
     assert "Suppress groups with COUNT(DISTINCT student_id_hash) < 5." in ctx.prompt_block
+    assert "before ORDER BY" in ctx.prompt_block
+    assert (
+        "Place HAVING before ORDER BY/LIMIT: SELECT … GROUP BY x "
+        "HAVING COUNT(DISTINCT student_id_hash) >= 5 ORDER BY …" in ctx.prompt_block
+    )
 
     # The school dim resolves from the bundle: the certified bundle curates
     # main_core.dim_schools (not the reference's pinned singular name), so
