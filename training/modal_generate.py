@@ -62,6 +62,12 @@ import duckdb
 import modal
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# `modal run` mounts the entry script flat at /root/<basename>, where the
+# __file__-derived root carries no training/ package — fall back to
+# /root/project (the image mounts the repo itself there) so in-container
+# hydration imports this module from the location its own math expects.
+if not (PROJECT_ROOT / "training").is_dir():
+    PROJECT_ROOT = Path("/root/project")
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 if str(PROJECT_ROOT / "nl_query") not in sys.path:
@@ -120,6 +126,9 @@ datagen_image = (
         "numpy>=1.26.0",
         "huggingface_hub>=0.28.0",
         "datasets>=3.2.0",
+        # the certified-shape gold rule runs at pool composition now:
+        # trajectory_context -> ontology_guards -> sqlglot (Task 4/7).
+        "sqlglot>=29",
     )
     .add_local_dir(
         str(PROJECT_ROOT / "training"),
