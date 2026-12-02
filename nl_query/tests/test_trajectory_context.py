@@ -27,17 +27,32 @@ accounting):
     an unrepairable kind, or a repair that still fails guard/execution;
     never a guard-dirty matched gold).
 
+  - Task 7's routing integration: training/modal_generate.py builds
+    every A–C system block through pack_training_context, so a
+    generated trajectory's system block IS the packed context (the
+    packer's certified card on a matched question, the BM25-pruned DDL
+    on a fallback) with the stratum recorded in its metadata, the
+    question pool composes to MATCHED_FRACTION = 2/3 (the spec's
+    holdout-mirroring mix), and the Modal image mounts schema/ so the
+    shipped bundle reaches the container.
+
 Hermetic: the fixture certification YAML is compiled into tmp_path via
 Task 1's compile_bundle (test_ontology_pack.py pattern) over the SEEDED
 in-memory warehouse's main_core.fact_attendance
 (test_ontology_integration.py pattern) — data/ is never touched and no
-model is loaded.
+model is loaded. The Task 7 section reads the SHIPPED compiled bundle
+(schema/ontology_bundle.json + its .db sibling — the exact artifacts the
+generator's --ontology-bundle default loads) and imports the Modal entry
+script with the modal SDK stubbed: no deploy-shaped code runs here.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
+import types
+from collections import Counter
 from pathlib import Path
 
 import duckdb
@@ -52,6 +67,7 @@ if str(NL_QUERY_DIR) not in sys.path:
 
 from ontology_guards import validate_hop1_sql  # noqa: E402
 from ontology_pack import OntologyPack  # noqa: E402
+from prompts import TWO_HOP_SYSTEM_PROMPT  # noqa: E402
 
 from training.schema_pruner import (  # noqa: E402
     format_pruned_ddl,
@@ -66,6 +82,65 @@ from training.trajectory_context import (  # noqa: E402
     classify_gold_rejections,
     pack_training_context,
 )
+
+# ── modal_generate import (the A–C generator Task 7's section tests) ─────
+#
+# training/modal_generate.py is a Modal entry script — `import modal` sits
+# at its module top — and this test environment deliberately installs no
+# modal SDK (nothing deploy-shaped runs under pytest). The stub below
+# keeps the app/volume/image plumbing inert and records add_local_dir
+# mounts, so the image-mount contract — the compiled bundle shipping into
+# the container — stays assertable without a deploy.
+
+
+def _install_modal_stub() -> None:
+    """Put an inert modal SDK stand-in into sys.modules (idempotent)."""
+    if "modal" in sys.modules:
+        return
+    stub = types.ModuleType("modal")
+
+    class _StubApp:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def function(self, *args, **kwargs):
+            return lambda fn: fn  # the undecorated function stays importable
+
+    class _StubImage:
+        def __init__(self) -> None:
+            self.added_dirs: list[tuple[str, str | None]] = []
+
+        def pip_install(self, *args, **kwargs):
+            return self
+
+        def add_local_dir(self, local_path, remote_path=None, *args, **kwargs):
+            self.added_dirs.append((str(local_path), remote_path))
+            return self
+
+    class _ImageFactory:
+        @staticmethod
+        def debian_slim(*args, **kwargs):
+            return _StubImage()
+
+    class _StubVolume:
+        @staticmethod
+        def from_name(*args, **kwargs):
+            return None
+
+    class _StubSecret:
+        @staticmethod
+        def from_name(*args, **kwargs):
+            return None
+
+    stub.App = _StubApp
+    stub.Image = _ImageFactory
+    stub.Volume = _StubVolume
+    stub.Secret = _StubSecret
+    sys.modules["modal"] = stub
+
+
+_install_modal_stub()
+from training import modal_generate  # noqa: E402
 
 COMPILER_PATH = REPO_ROOT / "scripts" / "compile_ontology.py"
 
@@ -427,3 +502,238 @@ def test_certified_gold_fallback_stratum_certifies_as_is(pack, seeded_conn):
     assert gold.disposition == "clean"
     assert gold.sql == gpa_gold
     assert gold.fixed_kinds == []
+
+
+# ── Task 7: A–C trajectories on the packed context (modal_generate) ───────
+#
+# The generator's system-block construction goes through
+# pack_training_context: matched questions train on the packer's
+# certified card, fallback questions on the BM25-pruned DDL the two-hop
+# loop builds at inference (never the gold-peeking distractor variant),
+# each emitted trajectory's metadata carries its stratum, and the
+# question pool composes to MATCHED_FRACTION = 2/3.
+
+# The shipped compiled bundle the generator's --ontology-bundle default
+# loads — the exact artifacts the Modal image must mount.
+REAL_BUNDLE_JSON = REPO_ROOT / "schema" / "ontology_bundle.json"
+
+# The deterministic 3-question local pool. Crafted so the seed-42 pool
+# yields one trajectory per split regardless of shuffle order: the
+# perturbable question (ca_chronic_absent_rate_pct -> a real DuckDB
+# BinderError) fills Split B, the non-perturbable follow-up-able
+# question fills Split C, and the neither-perturbable-nor-follow-up-able
+# fallback lands in Split A. Both matched questions hit the shipped
+# bundle's chronic-absenteeism concepts (>= 2 distinct FTS token
+# overlaps); the GPA question shares no concept tokens.
+MATCHED_QUESTION_B = (
+    "Which schools report the highest chronic absenteeism rates for all students in 2023-24?"
+)
+MATCHED_SQL_B = (
+    "SELECT school_name, ca_chronic_absent_rate_pct "
+    "FROM main_analytics.mart_cde_school_accountability "
+    "WHERE academic_year = '2023-24' AND reporting_category = 'TA' AND aggregate_level = 'S' "
+    "ORDER BY ca_chronic_absent_rate_pct DESC"
+)
+MATCHED_QUESTION_C = "Compare chronic absence counts by county in 2023-24."
+MATCHED_SQL_C = (
+    "SELECT county_name, SUM(ca_chronic_absent_count) AS total_chronic_absent "
+    "FROM main_analytics.mart_cde_school_accountability "
+    "WHERE academic_year = '2023-24' AND aggregate_level = 'S' "
+    "GROUP BY county_name ORDER BY total_chronic_absent DESC"
+)
+FALLBACK_QUESTION_A = "What is the average GPA for each school?"
+FALLBACK_SQL_A = "SELECT school_id, avg_gpa FROM main_analytics.school_summary"
+
+# Verified against the shipped bundle's FTS: every question in the first
+# list classifies matched, every one in the second fallback. The pool
+# composer classifies by question text alone — the sql rides along
+# untouched and is never executed here.
+MATCHED_POOL_QUESTIONS = [
+    "Which schools report the highest chronic absenteeism rates for all students in 2023-24?",
+    "Compare chronic absence counts by county in 2023-24.",
+    "How does the chronic absenteeism rate vary across districts in 2022-23?",
+    "Show suspension rates for each reporting category in 2023-24.",
+    "Which schools had the most students suspended in 2023-24?",
+    "What was the chronic absenteeism rate for homeless students in 2023-24?",
+    "Compare chronic absence counts between elementary and high schools in 2021-22.",
+    "How did suspension rates change across counties in 2024-25?",
+    "Show the out-of-school suspension rate by school for 2023-24.",
+    "Rank districts by chronic absenteeism rate in 2023-24.",
+]
+FALLBACK_POOL_QUESTIONS = [
+    "What is the average GPA for each school?",
+    "Show free meal eligibility percentages by school in 2023-24.",
+    "Compare expulsion rates across districts in 2023-24.",
+    "How many physical restraints were reported by county in 2023-24?",
+    "Which courses have the lowest passing rates in 2023-2024?",
+    "Show enrollment counts by grade level for 2023-2024.",
+    "What is the average GPA by grade level in 2023-2024?",
+    "Compare FRPM eligibility across schools in 2024-25.",
+    "Which teachers have the most course sections in 2023-2024?",
+]
+
+
+@pytest.fixture(scope="module")
+def bundle_pack():
+    """OntologyPack over the shipped compiled bundle, via the generator's
+    own loader (the .db sibling convention eval.py's --ontology-bundle
+    uses)."""
+    return modal_generate.load_ontology_pack(REAL_BUNDLE_JSON)
+
+
+@pytest.fixture()
+def packed_pool_jsonl(tmp_path):
+    """The deterministic 3-question local pool as a pairs jsonl."""
+    lines = [
+        {"question": MATCHED_QUESTION_B, "sql": MATCHED_SQL_B},
+        {"question": MATCHED_QUESTION_C, "sql": MATCHED_SQL_C},
+        {"question": FALLBACK_QUESTION_A, "sql": FALLBACK_SQL_A},
+    ]
+    path = tmp_path / "packed_pool.jsonl"
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _pool_candidate(question: str) -> dict[str, str]:
+    """One composer candidate in the generator's pool-item shape."""
+    return {"question": question, "sql": "SELECT 1", "domain": "k12"}
+
+
+def test_missing_bundle_fails_fast(tmp_path):
+    """A missing bundle is a loud failure — the generator must never
+    silently degrade matched questions to bare-DDL contexts."""
+    with pytest.raises(FileNotFoundError):
+        modal_generate.load_ontology_pack(tmp_path / "missing_bundle.json")
+
+
+def test_build_verified_trajectories_fails_fast_on_missing_bundle(tmp_path):
+    """The generator refuses to run without the bundle, before any
+    warehouse seeding."""
+    with pytest.raises(FileNotFoundError):
+        modal_generate.build_verified_trajectories(
+            target_total=1,
+            k12_pairs_path=tmp_path / "absent_pairs.jsonl",
+            ontology_bundle=tmp_path / "missing_bundle.json",
+        )
+
+
+def test_modal_image_mounts_the_schema_bundle():
+    """The compiled bundle ships into the Modal container: schema/ joins
+    training/ and nl_query/ in the image's local-dir mounts and lands at
+    /root/project/schema, so the --ontology-bundle default
+    (PROJECT_ROOT/schema/ontology_bundle.json) resolves in-container —
+    the JSON and its .db sibling travel together."""
+    mounts = modal_generate.datagen_image.added_dirs
+    assert (str(REPO_ROOT / "schema"), "/root/project/schema") in mounts
+    assert any(local == str(REPO_ROOT / "training") for local, _ in mounts)
+    assert any(local == str(REPO_ROOT / "nl_query") for local, _ in mounts)
+
+
+def test_compose_training_pool_routes_two_thirds_matched(bundle_pack):
+    """MATCHED_FRACTION = 2/3: with both strata in supply the admitted
+    pool is exactly round(2/3 * target) matched, the rest fallback."""
+    assert modal_generate.MATCHED_FRACTION == 2 / 3
+    interleaved = [
+        question
+        for pair in zip(MATCHED_POOL_QUESTIONS, FALLBACK_POOL_QUESTIONS, strict=False)
+        for question in pair
+    ] + MATCHED_POOL_QUESTIONS[len(FALLBACK_POOL_QUESTIONS) :]
+    candidates = [_pool_candidate(question) for question in interleaved]
+
+    pool = modal_generate.compose_training_pool(
+        candidates, bundle_pack, load_unified_schema(), target_total=12
+    )
+
+    counts = Counter(item["stratum"] for item in pool)
+    assert len(pool) == 12
+    assert counts["matched"] == 8  # round(12 * MATCHED_FRACTION)
+    assert counts["fallback"] == 4
+    assert all("stratum" in item for item in pool)
+
+
+def test_compose_training_pool_tops_up_when_matched_supply_is_short(bundle_pack):
+    """A matched quota the supply cannot meet tops the pool up with
+    fallback candidates — the pool still lands at the target size."""
+    candidates = [
+        _pool_candidate(question)
+        for question in MATCHED_POOL_QUESTIONS[:2] + FALLBACK_POOL_QUESTIONS
+    ]
+
+    pool = modal_generate.compose_training_pool(
+        candidates, bundle_pack, load_unified_schema(), target_total=6
+    )
+
+    counts = Counter(item["stratum"] for item in pool)
+    assert len(pool) == 6
+    assert counts["matched"] == 2
+    assert counts["fallback"] == 4
+
+
+def test_compose_training_pool_tops_up_when_fallback_supply_is_short(bundle_pack):
+    """The mirror case: a fallback quota the supply cannot meet is filled
+    from the matched leftovers."""
+    candidates = [
+        _pool_candidate(question)
+        for question in MATCHED_POOL_QUESTIONS + FALLBACK_POOL_QUESTIONS[:1]
+    ]
+
+    pool = modal_generate.compose_training_pool(
+        candidates, bundle_pack, load_unified_schema(), target_total=6
+    )
+
+    counts = Counter(item["stratum"] for item in pool)
+    assert len(pool) == 6
+    assert counts["matched"] == 5
+    assert counts["fallback"] == 1
+
+
+def test_splits_a_c_train_on_the_packed_context(packed_pool_jsonl, bundle_pack, monkeypatch):
+    """The routing integration: every emitted A–C trajectory's system
+    block IS pack_training_context(question, ...).system_block — the
+    packer's certified card on a matched question, the BM25-pruned DDL on
+    a no-concept-match — with the stratum recorded in its metadata, and
+    the deterministic pool yields one trajectory per split.
+
+    The extra-pairs generator is monkeypatched away so the candidate
+    pool is exactly the jsonl's three questions — the pool composer and
+    the split machinery both run for real on that pool."""
+    monkeypatch.setattr(modal_generate, "generate_extra_k12_pairs", lambda: [])
+
+    trajectories = modal_generate.build_verified_trajectories(
+        target_total=7,
+        k12_pairs_path=str(packed_pool_jsonl),
+        ontology_bundle=str(REAL_BUNDLE_JSON),
+        seed=42,
+    )
+
+    assert len(trajectories) == 3
+    by_split = {traj["split"]: traj for traj in trajectories}
+    assert set(by_split) == {"A_golden_two_hop", "B_self_healing", "C_multi_turn"}
+
+    schema = load_unified_schema()
+    for traj in trajectories:
+        ctx = pack_training_context(traj["question"], bundle_pack, schema)
+        # the stratum rides in the trajectory's metadata
+        assert traj["stratum"] == ctx.stratum
+        # the system block is the packed context, byte-identical to the
+        # inference composition (TWO_HOP_SYSTEM_PROMPT + the packed block)
+        packed_system = f"{TWO_HOP_SYSTEM_PROMPT}\n\n{ctx.system_block}"
+        assert traj["messages"][0]["content"] == packed_system
+        assert traj["text"].startswith(f"<|im_start|>system\n{packed_system}<|im_end|>\n")
+
+    # Both routing cases on real emissions: 2 matched card contexts, 1
+    # fallback DDL context.
+    matched = [traj for traj in trajectories if traj["stratum"] == "matched"]
+    fallback = [traj for traj in trajectories if traj["stratum"] == "fallback"]
+    assert len(matched) == 2
+    assert len(fallback) == 1
+    assert all("[METRICS]" in traj["messages"][0]["content"] for traj in matched)
+    assert "[METRICS]" not in fallback[0]["messages"][0]["content"]
+    assert "AVAILABLE WAREHOUSE TABLES (TOP-K PRUNED):" in fallback[0]["messages"][0]["content"]
+
+    # The split machinery is untouched and each split carries its stratum:
+    # B (self-healing) and C (multi-turn) train on the matched card, A
+    # (golden) on the fallback DDL.
+    assert by_split["B_self_healing"]["stratum"] == "matched"
+    assert by_split["C_multi_turn"]["stratum"] == "matched"
+    assert by_split["A_golden_two_hop"]["stratum"] == "fallback"

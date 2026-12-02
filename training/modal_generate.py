@@ -6,14 +6,15 @@ for `LiquidAI/LFM3-1.7B` across our 20-table K-12 Education Analytics Warehouse
 (`main_core`, `main_analytics`, `main_staging` — Aeries SIS + California Dept. of Education):
 
   - Split A (70% / 2,100 trajectories): Golden 2-Hop
-      System (with Top-K Pruned K-12 DDL + 3-4 BM25 hard-negative distractors)
+      System (packed context: the packer's certified card on a concept
+      match, the BM25-pruned DDL on a no-concept-match fallback)
       -> User
       -> Assistant Hop 1 (`execute_duckdb_query`)
       -> Tool (`duckdb_result_summary` from populated K-12 DuckDB warehouse)
       -> Assistant Hop 2 (`render_workspace_ui` validated against exact output columns)
 
   - Split B (15% / 450 trajectories): Self-Healing SQL Recovery
-      System (Top-K Pruned K-12 DDL)
+      System (packed context, stratum recorded)
       -> User
       -> Assistant Turn 1 (perturbed SQL with realistic K-12 column/table mistake)
       -> Tool (`duckdb_execution_error` with real DuckDB `BinderError` + `Candidate bindings`)
@@ -27,6 +28,17 @@ for `LiquidAI/LFM3-1.7B` across our 20-table K-12 Education Analytics Warehouse
       -> Assistant Turn 2 Hop 1 (`execute_duckdb_query` with refined SQL)
       -> Tool (`duckdb_result_summary`)
       -> Assistant Turn 2 Hop 2 (`render_workspace_ui`)
+
+Every A–C system block is the packed context the model sees at inference
+(`training/trajectory_context.pack_training_context`): a concept-matching
+question trains on the packer's certified card, a no-concept-match on the
+BM25-pruned DDL the two-hop loop builds — never the gold-peeking
+distractor variant. Each emitted trajectory's metadata carries its
+`stratum`, and the question pool is composed to `MATCHED_FRACTION`
+(~2/3 matched, mirroring the two-hop holdout's composition). The
+compiled ontology bundle ships in the Modal image (the `schema/` mount);
+a missing bundle fails fast rather than silently emitting bare-DDL
+contexts for matched questions.
 """
 
 from __future__ import annotations
@@ -48,22 +60,38 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(PROJECT_ROOT / "nl_query") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "nl_query"))
 
+from ontology_pack import OntologyPack  # noqa: E402
+
 from training.gbnf_compiler import validate_hop1_call, validate_hop2_call  # noqa: E402
-from training.schema_pruner import (  # noqa: E402
-    format_pruned_ddl,
-    load_unified_schema,
-    select_training_tables_with_distractors,
-)
+from training.schema_pruner import load_unified_schema  # noqa: E402
 from training.seed_warehouses import (  # noqa: E402
     RACES,
     REPORTING_CATEGORIES,
     SCHOOLS,
     seed_all_warehouses,
 )
+from training.trajectory_context import (  # noqa: E402
+    STRATUM_FALLBACK,
+    STRATUM_MATCHED,
+    pack_training_context,
+)
 
 HF_DATASET_REPO = "KDDSTLC/lfed-lfm3-two-hop-trajectories"
 MODAL_VOLUME_NAME = "lfed-training-data"
 REMOTE_JSONL_NAME = "lfm3_two_hop_3k.jsonl"
+
+# The compiled ontology bundle the packed contexts load from — the JSON
+# artifact path; the SQLite pack opens its .db sibling (the same
+# derivation eval.py's --ontology-bundle uses).
+DEFAULT_ONTOLOGY_BUNDLE = PROJECT_ROOT / "schema" / "ontology_bundle.json"
+
+# The question-pool composition: route ~2/3 of admitted questions to the
+# matched stratum, mirroring the two-hop holdout's matched/fallback mix.
+MATCHED_FRACTION = 2 / 3
+
+# The BM25 pruner width the inference loop's two-hop turn runs with
+# (generate_two_hop_turn's k_tables default) — context parity.
+K_TABLES = 5
 
 app = modal.App("lfed-two-hop-datagen")
 volume = modal.Volume.from_name(MODAL_VOLUME_NAME, create_if_missing=True)
@@ -86,6 +114,14 @@ datagen_image = (
         str(PROJECT_ROOT / "nl_query"),
         remote_path="/root/project/nl_query",
         ignore=["*.jsonl", "__pycache__", "*.pyc", ".coverage"],
+    )
+    .add_local_dir(
+        str(PROJECT_ROOT / "schema"),
+        remote_path="/root/project/schema",
+        # No *.json/*.db ignores: the compiled bundle and its .db sibling
+        # must both ship so the --ontology-bundle default resolves
+        # in-container (PROJECT_ROOT = /root/project).
+        ignore=["__pycache__", "*.pyc"],
     )
 )
 
@@ -273,24 +309,88 @@ def create_followup_turn(question: str, gold_sql: str) -> tuple[str, str] | None
 # ── Trajectory Assembler ────────────────────────────────────────────────
 
 
+def load_ontology_pack(bundle_json_path: str | Path) -> OntologyPack:
+    """Open the compiled ontology bundle from its JSON artifact path.
+
+    The SQLite pack path is the .db sibling of the JSON path (the same
+    derivation eval.py's --ontology-bundle uses). Fails fast when either
+    artifact is missing: a missing bundle must never silently degrade
+    matched questions to bare-DDL contexts.
+    """
+    json_path = Path(bundle_json_path)
+    db_path = json_path.with_suffix(".db")
+    if not json_path.exists():
+        raise FileNotFoundError(f"ontology bundle JSON not found: {json_path}")
+    if not db_path.exists():
+        raise FileNotFoundError(f"ontology bundle database not found: {db_path}")
+    return OntologyPack(str(db_path))
+
+
+def compose_training_pool(
+    candidates: list[dict[str, str]],
+    pack: OntologyPack,
+    schema: dict[str, Any],
+    target_total: int,
+    k_tables: int = K_TABLES,
+) -> list[dict[str, Any]]:
+    """Route the candidate question pool to the holdout-mirroring mix.
+
+    Each candidate is classified the way its trajectory will be built
+    (``pack_training_context``), then the pool admits questions in
+    candidate order until the matched quota
+    (``round(MATCHED_FRACTION * target_total)``) and the fallback quota
+    fill. A stratum short of supply is topped up from the other side's
+    leftovers, so the pool lands at ``min(target_total, supply)`` with
+    matched as close to ~2/3 as supply allows. Each admitted item carries
+    its ``stratum``.
+    """
+    matched_quota = round(target_total * MATCHED_FRACTION)
+    fallback_quota = target_total - matched_quota
+
+    pool: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    matched_left = matched_quota
+    fallback_left = fallback_quota
+    for item in candidates:
+        stratum = pack_training_context(item["question"], pack, schema, k_tables=k_tables).stratum
+        if stratum == STRATUM_MATCHED and matched_left > 0:
+            matched_left -= 1
+            pool.append({**item, "stratum": stratum})
+        elif stratum == STRATUM_FALLBACK and fallback_left > 0:
+            fallback_left -= 1
+            pool.append({**item, "stratum": stratum})
+        else:
+            deferred.append({**item, "stratum": stratum})
+    pool.extend(deferred[: max(0, target_total - len(pool))])
+    return pool
+
+
 def build_verified_trajectories(
     target_total: int = 3000,
     k12_pairs_path: str | Path = "/tmp/pairs_warehouse.jsonl",
     seed: int = 42,
+    ontology_bundle: str | Path = DEFAULT_ONTOLOGY_BUNDLE,
 ) -> list[dict[str, Any]]:
     """Build and validate `target_total` multi-turn 2-hop K-12 Education trajectories:
     - 70% Split A (Golden 2-Hop)
     - 15% Split B (Self-Healing SQL Recovery with real DuckDB BinderError)
     - 15% Split C (2-Turn Conversational Follow-Up Refinement)
+
+    Every system block is the packed context the model sees at inference
+    (`pack_training_context` over `ontology_bundle`): the certified card on
+    a matched question, the BM25-pruned DDL on a fallback, with the stratum
+    recorded in each trajectory's metadata. The question pool composes to
+    `MATCHED_FRACTION` (~2/3 matched, the holdout-mirroring mix).
     """
     from data_engine import compute_result_summary, format_duckdb_error
     from model_inference import synthesize_semantic_hop2_ui
     from prompts import TWO_HOP_SYSTEM_PROMPT, append_tool_turn, build_two_hop_prompt
 
     rng = random.Random(seed)
+    schema = load_unified_schema()
+    pack = load_ontology_pack(ontology_bundle)
     conn = duckdb.connect(":memory:")
     seed_all_warehouses(conn)
-    schema = load_unified_schema()
 
     # Exclude holdout questions so there is zero train/test contamination
     holdout_questions: set[str] = set()
@@ -333,6 +433,11 @@ def build_verified_trajectories(
 
     rng.shuffle(candidates)
 
+    # Compose the question pool to the holdout-mirroring mix (~2/3
+    # matched): matched questions train on the packer's certified card,
+    # fallback questions on the BM25-pruned DDL the inference loop builds.
+    candidates = compose_training_pool(candidates, pack, schema, target_total)
+
     target_a = int(target_total * 0.70)  # 2,100
     target_b = int(target_total * 0.15)  # 450
     target_c = target_total - target_a - target_b  # 450
@@ -361,11 +466,11 @@ def build_verified_trajectories(
             continue
 
         output_cols = [c["name"] for c in summary["columns"]]
-        pruned_tables = select_training_tables_with_distractors(
-            question, cleaned_sql, schema, k=5, seed=idx
-        )
-        pruned_ddl = format_pruned_ddl(pruned_tables)
-        system_content = f"{TWO_HOP_SYSTEM_PROMPT}\n\n{pruned_ddl}"
+        # The context the model sees at inference: the packer's certified
+        # card on a concept match, the BM25-pruned DDL fallback otherwise
+        # (never the training-only distractor variant).
+        ctx = pack_training_context(question, pack, schema, k_tables=K_TABLES)
+        system_content = f"{TWO_HOP_SYSTEM_PROMPT}\n\n{ctx.system_block}"
 
         hop1_obj = {
             "tool": "execute_duckdb_query",
@@ -406,7 +511,7 @@ def build_verified_trajectories(
                         bad_hop1_json = json.dumps(bad_hop1_obj, separators=(",", ":"))
                         err_json = json.dumps(err_payload, separators=(",", ":"))
 
-                        p0 = build_two_hop_prompt(question, pruned_ddl)
+                        p0 = build_two_hop_prompt(question, ctx.system_block)
                         p1 = append_tool_turn(p0, bad_hop1_json, err_payload)
                         p2 = append_tool_turn(p1, hop1_json, summary)
                         full_text = f"{p2}{hop2_json}<|im_end|>\n"
@@ -416,6 +521,7 @@ def build_verified_trajectories(
                                 "id": f"split_b_{len(split_b):04d}",
                                 "split": "B_self_healing",
                                 "domain": "k12",
+                                "stratum": ctx.stratum,
                                 "question": question,
                                 "gold_sql": cleaned_sql,
                                 "output_columns": output_cols,
@@ -462,7 +568,7 @@ def build_verified_trajectories(
                         ok2, _ = validate_hop2_call(f_hop2_json, valid_columns=f_cols)
                         if ok1 and ok2:
                             f_summary_json = json.dumps(f_summary, separators=(",", ":"))
-                            p0 = build_two_hop_prompt(question, pruned_ddl)
+                            p0 = build_two_hop_prompt(question, ctx.system_block)
                             p1 = append_tool_turn(p0, hop1_json, summary)
                             turn1_done = f"{p1}{hop2_json}<|im_end|>\n"
                             turn2_start = f"{turn1_done}<|im_start|>user\n{f_q}<|im_end|>\n<|im_start|>assistant\n"
@@ -474,6 +580,7 @@ def build_verified_trajectories(
                                     "id": f"split_c_{len(split_c):04d}",
                                     "split": "C_multi_turn",
                                     "domain": "k12",
+                                    "stratum": ctx.stratum,
                                     "question": question,
                                     "gold_sql": cleaned_sql,
                                     "output_columns": f_cols,
@@ -513,7 +620,7 @@ def build_verified_trajectories(
 
         # Otherwise add to Split A (Golden 2-Hop)
         if len(split_a) < target_a:
-            p0 = build_two_hop_prompt(question, pruned_ddl)
+            p0 = build_two_hop_prompt(question, ctx.system_block)
             p1 = append_tool_turn(p0, hop1_json, summary)
             full_text = f"{p1}{hop2_json}<|im_end|>\n"
             split_a.append(
@@ -521,6 +628,7 @@ def build_verified_trajectories(
                     "id": f"split_a_{len(split_a):04d}",
                     "split": "A_golden_two_hop",
                     "domain": "k12",
+                    "stratum": ctx.stratum,
                     "question": question,
                     "gold_sql": cleaned_sql,
                     "output_columns": output_cols,
@@ -562,6 +670,9 @@ def synthesize_and_publish_remote(target_total: int = 3000) -> dict[str, Any]:
     from huggingface_hub import HfApi
 
     k12_source = "/data/pairs_warehouse.jsonl"
+    # The ontology bundle stays at its default — PROJECT_ROOT/schema/
+    # ontology_bundle.json — which the image's schema/ mount ships
+    # (JSON + .db sibling) so it resolves in-container.
     trajectories = build_verified_trajectories(
         target_total=target_total,
         k12_pairs_path=k12_source,
@@ -596,6 +707,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--total", type=int, default=3000)
     parser.add_argument(
+        "--ontology-bundle",
+        type=str,
+        default=str(DEFAULT_ONTOLOGY_BUNDLE),
+        help="Compiled ontology bundle JSON (the SQLite pack path is the .db sibling)",
+    )
+    parser.add_argument(
         "--output",
         type=str,
         default=str(PROJECT_ROOT / "training" / REMOTE_JSONL_NAME),
@@ -603,7 +720,10 @@ if __name__ == "__main__":
     parser.add_argument("--push-hf", action="store_true", help="Upload dataset to Hugging Face Hub")
     args = parser.parse_args()
 
-    trajectories = build_verified_trajectories(target_total=args.total)
+    trajectories = build_verified_trajectories(
+        target_total=args.total,
+        ontology_bundle=args.ontology_bundle,
+    )
     out_file = Path(args.output)
     out_file.parent.mkdir(parents=True, exist_ok=True)
     with out_file.open("w", encoding="utf-8") as f:
