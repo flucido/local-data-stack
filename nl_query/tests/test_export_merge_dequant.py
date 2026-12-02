@@ -43,6 +43,7 @@ plumbing inert so the module stays importable without a deploy.
 
 from __future__ import annotations
 
+import re
 import sys
 import types
 from pathlib import Path
@@ -240,3 +241,17 @@ def test_copy_base_aux_files_never_overwrites_merged_artifacts(tmp_path):
     modal_export_gguf._copy_base_aux_files(base, merged)
 
     assert (merged / "tokenizer_config.json").read_text(encoding="utf-8") == "MERGED-OWN"
+
+
+def test_export_timeout_covers_the_14b_cpu_imatrix():
+    """Source-level resourcing pin: the export function's timeout must be
+    ≥ 7h. Task 13's 4h was sized for the conversion stages; the 14B's
+    llama-imatrix (28 GB f16 over CPU-only llama.cpp, 8 vCPU) ran >3h by
+    itself and attempt 3 (ap-0QBlkWCd9VPuBvMMWAMuQo) died at the 4h
+    boundary mid-imatrix with nothing written. Modal's ceiling is 24h (the
+    train function already uses 86400); 25200 leaves margin for
+    merge→convert (~1.1h measured) + imatrix + quantize + copy + upload."""
+    src = (REPO_ROOT / "training" / "modal_export_gguf.py").read_text(encoding="utf-8")
+    m = re.search(r"timeout=(\d+),", src.split("@app.function", 1)[1])
+    assert m, "export function must pin an explicit timeout"
+    assert int(m.group(1)) >= 25200, "timeout must cover the 14B CPU imatrix (attempt-3 lesson)"

@@ -171,7 +171,13 @@ def _copy_base_aux_files(base_dir: Path, merged_dir: Path) -> None:
     ephemeral_disk=512 * 1024,
     volumes={"/vol": train_vol, "/gguf": gguf_vol},
     secrets=[modal.Secret.from_name("huggingface-secret")],
-    timeout=14400,
+    # 7h: the 14B's llama-imatrix (28 GB f16 over CPU-only llama.cpp,
+    # 8 vCPU) runs >3h by itself; Task-13's 4h was sized for the
+    # conversion stages and attempt 3 died at the boundary mid-imatrix
+    # with nothing written (ap-0QBlkWCd9VPuBvMMWAMuQo). Modal's ceiling
+    # is 24h (the train function uses 86400); 25200 covers the measured
+    # merge→convert (~1.1h) + imatrix + quantize + copy + upload.
+    timeout=25200,
 )
 def export_two_hop_gguf(
     branch: str = "qwen2.5-coder-14b",
