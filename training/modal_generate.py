@@ -33,12 +33,19 @@ Every A–C system block is the packed context the model sees at inference
 (`training/trajectory_context.pack_training_context`): a concept-matching
 question trains on the packer's certified card, a no-concept-match on the
 BM25-pruned DDL the two-hop loop builds — never the gold-peeking
-distractor variant. Each emitted trajectory's metadata carries its
-`stratum`, and the question pool is composed to `MATCHED_FRACTION`
-(~2/3 matched, mirroring the two-hop holdout's composition). The
-compiled ontology bundle ships in the Modal image (the `schema/` mount);
-a missing bundle fails fast rather than silently emitting bare-DDL
-contexts for matched questions.
+distractor variant. The certified-shape gold rule runs at pool
+composition: each matched question's faithful gold is certified against
+its own packed context (`certified_gold`) — a clean gold emits as-is, a
+repaired gold carries the REPAIRED SQL with the result summary
+recomputed from its real execution (Split B's perturbation and Split
+C's follow-up derive from the repaired gold), and a gold that cannot
+certify re-stratifies to the fallback path on its faithful gold. Each
+emitted trajectory's metadata carries its `stratum` and `disposition`,
+and the question pool composes to `MATCHED_FRACTION` (~2/3 matched,
+mirroring the two-hop holdout's composition, counted AFTER
+re-stratification). The compiled ontology bundle ships in the Modal
+image (the `schema/` mount); a missing bundle fails fast rather than
+silently emitting bare-DDL contexts for matched questions.
 """
 
 from __future__ import annotations
@@ -63,7 +70,11 @@ if str(PROJECT_ROOT / "nl_query") not in sys.path:
 from ontology_pack import OntologyPack  # noqa: E402
 
 from training.gbnf_compiler import validate_hop1_call, validate_hop2_call  # noqa: E402
-from training.schema_pruner import load_unified_schema  # noqa: E402
+from training.schema_pruner import (  # noqa: E402
+    format_pruned_ddl,
+    load_unified_schema,
+    select_top_k_tables,
+)
 from training.seed_warehouses import (  # noqa: E402
     RACES,
     REPORTING_CATEGORIES,
@@ -71,8 +82,13 @@ from training.seed_warehouses import (  # noqa: E402
     seed_all_warehouses,
 )
 from training.trajectory_context import (  # noqa: E402
+    DISPOSITION_CLEAN,
+    DISPOSITION_REPAIRED,
+    DISPOSITION_RESTRATIFIED,
     STRATUM_FALLBACK,
     STRATUM_MATCHED,
+    TrainingContext,
+    certified_gold,
     pack_training_context,
 )
 
@@ -326,23 +342,54 @@ def load_ontology_pack(bundle_json_path: str | Path) -> OntologyPack:
     return OntologyPack(str(db_path))
 
 
+def fallback_training_context(
+    question: str,
+    schema: dict[str, Any],
+    k_tables: int = K_TABLES,
+) -> TrainingContext:
+    """The fallback context for a re-stratified question: the BM25-pruned
+    DDL the inference loop builds for a no-concept-match — byte-identical
+    to pack_training_context's fallback arm (the same pruner pair, the
+    same k). pack_training_context itself always returns the matched card
+    for a concept-matching question, so the re-stratified routing composes
+    the fallback arm directly; re-stratification is recorded through the
+    disposition, not fallback_reason (trajectory_context's convention).
+    """
+    pruned = select_top_k_tables(question, schema, k=k_tables)
+    return TrainingContext(
+        system_block=format_pruned_ddl(pruned),
+        stratum=STRATUM_FALLBACK,
+        matched_concepts=[],
+        fallback_reason=None,
+    )
+
+
 def compose_training_pool(
     candidates: list[dict[str, str]],
     pack: OntologyPack,
     schema: dict[str, Any],
+    conn,
     target_total: int,
     k_tables: int = K_TABLES,
 ) -> list[dict[str, Any]]:
-    """Route the candidate question pool to the holdout-mirroring mix.
+    """Route the candidate question pool to the holdout-mirroring mix,
+    applying the certified-shape gold rule to every matched candidate.
 
-    Each candidate is classified the way its trajectory will be built
-    (``pack_training_context``), then the pool admits questions in
-    candidate order until the matched quota
+    Each candidate is classified the way its trajectory will be built:
+    ``pack_training_context`` first, then — for a matched question —
+    ``certified_gold`` against its own packed context. A clean gold keeps
+    the matched stratum; a repaired gold carries the REPAIRED SQL along
+    (``certified_sql``); a gold that cannot certify re-stratifies to the
+    fallback context on its faithful gold. The pool then admits questions
+    in candidate order until the matched quota
     (``round(MATCHED_FRACTION * target_total)``) and the fallback quota
-    fill. A stratum short of supply is topped up from the other side's
-    leftovers, so the pool lands at ``min(target_total, supply)`` with
-    matched as close to ~2/3 as supply allows. Each admitted item carries
-    its ``stratum``.
+    fill — counting POST-re-stratification strata, so the composition
+    lands ~2/3 matched after the re-stratification flow. A stratum short
+    of supply is topped up from the other side's leftovers, so the pool
+    lands at ``min(target_total, supply)``. Each admitted item carries
+    its routed ``context``, ``stratum``, ``disposition``, and
+    ``certified_sql`` (the repaired gold on a repaired disposition,
+    None otherwise).
     """
     matched_quota = round(target_total * MATCHED_FRACTION)
     fallback_quota = target_total - matched_quota
@@ -352,15 +399,33 @@ def compose_training_pool(
     matched_left = matched_quota
     fallback_left = fallback_quota
     for item in candidates:
-        stratum = pack_training_context(item["question"], pack, schema, k_tables=k_tables).stratum
-        if stratum == STRATUM_MATCHED and matched_left > 0:
+        ctx = pack_training_context(item["question"], pack, schema, k_tables=k_tables)
+        disposition = DISPOSITION_CLEAN
+        certified_sql: str | None = None
+        if ctx.stratum == STRATUM_MATCHED:
+            # The certified-shape gold rule: never emit a matched gold the
+            # pre-tool guard would reject.
+            gold = certified_gold(item["question"], item["sql"], pack, ctx, conn)
+            disposition = gold.disposition
+            if disposition == DISPOSITION_RESTRATIFIED:
+                ctx = fallback_training_context(item["question"], schema, k_tables)
+            elif disposition == DISPOSITION_REPAIRED:
+                certified_sql = gold.sql
+        routed = {
+            **item,
+            "stratum": ctx.stratum,
+            "disposition": disposition,
+            "context": ctx,
+            "certified_sql": certified_sql,
+        }
+        if ctx.stratum == STRATUM_MATCHED and matched_left > 0:
             matched_left -= 1
-            pool.append({**item, "stratum": stratum})
-        elif stratum == STRATUM_FALLBACK and fallback_left > 0:
+            pool.append(routed)
+        elif ctx.stratum == STRATUM_FALLBACK and fallback_left > 0:
             fallback_left -= 1
-            pool.append({**item, "stratum": stratum})
+            pool.append(routed)
         else:
-            deferred.append({**item, "stratum": stratum})
+            deferred.append(routed)
     pool.extend(deferred[: max(0, target_total - len(pool))])
     return pool
 
@@ -379,8 +444,15 @@ def build_verified_trajectories(
     Every system block is the packed context the model sees at inference
     (`pack_training_context` over `ontology_bundle`): the certified card on
     a matched question, the BM25-pruned DDL on a fallback, with the stratum
-    recorded in each trajectory's metadata. The question pool composes to
-    `MATCHED_FRACTION` (~2/3 matched, the holdout-mirroring mix).
+    and the certified-gold disposition recorded in each trajectory's
+    metadata. The certified-shape gold rule runs at pool composition:
+    matched golds certify against their own packed context (clean golds
+    emit as-is; repaired golds carry the repaired SQL, its real
+    execution driving the result summary and the Split B/C derivations;
+    golds that cannot certify re-stratify to the fallback path on their
+    faithful gold). The question pool composes to `MATCHED_FRACTION`
+    (~2/3 matched, the holdout-mirroring mix, counted after
+    re-stratification).
     """
     from data_engine import compute_result_summary, format_duckdb_error
     from model_inference import synthesize_semantic_hop2_ui
@@ -434,9 +506,11 @@ def build_verified_trajectories(
     rng.shuffle(candidates)
 
     # Compose the question pool to the holdout-mirroring mix (~2/3
-    # matched): matched questions train on the packer's certified card,
-    # fallback questions on the BM25-pruned DDL the inference loop builds.
-    candidates = compose_training_pool(candidates, pack, schema, target_total)
+    # matched, counted AFTER the certified-shape gold rule
+    # re-stratifies what cannot certify): matched questions train on the
+    # packer's certified card, fallback questions on the BM25-pruned DDL
+    # the inference loop builds.
+    candidates = compose_training_pool(candidates, pack, schema, conn, target_total)
 
     target_a = int(target_total * 0.70)  # 2,100
     target_b = int(target_total * 0.15)  # 450
@@ -451,7 +525,9 @@ def build_verified_trajectories(
             break
 
         question = item["question"]
-        gold_sql = item["sql"]
+        # The certified gold: the repaired SQL on a repaired disposition;
+        # the faithful gold otherwise (clean, re-stratified, fallback).
+        gold_sql = item["certified_sql"] or item["sql"]
 
         # Execute gold SQL and compute result summary (must return > 0 rows and non-null first value)
         try:
@@ -466,10 +542,11 @@ def build_verified_trajectories(
             continue
 
         output_cols = [c["name"] for c in summary["columns"]]
-        # The context the model sees at inference: the packer's certified
-        # card on a concept match, the BM25-pruned DDL fallback otherwise
-        # (never the training-only distractor variant).
-        ctx = pack_training_context(question, pack, schema, k_tables=K_TABLES)
+        # The routed packed context (post-certification): the certified
+        # card on a matched question, the BM25-pruned DDL on a fallback
+        # or a re-stratified one — never the training-only distractor
+        # variant.
+        ctx = item["context"]
         system_content = f"{TWO_HOP_SYSTEM_PROMPT}\n\n{ctx.system_block}"
 
         hop1_obj = {
@@ -522,6 +599,7 @@ def build_verified_trajectories(
                                 "split": "B_self_healing",
                                 "domain": "k12",
                                 "stratum": ctx.stratum,
+                                "disposition": item["disposition"],
                                 "question": question,
                                 "gold_sql": cleaned_sql,
                                 "output_columns": output_cols,
@@ -581,6 +659,7 @@ def build_verified_trajectories(
                                     "split": "C_multi_turn",
                                     "domain": "k12",
                                     "stratum": ctx.stratum,
+                                    "disposition": item["disposition"],
                                     "question": question,
                                     "gold_sql": cleaned_sql,
                                     "output_columns": f_cols,
@@ -629,6 +708,7 @@ def build_verified_trajectories(
                     "split": "A_golden_two_hop",
                     "domain": "k12",
                     "stratum": ctx.stratum,
+                    "disposition": item["disposition"],
                     "question": question,
                     "gold_sql": cleaned_sql,
                     "output_columns": output_cols,

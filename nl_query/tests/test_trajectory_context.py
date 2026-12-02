@@ -31,19 +31,27 @@ accounting):
     every A–C system block through pack_training_context, so a
     generated trajectory's system block IS the packed context (the
     packer's certified card on a matched question, the BM25-pruned DDL
-    on a fallback) with the stratum recorded in its metadata, the
-    question pool composes to MATCHED_FRACTION = 2/3 (the spec's
-    holdout-mirroring mix), and the Modal image mounts schema/ so the
-    shipped bundle reaches the container.
+    on a fallback) with the stratum AND certified-gold disposition
+    recorded in its metadata (the certified-shape gold rule: matched
+    golds certify against their own packed context — clean golds emit
+    as-is, repaired golds carry the repaired SQL with the summary
+    recomputed from its real execution, and a gold that cannot certify
+    re-stratifies to the fallback path on its faithful gold); the
+    question pool composes to MATCHED_FRACTION = 2/3 counting
+    post-re-stratification strata, and the Modal image mounts schema/
+    so the shipped bundle reaches the container. The bundle under test
+    is compiled from the committed schema/ossie_cde_indicators.yaml
+    into tmp_path — the gitignored on-disk ontology_bundle.db is never
+    touched, so a fresh clone passes.
 
 Hermetic: the fixture certification YAML is compiled into tmp_path via
 Task 1's compile_bundle (test_ontology_pack.py pattern) over the SEEDED
 in-memory warehouse's main_core.fact_attendance
 (test_ontology_integration.py pattern) — data/ is never touched and no
-model is loaded. The Task 7 section reads the SHIPPED compiled bundle
-(schema/ontology_bundle.json + its .db sibling — the exact artifacts the
-generator's --ontology-bundle default loads) and imports the Modal entry
-script with the modal SDK stubbed: no deploy-shaped code runs here.
+model is loaded. The Task 7 section likewise compiles its bundle from
+the committed schema/ossie_cde_indicators.yaml and imports the Modal
+entry script with the modal SDK stubbed: no deploy-shaped code runs
+here.
 """
 
 from __future__ import annotations
@@ -65,6 +73,7 @@ if str(REPO_ROOT) not in sys.path:
 if str(NL_QUERY_DIR) not in sys.path:
     sys.path.insert(0, str(NL_QUERY_DIR))
 
+from data_engine import compute_result_summary  # noqa: E402
 from ontology_guards import validate_hop1_sql  # noqa: E402
 from ontology_pack import OntologyPack  # noqa: E402
 from prompts import TWO_HOP_SYSTEM_PROMPT  # noqa: E402
@@ -510,21 +519,26 @@ def test_certified_gold_fallback_stratum_certifies_as_is(pack, seeded_conn):
 # pack_training_context: matched questions train on the packer's
 # certified card, fallback questions on the BM25-pruned DDL the two-hop
 # loop builds at inference (never the gold-peeking distractor variant),
-# each emitted trajectory's metadata carries its stratum, and the
-# question pool composes to MATCHED_FRACTION = 2/3.
+# each emitted trajectory's metadata carries its stratum AND the
+# certified-gold disposition, and the question pool composes to
+# MATCHED_FRACTION = 2/3 counting POST-re-stratification strata.
+#
+# Provenance: the bundle under test is compiled from the committed
+# schema/ossie_cde_indicators.yaml into tmp_path (test_ontology_pack.py's
+# compile_bundle pattern) — the gitignored on-disk ontology_bundle.db is
+# never touched, so a fresh clone passes.
 
-# The shipped compiled bundle the generator's --ontology-bundle default
-# loads — the exact artifacts the Modal image must mount.
-REAL_BUNDLE_JSON = REPO_ROOT / "schema" / "ontology_bundle.json"
+COMMITTED_ONTOLOGY_YAML = REPO_ROOT / "schema" / "ossie_cde_indicators.yaml"
 
-# The deterministic 3-question local pool. Crafted so the seed-42 pool
-# yields one trajectory per split regardless of shuffle order: the
+# The deterministic 3-question clean-path pool. Crafted so the seed-42
+# pool yields one trajectory per split regardless of shuffle order: the
 # perturbable question (ca_chronic_absent_rate_pct -> a real DuckDB
-# BinderError) fills Split B, the non-perturbable follow-up-able
-# question fills Split C, and the neither-perturbable-nor-follow-up-able
-# fallback lands in Split A. Both matched questions hit the shipped
-# bundle's chronic-absenteeism concepts (>= 2 distinct FTS token
-# overlaps); the GPA question shares no concept tokens.
+# BinderError) fills Split B, the non-perturbable follow-up-able question
+# fills Split C, and the neither-perturbable-nor-follow-up-able fallback
+# lands in Split A. Both matched questions hit the bundle's
+# chronic-absenteeism concepts (>= 2 distinct FTS token overlaps) with
+# guard-clean golds over the curated mart; the GPA question shares no
+# concept tokens.
 MATCHED_QUESTION_B = (
     "Which schools report the highest chronic absenteeism rates for all students in 2023-24?"
 )
@@ -544,10 +558,43 @@ MATCHED_SQL_C = (
 FALLBACK_QUESTION_A = "What is the average GPA for each school?"
 FALLBACK_SQL_A = "SELECT school_id, avg_gpa FROM main_analytics.school_summary"
 
-# Verified against the shipped bundle's FTS: every question in the first
-# list classifies matched, every one in the second fallback. The pool
-# composer classifies by question text alone — the sql rides along
-# untouched and is never executed here.
+# The certified-gold variant fixtures:
+# - REPAIRED is the h28 class over main_core.fact_attendance: the faithful
+#   scalar count answers the question as asked but misses the
+#   student-level concept's eligibility filter (days_enrolled >= 31) and
+#   k-suppression HAVING, so certified_gold repairs both kinds. A scalar
+#   count (no GROUP BY) keeps the repaired shape executable on the
+#   seeded warehouse: the all-schools chronic cohort is 18 >= k_min 5,
+#   while per-school cohorts are only 3 and would suppress to zero rows.
+REPAIRED_QUESTION = "How many students were chronically absent in 2023-2024?"
+REPAIRED_FAITHFUL_SQL = (
+    "SELECT COUNT(DISTINCT student_id_hash) AS chronically_absent_count "
+    "FROM main_core.fact_attendance WHERE academic_year = '2023-2024' "
+    "AND days_absent * 1.0 / NULLIF(days_enrolled, 0) >= 0.10"
+)
+# - RESTRATIFIED matches the chronic-absenteeism concepts, but its
+#   faithful gold reads main_analytics.v_chronic_absenteeism_risk — a
+#   table the committed bundle does not curate — so the gold is pure
+#   coverage (unauthorized_table) and the question trains in the
+#   fallback stratum on its faithful gold. The ORDER BY keeps the
+#   group order deterministic (a bare GROUP BY's row order is not
+#   stable across connections, and the tool summary is byte-compared
+#   in-test); it also makes the question follow-up-able, so the
+#   coverage trajectory fills Split C.
+RESTRATIFIED_QUESTION = "Show chronic absenteeism risk levels and average risk scores by school."
+RESTRATIFIED_FAITHFUL_SQL = (
+    "SELECT risk_level, COUNT(*) AS student_count, "
+    "ROUND(AVG(chronic_absenteeism_risk_score), 2) AS avg_risk_score "
+    "FROM main_analytics.v_chronic_absenteeism_risk GROUP BY risk_level ORDER BY risk_level"
+)
+
+# Verified against the committed YAML's compiled bundle: every question
+# in the first list classifies matched (guard-clean over the curated
+# mart — its concepts carry no required filters and no k-suppression,
+# so any matched question pairs with the clean gold below), every one in
+# the second fallback, and the two restratified questions match concepts
+# while reading an uncurated table. The compose tests never execute
+# these golds (the clean and coverage paths run the guard alone).
 MATCHED_POOL_QUESTIONS = [
     "Which schools report the highest chronic absenteeism rates for all students in 2023-24?",
     "Compare chronic absence counts by county in 2023-24.",
@@ -571,19 +618,58 @@ FALLBACK_POOL_QUESTIONS = [
     "Compare FRPM eligibility across schools in 2024-25.",
     "Which teachers have the most course sections in 2023-2024?",
 ]
+RESTRATIFIED_POOL_QUESTIONS = [
+    RESTRATIFIED_QUESTION,
+    "Show chronic absence risk score averages by risk level for all schools.",
+]
+MATCHED_CLEAN_POOL_SQL = (
+    "SELECT school_name, ca_chronic_absent_rate_pct "
+    "FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '2023-24'"
+)
 
 
 @pytest.fixture(scope="module")
-def bundle_pack():
-    """OntologyPack over the shipped compiled bundle, via the generator's
-    own loader (the .db sibling convention eval.py's --ontology-bundle
+def compiled_bundle(tmp_path_factory):
+    """Compile the COMMITTED ontology YAML into a tmp bundle (the same
+    compile_bundle test_ontology_pack.py uses)."""
+    out = tmp_path_factory.mktemp("task7_bundle")
+    compiler = _load_compiler()
+    compiler.compile_bundle(
+        COMMITTED_ONTOLOGY_YAML,
+        out / "ontology_bundle.json",
+        out / "ontology_bundle.db",
+    )
+    return out / "ontology_bundle.json"
+
+
+@pytest.fixture(scope="module")
+def bundle_pack(compiled_bundle):
+    """OntologyPack over the tmp-compiled bundle, via the generator's own
+    loader (the .db sibling convention eval.py's --ontology-bundle
     uses)."""
-    return modal_generate.load_ontology_pack(REAL_BUNDLE_JSON)
+    return modal_generate.load_ontology_pack(compiled_bundle)
+
+
+def test_bundle_fixture_compiles_from_committed_yaml(compiled_bundle):
+    """Provenance receipt: the Task 7 bundle compiles from the committed
+    YAML alone — no gitignored .db — carrying the certified concepts the
+    routing fixtures rely on (the student-level companions' demands drive
+    the repaired/restratified cases)."""
+    bundle = json.loads(compiled_bundle.read_text(encoding="utf-8"))
+
+    assert bundle["bundle_version"] == "2026.12.01-ossie-cde"
+    assert len(bundle["concepts"]) == 6
+    assert {
+        "metric.chronic_absenteeism_student_level",
+        "metric.discipline_incidents_student_level",
+    } <= {c["id"] for c in bundle["concepts"]}
+    assert "main_core.fact_attendance" in bundle["tables"]
+    assert "main_analytics.v_chronic_absenteeism_risk" not in bundle["tables"]
 
 
 @pytest.fixture()
 def packed_pool_jsonl(tmp_path):
-    """The deterministic 3-question local pool as a pairs jsonl."""
+    """The deterministic 3-question clean-path pool as a pairs jsonl."""
     lines = [
         {"question": MATCHED_QUESTION_B, "sql": MATCHED_SQL_B},
         {"question": MATCHED_QUESTION_C, "sql": MATCHED_SQL_C},
@@ -594,9 +680,22 @@ def packed_pool_jsonl(tmp_path):
     return path
 
 
-def _pool_candidate(question: str) -> dict[str, str]:
+@pytest.fixture()
+def certified_pool_jsonl(tmp_path):
+    """The deterministic 2-question certified-gold pool as a pairs jsonl:
+    the repairable h28 question and the pure-coverage question."""
+    lines = [
+        {"question": REPAIRED_QUESTION, "sql": REPAIRED_FAITHFUL_SQL},
+        {"question": RESTRATIFIED_QUESTION, "sql": RESTRATIFIED_FAITHFUL_SQL},
+    ]
+    path = tmp_path / "certified_pool.jsonl"
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _pool_candidate(question: str, sql: str) -> dict[str, str]:
     """One composer candidate in the generator's pool-item shape."""
-    return {"question": question, "sql": "SELECT 1", "domain": "k12"}
+    return {"question": question, "sql": sql, "domain": "k12"}
 
 
 def test_missing_bundle_fails_fast(tmp_path):
@@ -629,56 +728,75 @@ def test_modal_image_mounts_the_schema_bundle():
     assert any(local == str(REPO_ROOT / "nl_query") for local, _ in mounts)
 
 
-def test_compose_training_pool_routes_two_thirds_matched(bundle_pack):
-    """MATCHED_FRACTION = 2/3: with both strata in supply the admitted
-    pool is exactly round(2/3 * target) matched, the rest fallback."""
+def test_compose_training_pool_routes_two_thirds_matched(bundle_pack, seeded_conn):
+    """MATCHED_FRACTION = 2/3 counted POST-re-stratification: with both
+    strata in supply the admitted pool is exactly round(2/3 * target)
+    matched — and a matched question whose gold re-stratifies consumes a
+    FALLBACK slot (stratum=fallback, faithful gold standing)."""
     assert modal_generate.MATCHED_FRACTION == 2 / 3
-    interleaved = [
-        question
-        for pair in zip(MATCHED_POOL_QUESTIONS, FALLBACK_POOL_QUESTIONS, strict=False)
-        for question in pair
-    ] + MATCHED_POOL_QUESTIONS[len(FALLBACK_POOL_QUESTIONS) :]
-    candidates = [_pool_candidate(question) for question in interleaved]
+    candidates = [_pool_candidate(q, MATCHED_CLEAN_POOL_SQL) for q in MATCHED_POOL_QUESTIONS]
+    candidates = (
+        [_pool_candidate(RESTRATIFIED_POOL_QUESTIONS[0], RESTRATIFIED_FAITHFUL_SQL)]
+        + candidates
+        + [_pool_candidate(q, FALLBACK_SQL_A) for q in FALLBACK_POOL_QUESTIONS]
+    )
 
     pool = modal_generate.compose_training_pool(
-        candidates, bundle_pack, load_unified_schema(), target_total=12
+        candidates=candidates,
+        pack=bundle_pack,
+        schema=load_unified_schema(),
+        conn=seeded_conn,
+        target_total=12,
     )
 
     counts = Counter(item["stratum"] for item in pool)
     assert len(pool) == 12
     assert counts["matched"] == 8  # round(12 * MATCHED_FRACTION)
     assert counts["fallback"] == 4
-    assert all("stratum" in item for item in pool)
+    restratified = [item for item in pool if item["disposition"] == "fallback_restratified"]
+    assert len(restratified) == 1  # the head candidate, in a fallback slot
+    assert restratified[0]["stratum"] == "fallback"
+    assert all("stratum" in item and "disposition" in item for item in pool)
 
 
-def test_compose_training_pool_tops_up_when_matched_supply_is_short(bundle_pack):
-    """A matched quota the supply cannot meet tops the pool up with
-    fallback candidates — the pool still lands at the target size."""
-    candidates = [
-        _pool_candidate(question)
-        for question in MATCHED_POOL_QUESTIONS[:2] + FALLBACK_POOL_QUESTIONS
-    ]
+def test_compose_training_pool_tops_up_when_matched_supply_is_short(bundle_pack, seeded_conn):
+    """A matched quota the supply cannot meet is topped up from the
+    fallback side — re-stratified questions count on that side from the
+    start, so the pool still lands at the target size."""
+    candidates = (
+        [_pool_candidate(q, RESTRATIFIED_FAITHFUL_SQL) for q in RESTRATIFIED_POOL_QUESTIONS]
+        + [_pool_candidate(q, MATCHED_CLEAN_POOL_SQL) for q in MATCHED_POOL_QUESTIONS[:2]]
+        + [_pool_candidate(q, FALLBACK_SQL_A) for q in FALLBACK_POOL_QUESTIONS]
+    )
 
     pool = modal_generate.compose_training_pool(
-        candidates, bundle_pack, load_unified_schema(), target_total=6
+        candidates=candidates,
+        pack=bundle_pack,
+        schema=load_unified_schema(),
+        conn=seeded_conn,
+        target_total=6,
     )
 
     counts = Counter(item["stratum"] for item in pool)
     assert len(pool) == 6
     assert counts["matched"] == 2
     assert counts["fallback"] == 4
+    assert Counter(item["disposition"] for item in pool)["fallback_restratified"] == 2
 
 
-def test_compose_training_pool_tops_up_when_fallback_supply_is_short(bundle_pack):
+def test_compose_training_pool_tops_up_when_fallback_supply_is_short(bundle_pack, seeded_conn):
     """The mirror case: a fallback quota the supply cannot meet is filled
     from the matched leftovers."""
-    candidates = [
-        _pool_candidate(question)
-        for question in MATCHED_POOL_QUESTIONS + FALLBACK_POOL_QUESTIONS[:1]
+    candidates = [_pool_candidate(q, MATCHED_CLEAN_POOL_SQL) for q in MATCHED_POOL_QUESTIONS] + [
+        _pool_candidate(FALLBACK_POOL_QUESTIONS[0], FALLBACK_SQL_A)
     ]
 
     pool = modal_generate.compose_training_pool(
-        candidates, bundle_pack, load_unified_schema(), target_total=6
+        candidates=candidates,
+        pack=bundle_pack,
+        schema=load_unified_schema(),
+        conn=seeded_conn,
+        target_total=6,
     )
 
     counts = Counter(item["stratum"] for item in pool)
@@ -687,12 +805,15 @@ def test_compose_training_pool_tops_up_when_fallback_supply_is_short(bundle_pack
     assert counts["fallback"] == 1
 
 
-def test_splits_a_c_train_on_the_packed_context(packed_pool_jsonl, bundle_pack, monkeypatch):
-    """The routing integration: every emitted A–C trajectory's system
-    block IS pack_training_context(question, ...).system_block — the
-    packer's certified card on a matched question, the BM25-pruned DDL on
-    a no-concept-match — with the stratum recorded in its metadata, and
-    the deterministic pool yields one trajectory per split.
+def test_splits_a_c_train_on_the_packed_context(
+    packed_pool_jsonl, compiled_bundle, bundle_pack, monkeypatch
+):
+    """The clean-path routing integration: every emitted A–C trajectory's
+    system block IS pack_training_context(question, ...).system_block —
+    the packer's certified card on a matched question, the BM25-pruned
+    DDL on a no-concept-match — with the stratum and disposition recorded
+    in its metadata, and the deterministic pool yields one trajectory
+    per split.
 
     The extra-pairs generator is monkeypatched away so the candidate
     pool is exactly the jsonl's three questions — the pool composer and
@@ -702,7 +823,7 @@ def test_splits_a_c_train_on_the_packed_context(packed_pool_jsonl, bundle_pack, 
     trajectories = modal_generate.build_verified_trajectories(
         target_total=7,
         k12_pairs_path=str(packed_pool_jsonl),
-        ontology_bundle=str(REAL_BUNDLE_JSON),
+        ontology_bundle=str(compiled_bundle),
         seed=42,
     )
 
@@ -713,8 +834,9 @@ def test_splits_a_c_train_on_the_packed_context(packed_pool_jsonl, bundle_pack, 
     schema = load_unified_schema()
     for traj in trajectories:
         ctx = pack_training_context(traj["question"], bundle_pack, schema)
-        # the stratum rides in the trajectory's metadata
+        # the stratum and the clean disposition ride in the metadata
         assert traj["stratum"] == ctx.stratum
+        assert traj["disposition"] == "clean"
         # the system block is the packed context, byte-identical to the
         # inference composition (TWO_HOP_SYSTEM_PROMPT + the packed block)
         packed_system = f"{TWO_HOP_SYSTEM_PROMPT}\n\n{ctx.system_block}"
@@ -737,3 +859,95 @@ def test_splits_a_c_train_on_the_packed_context(packed_pool_jsonl, bundle_pack, 
     assert by_split["B_self_healing"]["stratum"] == "matched"
     assert by_split["C_multi_turn"]["stratum"] == "matched"
     assert by_split["A_golden_two_hop"]["stratum"] == "fallback"
+
+
+def test_splits_a_c_emit_certified_gold_variants(
+    certified_pool_jsonl, compiled_bundle, bundle_pack, seeded_conn, monkeypatch
+):
+    """The certified-shape gold rule at emission. A matched question whose
+    faithful gold repairs (the h28 class) trains on the REPAIRED SQL:
+    its gold turns carry it, the result summary is recomputed from the
+    repaired SQL's real execution, and Split B's violating turn is a
+    perturbation OF THE REPAIRED gold. A matched question whose gold is
+    pure coverage re-stratifies to the fallback path — the BM25-pruned
+    DDL context (pack_training_context's fallback arm), the faithful gold
+    standing, metadata recording stratum=fallback +
+    disposition=fallback_restratified."""
+    monkeypatch.setattr(modal_generate, "generate_extra_k12_pairs", lambda: [])
+
+    trajectories = modal_generate.build_verified_trajectories(
+        target_total=7,
+        k12_pairs_path=str(certified_pool_jsonl),
+        ontology_bundle=str(compiled_bundle),
+        seed=42,
+    )
+
+    # The seed-42 pool routes deterministically: the repairable question
+    # is perturbable (the repaired shape's k-suppression column) so it
+    # fills Split B; the coverage question is follow-up-able (ORDER BY
+    # without LIMIT) so it fills Split C.
+    assert len(trajectories) == 2
+    by_split = {traj["split"]: traj for traj in trajectories}
+    assert set(by_split) == {"B_self_healing", "C_multi_turn"}
+
+    # ── disposition="repaired": Split B on the repaired gold ──────────
+    repaired_traj = by_split["B_self_healing"]
+    assert repaired_traj["question"] == REPAIRED_QUESTION
+    assert repaired_traj["stratum"] == "matched"
+    assert repaired_traj["disposition"] == "repaired"
+
+    schema = load_unified_schema()
+    ctx = pack_training_context(REPAIRED_QUESTION, bundle_pack, schema)
+    expected_gold = certified_gold(
+        REPAIRED_QUESTION, REPAIRED_FAITHFUL_SQL, bundle_pack, ctx, seeded_conn
+    )
+    assert expected_gold.disposition == "repaired"  # the fixture's premise
+    expected_clean = compute_result_summary(seeded_conn, expected_gold.sql, "probe_repaired")[0]
+    # the gold turns carry the REPAIRED SQL, never the faithful one
+    assert repaired_traj["gold_sql"] == expected_clean
+    assert "days_enrolled >= 31" in repaired_traj["gold_sql"]
+    assert "HAVING COUNT(DISTINCT student_id_hash) >= 5" in repaired_traj["gold_sql"]
+    corrected_call = json.loads(repaired_traj["messages"][4]["content"])
+    assert corrected_call["arguments"]["sql"] == expected_clean
+    # Split B's violating turn derives from the REPAIRED gold (the
+    # perturbation hits the repaired shape's cohort column, and the
+    # repaired eligibility filter rides along)
+    violating_sql = json.loads(repaired_traj["messages"][2]["content"])["arguments"]["sql"]
+    assert "days_enrolled >= 31" in violating_sql
+    assert "COUNT(DISTINCT student_id) AS" in violating_sql
+    # the result-summary tool turn is the repaired execution's real result
+    tool_summary = json.loads(repaired_traj["messages"][5]["content"])
+    _, _, expected_summary = compute_result_summary(
+        seeded_conn, expected_gold.sql, tool_summary["query_id"]
+    )
+    assert tool_summary == expected_summary
+    # matched system block: the certified card carries the concept demands
+    assert "[METRICS]" in repaired_traj["messages"][0]["content"]
+    assert "REQUIRED FILTER: days_enrolled >= 31" in repaired_traj["messages"][0]["content"]
+
+    # ── disposition="fallback_restratified": Split C, fallback path ────
+    restrat_traj = by_split["C_multi_turn"]
+    assert restrat_traj["question"] == RESTRATIFIED_QUESTION
+    assert restrat_traj["stratum"] == "fallback"
+    assert restrat_traj["disposition"] == "fallback_restratified"
+    # the fallback context is the BM25-pruned DDL the inference loop
+    # builds (pack_training_context's fallback arm, byte-identical)
+    fallback_block = format_pruned_ddl(select_top_k_tables(RESTRATIFIED_QUESTION, schema, k=5))
+    assert restrat_traj["messages"][0]["content"] == f"{TWO_HOP_SYSTEM_PROMPT}\n\n{fallback_block}"
+    assert "[METRICS]" not in restrat_traj["messages"][0]["content"]
+    # the faithful gold stands, unrepaired and unreplaced
+    faithful_clean = compute_result_summary(
+        seeded_conn, RESTRATIFIED_FAITHFUL_SQL, "probe_restratified"
+    )[0]
+    assert restrat_traj["gold_sql"] == faithful_clean
+    gold_call = json.loads(restrat_traj["messages"][2]["content"])
+    assert gold_call["arguments"]["sql"] == faithful_clean
+    tool_summary = json.loads(restrat_traj["messages"][3]["content"])
+    _, _, expected_summary = compute_result_summary(
+        seeded_conn, RESTRATIFIED_FAITHFUL_SQL, tool_summary["query_id"]
+    )
+    assert tool_summary == expected_summary
+    # Split C's follow-up turn derives from the faithful gold too
+    followup_call = json.loads(restrat_traj["messages"][6]["content"])
+    assert followup_call["arguments"]["sql"].startswith(faithful_clean)
+    assert followup_call["arguments"]["sql"].endswith("LIMIT 5")
