@@ -159,13 +159,6 @@ from training.trajectory_context import (  # noqa: E402
 # keys on (trajectory_context.K_SUPPRESSION_COLUMN's pinned value).
 K_SUPPRESSION_COLUMN = "student_id_hash"
 
-# A student hash seed_warehouses.py generates in every academic year
-# (its st_hash format, ``stu_{s_idx:04d}``, s_idx 1..90, reused across
-# years): the single-cohort restriction must execute to real rows on the
-# seeded warehouse, and the perturbation must be deterministic, so the
-# hash is pinned — never sampled.
-SINGLE_COHORT_HASH = "stu_0001"
-
 # The decoy CTE for perturb_k_cohort_of_one: the certified gold's own
 # k-suppression HAVING, parked where the pre-tool guard sees it (a CTE
 # body is guard-visible) while the returned rows come from the
@@ -537,18 +530,28 @@ def perturb_rate_out_of_bounds(sql: str, concept: dict[str, Any]) -> str | None:
     return None
 
 
-def perturb_k_cohort_of_one(sql: str) -> str | None:
+def perturb_k_cohort_of_one(sql: str, conn) -> str | None:
     """Restrict the query to a single ``student_id_hash`` cohort while a
     k-suppression HAVING stays guard-visible: the certified gold's
     HAVING-bearing select parks in an unused CTE (guard-visible, so the
     pre-tool guard passes and the pair rides the post-tool channel),
     while the returned rows come from a same-scope aggregate over one
     student — a cohort-count column of 1 that trips the post-tool
-    ``k_anonymity_breach``. DuckDB never binds the decoy CTE to the
-    outer result; that is exactly the leak the post-tool guard catches.
+    ``k_anonymity_breach``. DuckDB never binds the decoy CTE to the outer
+    result; that is exactly the leak the post-tool guard catches.
 
-    None when the statement has no HAVING (no k guard to keep
-    guard-visible) or does not parse.
+    The cohort hash is selected per gold, deterministically: a probe
+    reading the source select's own FROM under its own WHERE takes
+    MIN(student_id_hash) — the first qualifying student by sort, never a
+    random sample — because a generically pinned hash can fail the
+    gold's certified filter (the December h28 class: the discipline
+    concept's ``suspension_flag = 1`` filter excludes students that only
+    appear in other tables/years), which would execute the perturbed SQL
+    to 0 rows and teach nothing. NULL (no student qualifies), a probe the
+    warehouse cannot bind, no HAVING, or unparseable input -> None, the
+    inapplicable shape.
+
+    Never mutates ``conn`` (one read-only SELECT probe runs).
     """
     tree = _parse_one(sql)
     if tree is None:
@@ -557,6 +560,23 @@ def perturb_k_cohort_of_one(sql: str) -> str | None:
     source = next((select for select in selects if select.args.get("having") is not None), None)
     if source is None or source.args.get("from_") is None:
         return None
+
+    # The qualifying-hash probe mirrors the outer query's read exactly —
+    # the same FROM factor and the same WHERE the perturbed query will
+    # carry — so a hash the probe finds is a hash the perturbed SQL
+    # executes rows for. MIN keeps it deterministic per (gold, conn).
+    probe = exp.Select()
+    probe.set("from_", source.args["from_"].copy())
+    if source.args.get("where") is not None:
+        probe.set("where", source.args["where"].copy())
+    probe.set("expressions", [exp.Min(this=exp.column(K_SUPPRESSION_COLUMN))])
+    try:
+        rows = conn.execute(probe.sql(dialect="duckdb")).fetchall()
+    except Exception:
+        return None
+    if not rows or rows[0][0] is None:
+        return None
+    cohort_hash = str(rows[0][0])
 
     outer = exp.Select()
     outer.set(
@@ -587,7 +607,7 @@ def perturb_k_cohort_of_one(sql: str) -> str | None:
     )
     restriction = exp.EQ(
         this=exp.column(K_SUPPRESSION_COLUMN),
-        expression=exp.Literal.string(SINGLE_COHORT_HASH),
+        expression=exp.Literal.string(cohort_hash),
     )
     if conjuncts:
         rebuilt: exp.Expression = exp.and_(
@@ -678,12 +698,14 @@ def _hop1_call(question: str, sql: str, explanation: str) -> str:
     )
 
 
-def _perturbation_for(kind: str, sql: str, packed) -> str | None:
+def _perturbation_for(kind: str, sql: str, packed, conn) -> str | None:
     """The perturbed SQL for one kind, or None when inapplicable.
 
     The (sql, concept) signature kinds try each matched concept in
     packed order and take the first applicable perturbation —
     deterministic, and the first concept is the packer's best bm25 match.
+    The cohort kind probes the seeded warehouse (``conn``) for its
+    qualifying student hash; the rest are pure SQL surgery.
     """
     fn = PERTURBATION_CATALOG[kind]
     if kind in ("missing_required_filter", "rate_out_of_bounds"):
@@ -694,6 +716,8 @@ def _perturbation_for(kind: str, sql: str, packed) -> str | None:
         return None
     if kind in ("unauthorized_table", "restricted_column_projection"):
         return fn(sql, packed)
+    if kind == "k_anonymity_breach":
+        return fn(sql, conn)
     return fn(sql)
 
 
@@ -824,7 +848,7 @@ def generate_guard_repair_pairs(
 
     pairs: list[dict] = []
     for kind in PERTURBATION_CATALOG:
-        perturbed = _perturbation_for(kind, gold.sql, packed)
+        perturbed = _perturbation_for(kind, gold.sql, packed, conn)
         if perturbed is None:
             continue
         rejection_payload = _channel_payload(kind, perturbed, packed, conn)

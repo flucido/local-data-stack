@@ -109,11 +109,9 @@ COMPILER_PATH = REPO_ROOT / "scripts" / "compile_ontology.py"
 
 BUNDLE_VERSION = "2026.12.01-perturb-fixture"
 FACT_TABLE = "main_core.fact_attendance"
+DISCIPLINE_TABLE = "main_core.fact_discipline"
 METRIC_ID = "metric.attendance_absence_rate"
 K_MIN = 5
-# A seeded student hash (seed_warehouses.py's st_hash format) present in
-# every academic year — the single-cohort restriction must find real rows.
-SINGLE_COHORT_HASH = "stu_0001"
 
 FIXTURE_YAML = f"""\
 version: {BUNDLE_VERSION}
@@ -186,6 +184,82 @@ NO_HAVING_GOLD = (
     "GROUP BY school_id"
 )
 
+# ── The discipline companion-concept fixture (the December h28 shape) ──────
+#
+# The k-cohort perturbation's cohort hash must satisfy the GOLD's own
+# predicates: stu_0001 (a student present in every academic year) has NO
+# suspension_flag = 1 row in the seeded fact_discipline, so a generically
+# pinned hash fails this concept's certified filter exactly the way the
+# real bundle's h28 question did. The qualifying set is non-empty
+# (MIN(student_id_hash) over the filter is stu_0012).
+
+DISCIPLINE_METRIC_ID = "metric.discipline_incidents_student_level"
+
+DISCIPLINE_YAML = f"""\
+version: {BUNDLE_VERSION}
+
+datasets:
+  - name: {DISCIPLINE_TABLE}
+    alias: dis
+    grain: incident
+    columns:
+      - name: student_id_hash
+        type: VARCHAR
+        role: key
+        pii: hashed
+        select_ok: false
+      - name: school_id
+        type: VARCHAR
+        role: key
+        select_ok: true
+        anchors: [SCH1, SCH2, SCH3, SCH4, SCH5, SCH6]
+      - name: academic_year
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: ["2021-2022", "2022-2023", "2023-2024", "2024-2025"]
+      - name: incident_type
+        type: VARCHAR
+        role: dim
+        select_ok: true
+        anchors: [Bullying, Fighting, Harassment, Substance, Weapon]
+      - name: suspension_flag
+        type: INTEGER
+        role: dim
+        select_ok: true
+      - name: suspension_days
+        type: INTEGER
+        role: measure
+        select_ok: true
+
+metrics:
+  - id: {DISCIPLINE_METRIC_ID}
+    label: Discipline Incidents (Student Level)
+    synonyms:
+      - discipline incidents
+      - suspension incidents
+    sql_expr: "COUNT(*)"
+    required_tables:
+      - {DISCIPLINE_TABLE}
+    required_filters:
+      - "suspension_flag = 1"
+    unit: count
+    requires_k_suppression: true
+"""
+
+DISCIPLINE_QUESTION = "How many suspension incidents occurred by incident type in 2023-2024?"
+
+# Guard-clean certified shape for the discipline concept: eligibility
+# filter + k-suppression HAVING (the HAVING filters small cohorts out of
+# the gold's own result, so the gold's rows stay post-tool clean).
+DISCIPLINE_GOLD = (
+    "SELECT incident_type, COUNT(*) AS incident_count "
+    f"FROM {DISCIPLINE_TABLE} "
+    "WHERE suspension_flag = 1 AND academic_year = '2023-2024' "
+    "GROUP BY incident_type HAVING COUNT(DISTINCT student_id_hash) >= 5 "
+    "ORDER BY incident_type"
+)
+
 
 def _load_compiler():
     """Import scripts/compile_ontology.py by path (not a package member)."""
@@ -203,6 +277,21 @@ def pack(tmp_path):
     yaml_path.write_text(FIXTURE_YAML, encoding="utf-8")
     db_out = tmp_path / "fixture.db"
     compiler.compile_bundle(yaml_path, tmp_path / "fixture.json", db_out, version=BUNDLE_VERSION)
+    return OntologyPack(str(db_out))
+
+
+@pytest.fixture()
+def discipline_pack(tmp_path):
+    """OntologyPack over the discipline companion-concept bundle — the
+    December h28 shape: a k-demanding concept whose certified filter
+    (suspension_flag = 1) excludes the generically pinned student hash."""
+    compiler = _load_compiler()
+    yaml_path = tmp_path / "discipline_fixture.yaml"
+    yaml_path.write_text(DISCIPLINE_YAML, encoding="utf-8")
+    db_out = tmp_path / "discipline_fixture.db"
+    compiler.compile_bundle(
+        yaml_path, tmp_path / "discipline_fixture.json", db_out, version=BUNDLE_VERSION
+    )
     return OntologyPack(str(db_out))
 
 
@@ -427,11 +516,21 @@ def test_perturb_k_cohort_of_one_executes_and_trips_post_tool(certified, packed,
     """Restricting to a single student_id_hash cohort while keeping a
     guard-visible k-suppression HAVING (the decoy CTE) passes the
     pre-tool guard, executes to a real cohort-of-one row, and trips
-    exactly k_anonymity_breach on the post-tool guard."""
-    perturbed = perturb_k_cohort_of_one(certified.sql)
+    exactly k_anonymity_breach on the post-tool guard. The cohort hash is
+    selected per gold (deterministic MIN over the students satisfying the
+    gold's own predicates), so the perturbed SQL actually finds rows."""
+    perturbed = perturb_k_cohort_of_one(certified.sql, seeded_conn)
 
     assert perturbed is not None
-    assert f"student_id_hash = '{SINGLE_COHORT_HASH}'" in perturbed
+    restriction = re.search(r"student_id_hash = '([^']+)'", perturbed)
+    assert restriction is not None
+    # the selected hash satisfies the gold's own predicates — the
+    # restriction alone leaves the gold's WHERE non-empty
+    probe = (
+        f"SELECT 1 FROM {FACT_TABLE} WHERE academic_year = '2023-2024' "
+        f"AND student_id_hash = '{restriction.group(1)}'"
+    )
+    assert seeded_conn.execute(probe).fetchall() != []
     # a k-suppression HAVING stays guard-visible (so the pre-tool guard
     # passes and the pair rides the post-tool channel)
     assert re.search(
@@ -446,6 +545,65 @@ def test_perturb_k_cohort_of_one_executes_and_trips_post_tool(certified, packed,
     # the post-tool guard trips exactly the intended kind
     post = validate_result_rows(df, packed, query_tables=referenced_tables(perturbed))
     assert [v.kind for v in post.violations] == ["k_anonymity_breach"]
+
+
+def test_perturb_k_cohort_of_one_selects_hash_satisfying_gold_filters(discipline_pack, seeded_conn):
+    """The December h28 gap, regressed at the fixture level: a k-demanding
+    companion concept whose certified filter (suspension_flag = 1) excludes
+    every generically pinned student hash — the per-gold selection must pick
+    a student that actually satisfies the gold's WHERE, so the perturbed SQL
+    executes to a real cohort-of-one row, trips exactly k_anonymity_breach,
+    and the full generator emits a kind-validating pair."""
+    ctx = pack_training_context(DISCIPLINE_QUESTION, discipline_pack, load_unified_schema())
+    assert ctx.stratum == "matched"
+    gold = certified_gold(DISCIPLINE_QUESTION, DISCIPLINE_GOLD, discipline_pack, ctx, seeded_conn)
+    assert gold.disposition == "clean"
+    packed = discipline_pack.pack_for_query(DISCIPLINE_QUESTION)
+
+    # the premise: the seeded student present in every academic year has
+    # no suspension_flag = 1 row — a pinned-hash era perturbation would
+    # execute the cohort-of-one SQL to 0 rows and emit nothing
+    assert (
+        seeded_conn.execute(
+            f"SELECT 1 FROM {DISCIPLINE_TABLE} "
+            "WHERE suspension_flag = 1 AND student_id_hash = 'stu_0001'"
+        ).fetchall()
+        == []
+    )
+
+    perturbed = perturb_k_cohort_of_one(gold.sql, seeded_conn)
+    assert perturbed is not None
+    # deterministic: same gold + conn -> byte-identical perturbation
+    assert perturbed == perturb_k_cohort_of_one(gold.sql, seeded_conn)
+    assert validate_hop1_sql(perturbed, packed).is_valid
+
+    df = seeded_conn.execute(perturbed).fetchdf()
+    assert len(df) > 0
+    count_col = next(name for name in df.columns if "count" in name.lower())
+    assert int(df[count_col].min()) == 1
+    post = validate_result_rows(df, packed, query_tables=referenced_tables(perturbed))
+    assert [v.kind for v in post.violations] == ["k_anonymity_breach"]
+
+    # the full pipeline emits a VALID k_breach pair for this question
+    pairs = generate_guard_repair_pairs(
+        DISCIPLINE_QUESTION, gold, ctx, discipline_pack, seeded_conn
+    )
+    k_pair = next(pair for pair in pairs if pair["kind"] == "k_anonymity_breach")
+    assert validate_pair(k_pair, discipline_pack, seeded_conn) is True
+
+
+def test_perturb_k_cohort_of_one_inapplicable_without_qualifying_student(seeded_conn):
+    """No student satisfies the gold's WHERE -> the kind is inapplicable
+    (None — the generator skips it, the CLI counts it, never a broken
+    perturbation)."""
+    no_student_gold = (
+        "SELECT incident_type, COUNT(*) AS incident_count "
+        f"FROM {DISCIPLINE_TABLE} "
+        "WHERE suspension_flag = 1 AND academic_year = '1899-1900' "
+        "GROUP BY incident_type HAVING COUNT(DISTINCT student_id_hash) >= 5"
+    )
+
+    assert perturb_k_cohort_of_one(no_student_gold, seeded_conn) is None
 
 
 # ── PERTURBATION_CATALOG: the stable kind -> function mapping ─────────────
@@ -477,7 +635,7 @@ def test_perturbation_catalog_maps_kinds_to_functions():
 # ── Determinism: one gold + context -> one perturbation per kind ─────────
 
 
-def test_perturbations_are_deterministic(certified, concept, packed):
+def test_perturbations_are_deterministic(certified, concept, packed, seeded_conn):
     """No randomness anywhere: every applicable perturbation is a pure
     function of its inputs (same gold -> byte-identical SQL)."""
     calls = {
@@ -487,7 +645,7 @@ def test_perturbations_are_deterministic(certified, concept, packed):
         perturb_unauthorized_table: (certified.sql, packed),
         perturb_restricted_projection: (certified.sql, packed),
         perturb_rate_out_of_bounds: (certified.sql, concept),
-        perturb_k_cohort_of_one: (certified.sql,),
+        perturb_k_cohort_of_one: (certified.sql, seeded_conn),
     }
     for fn, args in calls.items():
         assert fn(*args) == fn(*args), fn.__name__
@@ -496,14 +654,14 @@ def test_perturbations_are_deterministic(certified, concept, packed):
 # ── Inapplicable inputs return None ───────────────────────────────────────
 
 
-def test_inapplicable_inputs_return_none(concept, packed):
+def test_inapplicable_inputs_return_none(concept, packed, seeded_conn):
     """Each kind returns None when the gold lacks the clause/column the
     perturbation needs — never a broken or no-op perturbation."""
     # no HAVING anywhere: nothing to omit, no k guard to decoy, and no
     # ORDER BY/LIMIT to misplace the HAVING after
     assert perturb_clause_misplace(NO_HAVING_GOLD) is None
     assert perturb_having_omit(NO_HAVING_GOLD) is None
-    assert perturb_k_cohort_of_one(NO_HAVING_GOLD) is None
+    assert perturb_k_cohort_of_one(NO_HAVING_GOLD, seeded_conn) is None
     # a HAVING with no ORDER BY/LIMIT after it has nowhere to be misplaced
     having_no_order = (
         "SELECT school_id, COUNT(DISTINCT student_id_hash) AS student_count "
@@ -564,7 +722,7 @@ def test_inapplicable_inputs_return_none(concept, packed):
         (perturb_unauthorized_table, ("this is not sql at all !!!", packed)),
         (perturb_restricted_projection, ("this is not sql at all !!!", packed)),
         (perturb_rate_out_of_bounds, ("this is not sql at all !!!", concept)),
-        (perturb_k_cohort_of_one, ("this is not sql at all !!!",)),
+        (perturb_k_cohort_of_one, ("this is not sql at all !!!", seeded_conn)),
     ):
         assert fn(*args) is None, fn.__name__
 
