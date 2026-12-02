@@ -1,7 +1,7 @@
 """
 model_inference.py — Local SQL generation with pluggable backends.
 
-Two backends, same call/response schema (llama_cpp.Llama-compatible):
+Two product backends, same call/response schema (llama_cpp.Llama-compatible):
 
   1. TransformersLLM  — transformers + PEFT (LoRA)
      - CUDA GPU: bnb-4bit base (~10 GB) + LoRA adapter
@@ -10,6 +10,15 @@ Two backends, same call/response schema (llama_cpp.Llama-compatible):
   2. LlamaCppLLM      — llama.cpp + GGUF (Q4_K_M, ~9 GB)
      - Apple Silicon (Metal) or CPU — the right choice for local Mac use
      - The GGUF already has the LoRA merged in (no adapter needed)
+
+Plus one probe-scoped backend (NOT the desktop path):
+
+  3. OllamaLLM        — stock Ollama model over HTTP (LFED_BACKEND=ollama)
+     - Stage-2 model-upgrade probe only: runs the two-hop loop against a
+       stock `qwen3:14b` served by Ollama; never auto-selected.
+     - Pure raw completion ({host}/api/generate, "raw": true) so the loop's
+       raw ChatML prompts pass through unmodified — no template wrap.
+     - GBNF grammars do NOT apply through Ollama (accepted probe property).
 
 Backend selection (auto, override with LFED_BACKEND env var):
   - CUDA available  → transformers (bnb-4bit is fastest on GPU)
@@ -24,10 +33,12 @@ The GGUF is a standalone merged model — the adapter is already baked in.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import threading
 import time
+import urllib.request
 from collections.abc import Generator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -140,12 +151,15 @@ def _resolve_backend() -> str:
     """Pick the inference backend.
 
     Priority:
-      1. LFED_BACKEND env var ('transformers' | 'llamacpp')
+      1. LFED_BACKEND env var ('transformers' | 'llamacpp' | 'ollama')
       2. CUDA available → 'transformers' (bnb-4bit is fastest on GPU)
       3. MPS / CPU      → 'llamacpp' (GGUF is quantized, fits in 16 GB)
+
+    'ollama' is probe-scoped (Stage-2 model-upgrade probe): it is never
+    auto-selected, only requested explicitly via LFED_BACKEND.
     """
     env = os.environ.get("LFED_BACKEND")
-    if env in ("transformers", "llamacpp"):
+    if env in ("transformers", "llamacpp", "ollama"):
         return env
     try:
         import torch
@@ -167,7 +181,7 @@ STOP_SEQUENCES = ["\n\n", "Question:", "User:", "<|im_end|>", "<|im_start|>"]
 # Thread-safe model cache and inference mutex
 _lock = threading.Lock()
 _infer_lock = threading.Lock()
-_llm: TransformersLLM | LlamaCppLLM | None = None
+_llm: TransformersLLM | LlamaCppLLM | OllamaLLM | None = None
 _unified_schema_cache: dict | None = None
 
 
@@ -414,15 +428,116 @@ class LlamaCppLLM:
                     yield {"choices": [{"text": text}]}
 
 
+# ── Ollama probe backend (probe-scoped — NOT the desktop path) ────────
+
+# Stage-2 model-upgrade probe plumbing only: a stock Ollama model serves
+# the two-hop loop so the bundle + guards can be evaluated in front of an
+# un-fine-tuned model. The desktop path stays on LlamaCppLLM/TransformersLLM.
+OLLAMA_DEFAULT_MODEL = "qwen3:14b"
+OLLAMA_DEFAULT_HOST = "http://127.0.0.1:11434"
+# The context-window pin: Ollama's default ctx silently truncated November's
+# Path-A prompts mid-template and poisoned the run. 8192 matches the
+# llama.cpp backend's n_ctx.
+OLLAMA_NUM_CTX = 8192
+# Generous read timeout (module-scope so the probe spec is inspectable):
+# with stream=False Ollama buffers the whole generation server-side, so a
+# 14B emitting ~384 tokens over an 8k-token prompt must land inside one
+# read window — tens of seconds at stock-model speeds. Spec floor: ≥120 s.
+OLLAMA_TIMEOUT_SECONDS = 300
+
+
+def _normalize_ollama_host(host: str) -> str:
+    """Accept OLLAMA_HOST with or without a scheme, and no trailing slash."""
+    host = host.strip().rstrip("/")
+    if not host.startswith(("http://", "https://")):
+        host = f"http://{host}"
+    return host
+
+
+class OllamaLLM:
+    """HTTP client for a stock Ollama model — probe-scoped, NOT the desktop path.
+
+    Serves the Stage-2 model-upgrade probe (LFED_BACKEND=ollama): the
+    existing two-hop loop runs unchanged against a stock `qwen3:14b`, with
+    the bundle + guards in front of it. The loop calls its LLM with raw
+    ChatML prompt strings, so this client posts a pure completion to
+    {host}/api/generate with "raw": true — the chat endpoint would
+    double-apply a template around the already-templated prompt.
+
+    GBNF grammars do NOT apply through Ollama (a documented, accepted
+    probe property): the grammar kwarg is accepted for loop compatibility
+    and deliberately ignored.
+
+    Response mapping: json["response"] → {"choices": [{"text": ...}]},
+    byte-compatible with the llama_cpp.Llama schema the loop consumes.
+    """
+
+    def __init__(self, model: str | None = None, host: str | None = None):
+        self.model = model or os.environ.get("LFED_OLLAMA_MODEL") or OLLAMA_DEFAULT_MODEL
+        raw_host = host or os.environ.get("OLLAMA_HOST") or OLLAMA_DEFAULT_HOST
+        self.host = _normalize_ollama_host(raw_host)
+
+    def __call__(
+        self,
+        prompt: str,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        stop: list[str] | None = None,
+        temperature: float = DEFAULT_TEMPERATURE,
+        echo: bool = False,
+        stream: bool = False,
+        grammar: str | None = None,
+    ) -> dict:
+        if stream:
+            raise NotImplementedError(
+                "OllamaLLM is probe-scoped: streaming is not supported "
+                "(the two-hop loop only does buffered completions)."
+            )
+        payload = {
+            "model": self.model,
+            "prompt": prompt,
+            # Raw completion — the loop's ChatML prompt is sent as-is and
+            # the server must not wrap it in another template.
+            "raw": True,
+            "stream": False,
+            # qwen3 is thinking-capable; the probe wants plain SQL out.
+            "think": False,
+            "options": {
+                # November's lesson: pin the context window, don't inherit
+                # Ollama's small default and silently truncate the prompt.
+                "num_ctx": OLLAMA_NUM_CTX,
+                "temperature": temperature,
+                "num_predict": max_tokens,
+                "stop": stop or [],
+            },
+        }
+        request = urllib.request.Request(
+            f"{self.host}/api/generate",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        # Connection errors propagate untouched — a dead Ollama must fail
+        # loudly, never surface as an empty completion.
+        with urllib.request.urlopen(request, timeout=OLLAMA_TIMEOUT_SECONDS) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        text = data["response"]
+        if echo:
+            text = prompt + text
+        text, _ = _truncate_on_stop(text, stop)
+        return {"choices": [{"text": text}]}
+
+
 # ── Model loading ──────────────────────────────────────────────────────
 
 
-def load_model(verbose: bool = False) -> TransformersLLM | LlamaCppLLM:
+def load_model(verbose: bool = False) -> TransformersLLM | LlamaCppLLM | OllamaLLM:
     """Load the model. Thread-safe global singleton.
 
     Backend is auto-selected by device (override with LFED_BACKEND):
       - CUDA      → transformers + bnb-4bit + LoRA
       - MPS / CPU → llama.cpp + GGUF (Q4_K_M, ~9 GB, Metal-accelerated)
+      - 'ollama'  → OllamaLLM, probe-scoped (Stage-2 model-upgrade probe)
+                    — NOT the desktop path; explicit LFED_BACKEND only.
     """
     global _llm
 
@@ -438,13 +553,17 @@ def load_model(verbose: bool = False) -> TransformersLLM | LlamaCppLLM:
         print(f"🔧 Backend: {backend}")
         if backend == "llamacpp":
             _llm = LlamaCppLLM()
+        elif backend == "ollama":
+            # Probe-scoped backend (Stage-2 model-upgrade probe) — NOT the
+            # desktop path.
+            _llm = OllamaLLM()
         else:
             _llm = TransformersLLM()
         print(f"✅ Model loaded in {time.time() - t0:.1f}s")
         return _llm
 
 
-def get_model() -> TransformersLLM | LlamaCppLLM | None:
+def get_model() -> TransformersLLM | LlamaCppLLM | OllamaLLM | None:
     """Return the cached model, or None if not loaded."""
     return _llm
 
