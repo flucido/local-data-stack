@@ -48,6 +48,7 @@ os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
 from prompts import build_prompt
 
 if TYPE_CHECKING:
+    from ontology_guards import GuardResult, PostToolResult
     from ontology_pack import OntologyPack
 
 
@@ -803,6 +804,25 @@ def synthesize_semantic_hop2_ui(user_question: str, result_summary: dict) -> dic
     }
 
 
+def build_guard_rejection_payload(guard_outcome: GuardResult | PostToolResult) -> dict:
+    """The retry channel's synthetic error payload for one guard rejection.
+
+    Mirrors `format_duckdb_error`'s keys (status / error_type / message)
+    with the guard outcome's own `to_slm_feedback()` text in the message
+    field — the exact tool-turn payload a live guard rejection feeds the
+    model. The ONE composition site: the two-hop loop's retry channel and
+    the D-split pair generator (training/generate_guard_repair.py) both
+    call this, so the feedback string the model trains on is the string
+    the runtime emits — never a reimplementation.
+    """
+    feedback = guard_outcome.to_slm_feedback()
+    return {
+        "status": "error",
+        "error_type": "OntologyGuardError",
+        "message": feedback,
+    }
+
+
 def generate_two_hop_turn(
     user_question: str,
     conn,
@@ -846,8 +866,6 @@ def generate_two_hop_turn(
 
     from data_engine import compute_result_summary, extract_sql, format_duckdb_error
     from ontology_guards import (
-        GuardResult,
-        PostToolResult,
         referenced_tables,
         validate_hop1_sql,
         validate_hop2_genui,
@@ -931,20 +949,16 @@ def generate_two_hop_turn(
     ) -> str:
         """Record one guard rejection and feed it into the Hop 1b retry channel.
 
-        The synthetic payload mirrors `format_duckdb_error`'s keys (status /
-        error_type / message) with the guard's `to_slm_feedback()` text in the
-        message field, so a rejection consumes a retry exactly like a DuckDB
-        binder error; the final attempt fails loudly instead of running a
-        rejected query — and the accumulated record rides the raised
-        OntologyGuardExhausted (channel names the turn-dict key) so the
-        harness's exception path can keep it in the trace.
+        The payload is the module-level `build_guard_rejection_payload`
+        (same composition for the runtime and the D-split generator that
+        trains on it), so a rejection consumes a retry exactly like a
+        DuckDB binder error; the final attempt fails loudly instead of
+        running a rejected query — and the accumulated record rides the
+        raised OntologyGuardExhausted (channel names the turn-dict key)
+        so the harness's exception path can keep it in the trace.
         """
         feedback = guard_outcome.to_slm_feedback()
-        err_payload = {
-            "status": "error",
-            "error_type": "OntologyGuardError",
-            "message": feedback,
-        }
+        err_payload = build_guard_rejection_payload(guard_outcome)
         self_healing_errors.append(err_payload)
         target.append(
             {

@@ -279,8 +279,8 @@ def _duckdb_error_payload(error_type: str, message: str) -> str:
 
 def _guard_rejection_payload(message: str) -> str:
     """The retry channel's guard-rejection payload — byte-parity with
-    generate_guard_repair's _guard_rejection_payload / the runtime's
-    _reject_via_retry_channel."""
+    the one runtime builder, model_inference.build_guard_rejection_payload
+    (what _reject_via_retry_channel feeds the retry channel)."""
     return json.dumps(
         {"status": "error", "error_type": "OntologyGuardError", "message": message},
         separators=(",", ":"),

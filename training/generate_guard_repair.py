@@ -127,6 +127,7 @@ for _path in (str(PROJECT_ROOT), str(_NL_QUERY_ROOT)):
 
 import sqlglot  # noqa: E402
 from data_engine import compute_result_summary, format_duckdb_error  # noqa: E402
+from model_inference import build_guard_rejection_payload  # noqa: E402
 from ontology_guards import (  # noqa: E402
     referenced_tables,
     validate_hop1_sql,
@@ -666,23 +667,6 @@ _REPAIRED_EXPLANATION = "Query the K-12 education warehouse to answer: {question
 _SPLIT_LABEL = "D_guard_repair"
 
 
-def _guard_rejection_payload(guard_outcome) -> dict:
-    """The retry channel's synthetic error payload for one guard rejection.
-
-    Byte-parity with model_inference.py's ``_reject_via_retry_channel``
-    (the December two-hop integration): the payload mirrors
-    ``format_duckdb_error``'s keys (status / error_type / message) with
-    the guard outcome's own ``to_slm_feedback()`` text in the message
-    field — the exact tool-turn payload a live guard rejection feeds the
-    model, reused here instead of being reimplemented.
-    """
-    return {
-        "status": "error",
-        "error_type": "OntologyGuardError",
-        "message": guard_outcome.to_slm_feedback(),
-    }
-
-
 def _hop1_call(question: str, sql: str, explanation: str) -> str:
     """One hop-1 tool-call envelope, the training data's compact JSON
     shape (modal_generate.py's ``hop1_obj`` / ``bad_hop1_obj``)."""
@@ -736,7 +720,7 @@ def _channel_payload(kind: str, sql: str, packed, conn) -> dict | None:
         guard = validate_hop1_sql(sql, packed)
         if guard.is_valid:
             return None
-        return _guard_rejection_payload(guard)
+        return build_guard_rejection_payload(guard)
 
     if kind in _EXECUTION_KINDS:
         # the misplaced shape must stay guard-clean (sqlglot's lenient
@@ -763,7 +747,7 @@ def _channel_payload(kind: str, sql: str, packed, conn) -> dict | None:
     post = validate_result_rows(df, packed, query_tables=referenced_tables(sql))
     if post.is_valid:
         return None
-    return _guard_rejection_payload(post)
+    return build_guard_rejection_payload(post)
 
 
 def generate_guard_repair_pairs(

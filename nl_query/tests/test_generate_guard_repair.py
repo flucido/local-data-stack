@@ -897,6 +897,49 @@ def test_posttool_pairs_execute_trip_and_carry_real_rejection(clean_pairs, packe
         assert pair["messages"][3]["content"] == expected, kind
 
 
+# ── One composition site for the guard-rejection payload (final review) ────
+
+
+def test_pretool_rejection_payload_comes_from_the_runtime_builder(clean_pairs, packed):
+    """The exact feedback string the model trains on is composed ONCE:
+    the runtime's module-level build_guard_rejection_payload
+    (model_inference.py) is the only builder — the generator imports that
+    function object rather than reimplementing the composition, and the
+    pre-tool pairs' tool turns are byte-identical through it. The
+    train/inference desync class this spike exists to kill stays dead."""
+    from model_inference import build_guard_rejection_payload
+
+    import training.generate_guard_repair as generator
+
+    assert generator.build_guard_rejection_payload is build_guard_rejection_payload
+    assert not hasattr(generator, "_guard_rejection_payload")
+
+    pair = next(p for p in clean_pairs if p["kind"] in _PRETOOL_KINDS)
+    guard = validate_hop1_sql(_assistant_sql(pair, 2), packed)
+    assert not guard.is_valid
+    assert pair["messages"][3]["content"] == json.dumps(
+        build_guard_rejection_payload(guard), separators=(",", ":")
+    )
+
+
+def test_posttool_rejection_payload_comes_from_the_runtime_builder(
+    clean_pairs, packed, seeded_conn
+):
+    """The post-tool outcome composes through the same single runtime
+    builder: the executed-frame rejection the pairs train on is
+    byte-identical to build_guard_rejection_payload(post)."""
+    from model_inference import build_guard_rejection_payload
+
+    pair = next(p for p in clean_pairs if p["kind"] in _POSTTOOL_KINDS)
+    perturbed = _assistant_sql(pair, 2)
+    df = seeded_conn.execute(perturbed).fetchdf()
+    post = validate_result_rows(df, packed, query_tables=referenced_tables(perturbed))
+    assert not post.is_valid
+    assert pair["messages"][3]["content"] == json.dumps(
+        build_guard_rejection_payload(post), separators=(",", ":")
+    )
+
+
 def test_repaired_tool_turn_is_real_seeded_result_summary(clean_pairs, certified, seeded_conn):
     """Every pair's second tool turn is the certified gold's result summary
     from real seeded execution — byte-identical to compute_result_summary,
