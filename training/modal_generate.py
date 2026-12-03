@@ -98,7 +98,6 @@ from training.trajectory_context import (  # noqa: E402
     pack_training_context,
 )
 
-HF_DATASET_REPO = "KDDSTLC/lfed-lfm3-two-hop-trajectories"
 MODAL_VOLUME_NAME = "lfed-training-data"
 REMOTE_JSONL_NAME = "lfm3_two_hop_3k.jsonl"
 
@@ -750,10 +749,22 @@ def build_verified_trajectories(
     cpu=4.0,
     memory=16384,
 )
-def synthesize_and_publish_remote(target_total: int = 3000) -> dict[str, Any]:
-    """Modal function that synthesizes 3,000 verified K-12 Two-Hop trajectories on `/data`,
-    commits to `lfed-training-data`, and pushes to Hugging Face Hub (`KDDSTLC/lfed-lfm3-two-hop-trajectories`).
+def synthesize_and_publish_remote(
+    target_total: int = 3000, publish_repo: str = ""
+) -> dict[str, Any]:
+    """Modal function that synthesizes verified K-12 Two-Hop trajectories on `/data`,
+    commits to `lfed-training-data`, and pushes them to the Hugging Face Hub
+    dataset repo named by the REQUIRED ``publish_repo`` — there is no
+    default: the frozen LFM3-1.7B dataset repos are read-only, so an
+    unset target is a hard error, never a silent default.
     """
+    if not publish_repo or not publish_repo.strip():
+        raise ValueError(
+            "synthesize_and_publish_remote requires an explicit publish_repo "
+            "(e.g. KDDSTLC/lfed-qwen2.5-coder-14b-two-hop-guard-aware-trajectories) "
+            "— no default exists; the frozen LFM3-1.7B dataset repos must not "
+            "be overwritten"
+        )
     import os
 
     from huggingface_hub import HfApi
@@ -775,24 +786,29 @@ def synthesize_and_publish_remote(target_total: int = 3000) -> dict[str, Any]:
 
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     api = HfApi(token=hf_token)
-    api.create_repo(repo_id=HF_DATASET_REPO, repo_type="dataset", exist_ok=True)
+    api.create_repo(repo_id=publish_repo, repo_type="dataset", exist_ok=True)
     api.upload_file(
         path_or_fileobj=str(out_path),
         path_in_repo="train.jsonl",
-        repo_id=HF_DATASET_REPO,
+        repo_id=publish_repo,
         repo_type="dataset",
-        commit_message=f"Upload {len(trajectories)} verified K-12 Education Two-Hop trajectories for LiquidAI/LFM3-1.7B",
+        commit_message=f"Upload {len(trajectories)} verified K-12 Education Two-Hop trajectories",
     )
     return {
         "total": len(trajectories),
         "volume_path": str(out_path),
-        "hf_dataset_repo": HF_DATASET_REPO,
+        "hf_dataset_repo": publish_repo,
     }
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
+    """The local CLI: build trajectories to ``--output``, and — only when
+    ``--publish-repo`` names an explicit Hub dataset id — upload them via
+    ``--push-hf``. No default target exists: the frozen LFM3-1.7B dataset
+    repos are read-only, so ``--push-hf`` without ``--publish-repo`` is a
+    usage error before any synthesis runs."""
     parser = argparse.ArgumentParser(
-        description="Build & publish 3,000 verified K-12 Two-Hop trajectories"
+        description="Build & publish verified K-12 Two-Hop trajectories"
     )
     parser.add_argument("--total", type=int, default=3000)
     parser.add_argument(
@@ -807,7 +823,19 @@ if __name__ == "__main__":
         default=str(PROJECT_ROOT / "training" / REMOTE_JSONL_NAME),
     )
     parser.add_argument("--push-hf", action="store_true", help="Upload dataset to Hugging Face Hub")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--publish-repo",
+        type=str,
+        default=None,
+        help="HF dataset repo id --push-hf uploads to. REQUIRED with --push-hf — "
+        "there is no default (the frozen LFM3-1.7B dataset repos are read-only)",
+    )
+    args = parser.parse_args(argv)
+    if args.push_hf and not (args.publish_repo and args.publish_repo.strip()):
+        parser.error(
+            "--push-hf requires an explicit --publish-repo — no default exists "
+            "(the frozen LFM3-1.7B dataset repos are read-only)"
+        )
 
     trajectories = build_verified_trajectories(
         target_total=args.total,
@@ -824,12 +852,16 @@ if __name__ == "__main__":
         from huggingface_hub import HfApi
 
         api = HfApi()
-        api.create_repo(repo_id=HF_DATASET_REPO, repo_type="dataset", exist_ok=True)
+        api.create_repo(repo_id=args.publish_repo, repo_type="dataset", exist_ok=True)
         api.upload_file(
             path_or_fileobj=str(out_file),
             path_in_repo="train.jsonl",
-            repo_id=HF_DATASET_REPO,
+            repo_id=args.publish_repo,
             repo_type="dataset",
-            commit_message=f"Upload {len(trajectories)} verified K-12 Education Two-Hop trajectories for LiquidAI/LFM3-1.7B",
+            commit_message=f"Upload {len(trajectories)} verified K-12 Education Two-Hop trajectories",
         )
-        print(f"Published dataset to https://huggingface.co/datasets/{HF_DATASET_REPO}")
+        print(f"Published dataset to https://huggingface.co/datasets/{args.publish_repo}")
+
+
+if __name__ == "__main__":
+    main()

@@ -951,3 +951,82 @@ def test_splits_a_c_emit_certified_gold_variants(
     followup_call = json.loads(restrat_traj["messages"][6]["content"])
     assert followup_call["arguments"]["sql"].startswith(faithful_clean)
     assert followup_call["arguments"]["sql"].endswith("LIMIT 5")
+
+
+# ── The publish-target contract (final review: the frozen-repo landmine) ──
+#
+# The frozen KDDSTLC LFM3-1.7B Hub artifacts are read-only (the spec's
+# non-goal: no overwriting of existing Hub artifacts) — and the default
+# push target already fired involuntarily twice during the campaign.
+# Every push path must require an explicit publish target and fail
+# loudly without one; no default repo id may ever come back.
+
+
+def test_no_push_path_defaults_to_a_repo():
+    """No push path defaults to ANY repo: the frozen LFM3 dataset id
+    appears nowhere in the generator's source (no module constant, no
+    docstring), and the Modal push entry's publish_repo parameter has
+    no meaningful default — empty means refuse, never fall back."""
+    import inspect
+
+    source = inspect.getsource(modal_generate)
+    assert "lfed-lfm3" not in source
+    assert not hasattr(modal_generate, "HF_DATASET_REPO")
+
+
+def test_modal_publish_entry_fails_loudly_without_publish_repo():
+    """synthesize_and_publish_remote refuses to run — BEFORE any
+    synthesis — when no explicit publish repo is given: an unset target
+    is a hard error, never a silent default onto the frozen repos."""
+    with pytest.raises(ValueError, match="publish_repo"):
+        modal_generate.synthesize_and_publish_remote()
+    with pytest.raises(ValueError, match="publish_repo"):
+        modal_generate.synthesize_and_publish_remote(publish_repo="   ")
+
+
+def test_cli_push_hf_requires_explicit_publish_repo(tmp_path, monkeypatch, capsys):
+    """The CLI's --push-hf without --publish-repo exits at argument
+    parsing (usage error, exit 2) before a single trajectory is built."""
+
+    def _no_synthesis(*args, **kwargs):
+        raise AssertionError("synthesis must not run when the CLI refuses the push")
+
+    monkeypatch.setattr(modal_generate, "build_verified_trajectories", _no_synthesis)
+    with pytest.raises(SystemExit) as excinfo:
+        modal_generate.main(["--output", str(tmp_path / "out.jsonl"), "--push-hf"])
+    assert excinfo.value.code == 2
+    assert "--publish-repo" in capsys.readouterr().err
+
+
+def test_cli_push_uploads_to_the_explicit_publish_repo(tmp_path, monkeypatch):
+    """The success path: --push-hf + --publish-repo uploads the written
+    file to exactly that repo id (HfApi faked — no network), never to
+    any frozen LFM3 target."""
+    trajectories = [{"id": "t0001", "question": "q", "messages": [], "text": ""}]
+    monkeypatch.setattr(
+        modal_generate, "build_verified_trajectories", lambda **kwargs: trajectories
+    )
+
+    recorded = {}
+
+    class _FakeHfApi:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def create_repo(self, **kwargs):
+            recorded["create_repo"] = kwargs
+
+        def upload_file(self, **kwargs):
+            recorded["upload_file"] = kwargs
+
+    monkeypatch.setattr("huggingface_hub.HfApi", _FakeHfApi)
+    out_path = tmp_path / "out.jsonl"
+    modal_generate.main(
+        ["--output", str(out_path), "--push-hf", "--publish-repo", "KDDSTLC/new-mix-repo"]
+    )
+
+    assert recorded["create_repo"]["repo_id"] == "KDDSTLC/new-mix-repo"
+    assert recorded["upload_file"]["repo_id"] == "KDDSTLC/new-mix-repo"
+    assert recorded["upload_file"]["path_or_fileobj"] == str(out_path)
+    assert json.dumps(recorded).count("lfed-lfm3") == 0
+    assert out_path.read_text(encoding="utf-8") == json.dumps(trajectories[0]) + "\n"
