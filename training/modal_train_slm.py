@@ -52,7 +52,49 @@ if TYPE_CHECKING:
     # warehouse at module import; nothing here needs it at import time).
     from training.reward_fn import GuardRewardContext
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+def _resolve_project_root(file_path: str, deployed_root: str = "/root/project") -> Path:
+    """Deploy-safe PROJECT_ROOT for the trainer entry script.
+
+    Locally (and at `modal deploy` import time) the `__file__`-derived
+    parent.parent IS the repo root. At RUNTIME under `modal deploy`,
+    Modal materializes the module at `/training/modal_train_slm.py`,
+    where that derivation yields `/` — the 2026-12-02 run's
+    module-level `DEFAULT_ONTOLOGY_BUNDLE` then pointed at
+    `/schema/ontology_bundle.json` (the image's real mount is
+    `/root/project/schema/...`), the GRPO sampler's `_guard_pack()`
+    found no bundle, and the pass trained with `packed=None` guard
+    contexts: no guard reward terms fired (the miss Task 15 disclosed).
+    The discriminator is the package SIGNATURE — training/
+    train_config.py — not the directory's existence: under deploy the
+    module's own directory sits at /training, so a naive
+    (root / "training").is_dir() check passes on the WRONG root and the
+    fallback would never fire. Resolution order: the `__file__`-derived
+    root when its training/ is the real package (the local/deploy-import
+    case), then the image's `/root/project` mount (the in-container
+    case — the same fallback shape a443843 gave `modal_generate.py`).
+    When NEITHER carries the package the resolution fails loud instead
+    of guessing: a silent wrong root would quietly disable the guard
+    terms again, and this module's own contract is that a missing
+    bundle must never silently look like a guarded run.
+    """
+    root = Path(file_path).resolve().parent.parent
+    if (root / "training" / "train_config.py").is_file():
+        return root
+    fallback = Path(deployed_root)
+    if (fallback / "training" / "train_config.py").is_file():
+        return fallback
+    raise RuntimeError(
+        f"PROJECT_ROOT resolution failed: neither {root} (from {file_path}) "
+        f"nor {fallback} carries the training package (training/train_config.py) "
+        "— refusing to guess. Under `modal deploy` the module is materialized "
+        "at /training/<name>.py, so the train_image must mount the repo at "
+        "/root/project (its add_local_dir layers do; a missing mount must "
+        "fail the run, not silently disable the GRPO guard reward terms)."
+    )
+
+
+PROJECT_ROOT = _resolve_project_root(__file__)
 HF_DATASET_REPO = "KDDSTLC/lfed-lfm3-two-hop-trajectories"
 MODAL_VOLUME_NAME = "lfed-training-data"
 

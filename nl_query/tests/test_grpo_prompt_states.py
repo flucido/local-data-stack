@@ -1073,3 +1073,65 @@ def test_grpo_pass_consumes_prompt_states_end_to_end(monkeypatch, fixture_bundle
     assert metrics["grpo_updated_groups"] == 6
     assert metrics["grpo_avg_reward"] == round(9.5 / 16, 4)
     assert set(metrics) == {"grpo_avg_reward", "grpo_updated_groups", "grpo_total_rollouts"}
+
+
+# ── deploy-safe PROJECT_ROOT resolution (Task 15 fix round, controller
+# ruling 2) ─────────────────────────────────────────────────────────────────
+#
+# `modal deploy` materializes the module at /training/modal_train_slm.py,
+# where the __file__-derived root (/) carries no training/ package, so the
+# module-level DEFAULT_ONTOLOGY_BUNDLE pointed at /schema/ontology_bundle.json
+# and the 2026-12-02 run's GRPO pass trained with packed=None guard contexts
+# (no guard reward terms fired — disclosed in the Task-15 report). The
+# resolution now prefers the __file__-derived root, falls back to the
+# image's /root/project mount, and FAILS LOUD when neither carries the
+# package: a silent wrong root is precisely the failure mode this fixes,
+# and the module's own contract is that a missing bundle must never
+# silently look like a guarded run.
+
+
+def test_project_root_kept_when_file_root_carries_the_package(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "training").mkdir(parents=True)
+    (repo / "training" / "train_config.py").write_text("", encoding="utf-8")
+    entry = repo / "training" / "modal_train_slm.py"
+    entry.write_text("", encoding="utf-8")
+    assert modal_train_slm._resolve_project_root(str(entry)) == repo.resolve()
+
+
+def test_project_root_falls_back_to_the_deployed_mount(tmp_path):
+    # the deploy shape: modal materializes the module at /training/<name>.py,
+    # so the __file__-derived root has a training/ DIRECTORY (the module's
+    # own dir) but not the package's files — the naive dir-existence check
+    # is exactly what fooled the resolution in-container; the package
+    # signature must be the discriminator.
+    bare = tmp_path / "flat"
+    (bare / "training").mkdir(parents=True)
+    entry = bare / "training" / "modal_train_slm.py"
+    entry.write_text("", encoding="utf-8")
+    deployed = tmp_path / "deployed-root"
+    (deployed / "training").mkdir(parents=True)
+    (deployed / "training" / "train_config.py").write_text("", encoding="utf-8")
+    assert (
+        modal_train_slm._resolve_project_root(str(entry), deployed_root=str(deployed)) == deployed
+    )
+
+
+def test_project_root_fails_loud_when_neither_root_has_the_package(tmp_path):
+    import pytest as _pytest
+
+    root = tmp_path / "nowhere"
+    root.mkdir()
+    entry = root / "x" / "modal_train_slm.py"
+    entry.parent.mkdir(parents=True)
+    entry.write_text("", encoding="utf-8")
+    with _pytest.raises(RuntimeError, match="PROJECT_ROOT"):
+        modal_train_slm._resolve_project_root(
+            str(entry), deployed_root=str(tmp_path / "also-nowhere")
+        )
+
+
+def test_default_bundle_derives_from_the_resolved_root():
+    src = (REPO_ROOT / "training" / "modal_train_slm.py").read_text(encoding="utf-8")
+    assert "DEFAULT_ONTOLOGY_BUNDLE = PROJECT_ROOT /" in src
+    assert "PROJECT_ROOT = _resolve_project_root(__file__)" in src
