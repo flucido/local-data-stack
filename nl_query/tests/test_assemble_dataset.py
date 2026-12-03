@@ -651,3 +651,173 @@ def test_cli_end_to_end_on_fixture_bundle(tmp_path, fixture_bundle, d_pairs, mon
 
     written = manifest_path.read_text(encoding="utf-8")
     assert json.loads(written)["output"]["sha256"] == manifest["output"]["sha256"]
+
+
+# ── The --targets CLI flag (final review: the ruled mix must be reproducible) ─
+
+
+RULED_MIX_SPEC = "A=1431,B=525,C=525,D=630"
+RULED_MIX = {SPLIT_A: 1431, SPLIT_B: 525, SPLIT_C: 525, SPLIT_D: 630}
+
+
+def test_parse_targets_accepts_the_ruled_mix():
+    """The ruled-and-published mix parses into exactly the shape
+    assemble_dataset accepts — the flag's whole point: the committed CLI
+    can reproduce the published 3,111-row artifact's mix instead of the
+    aspirational A'2300 the supply wall made unreachable. The four-value
+    form keeps the ±5% bounds enforcement: every ruled target carries
+    its own inclusive band."""
+    from training.assemble_dataset import parse_targets
+
+    parsed = parse_targets(RULED_MIX_SPEC)
+    assert parsed == RULED_MIX
+    assert sum(parsed.values()) == 3111
+    assert [mix_bounds(parsed[split]) for split in (SPLIT_A, SPLIT_B, SPLIT_C, SPLIT_D)] == [
+        (1360, 1502),
+        (499, 551),
+        (499, 551),
+        (599, 661),
+    ]
+
+
+@pytest.mark.parametrize(
+    "spec, complaint",
+    [
+        ("A=1431,B=525,C=525", "missing"),  # all four keys are required
+        ("A=1431,B=525,C=525,D=630,E=99", "unknown"),
+        ("A=1431,B=525,C=525,D=630,D=9", "duplicate"),
+        ("A=1431,B=525,C=525,D=many", "integer"),
+        ("A=0,B=525,C=525,D=630", "positive"),
+        ("A:1431,B:525,C:525,D:630", "KEY=COUNT"),
+    ],
+)
+def test_parse_targets_rejects_malformed_specs(spec, complaint):
+    """Malformed --targets values fail loudly at validation — never
+    reaching the assembler as a silently wrong mix."""
+    from training.assemble_dataset import parse_targets
+
+    with pytest.raises(ValueError, match=complaint):
+        parse_targets(spec)
+
+
+def test_cli_targets_flag_drives_assembly_and_bounds(
+    tmp_path, fixture_bundle, d_pairs, monkeypatch, capsys
+):
+    """--targets flows through parse_targets into assemble_dataset: the
+    manifest records THOSE targets and bounds (not the pinned
+    constants), and the ±5% gate runs against them. Malformed specs exit
+    at argument parsing with a usage error."""
+    import training.assemble_dataset as assemble_module
+
+    a_c_rows, d_rows = _happy_sources(d_pairs)
+    a_c_path = tmp_path / "a_c.jsonl"
+    a_c_path.write_text("".join(json.dumps(row) + "\n" for row in a_c_rows), encoding="utf-8")
+    d_path = tmp_path / "d.jsonl"
+    d_path.write_text("".join(json.dumps(pair) + "\n" for pair in d_rows[:4]), encoding="utf-8")
+    holdout_path = tmp_path / "holdout.jsonl"
+    holdout_path.write_text(json.dumps({"question": UNRELATED_HOLDOUT_QUESTION}) + "\n")
+
+    def _run(targets_spec):
+        return assemble_module.main(
+            [
+                "--a-c",
+                str(a_c_path),
+                "--d",
+                str(d_path),
+                "--bundle",
+                str(fixture_bundle["json"]),
+                "--holdout",
+                str(holdout_path),
+                "--output",
+                str(tmp_path / "out.jsonl"),
+                "--manifest",
+                str(tmp_path / "out.manifest.json"),
+                "--targets",
+                targets_spec,
+            ]
+        )
+
+    # the pinned constants stay the documented default (untouched);
+    # the flag overrides them end-to-end
+    tiny_spec = "A=4,B=2,C=2,D=3"
+    tiny = {SPLIT_A: 4, SPLIT_B: 2, SPLIT_C: 2, SPLIT_D: 3}
+    manifest = _run(tiny_spec)
+    assert manifest["targets"] == tiny
+    assert manifest["total_rows"] == 11
+    for split, target in tiny.items():
+        entry = manifest["splits"][split]
+        assert entry["selected"] == target
+        lo, hi = mix_bounds(target)
+        assert entry["bounds"] == [lo, hi]
+
+    # a malformed spec never reaches the assembler: usage error at parse
+    with pytest.raises(SystemExit) as excinfo:
+        _run("A=4,B=2")
+    assert excinfo.value.code == 2
+    assert "--targets" in capsys.readouterr().err
+
+
+def test_cli_ruled_targets_pass_the_mix_gate(tmp_path, fixture_bundle, d_pairs):
+    """The committed CLI reproduces the published artifact's ruled mix:
+    --targets A=1431,B=525,C=525,D=630 assembles the 3,111 rows with
+    every gate green — the ±5% bounds enforced against the ruled
+    targets, the D gate re-validating all 630 selected pairs (real
+    fixture pairs, repeated to supply), the holdout gate clean."""
+    import copy as _copy
+
+    import training.assemble_dataset as assemble_module
+
+    def _fallback_rows(split, count):
+        return [
+            _ac_row(
+                split,
+                f"Ruled-mix synthetic {split} question {i:04d}",
+                "SELECT 1 AS n",
+                "fallback",
+                idx=i,
+            )
+            for i in range(count)
+        ]
+
+    a_c_rows = (
+        _fallback_rows(SPLIT_A, 1431) + _fallback_rows(SPLIT_B, 525) + _fallback_rows(SPLIT_C, 525)
+    )
+    d_rows = [_copy.deepcopy(d_pairs[i % len(d_pairs)]) for i in range(630)]
+    a_c_path = tmp_path / "a_c.jsonl"
+    a_c_path.write_text("".join(json.dumps(row) + "\n" for row in a_c_rows), encoding="utf-8")
+    d_path = tmp_path / "d.jsonl"
+    d_path.write_text("".join(json.dumps(pair) + "\n" for pair in d_rows), encoding="utf-8")
+    holdout_path = tmp_path / "holdout.jsonl"
+    holdout_path.write_text(json.dumps({"question": UNRELATED_HOLDOUT_QUESTION}) + "\n")
+
+    manifest = assemble_module.main(
+        [
+            "--a-c",
+            str(a_c_path),
+            "--d",
+            str(d_path),
+            "--bundle",
+            str(fixture_bundle["json"]),
+            "--holdout",
+            str(holdout_path),
+            "--output",
+            str(tmp_path / "ruled.jsonl"),
+            "--manifest",
+            str(tmp_path / "ruled.manifest.json"),
+            "--targets",
+            RULED_MIX_SPEC,
+        ]
+    )
+
+    assert manifest["targets"] == RULED_MIX
+    assert manifest["total_rows"] == 3111
+    for split, target in RULED_MIX.items():
+        entry = manifest["splits"][split]
+        assert entry["selected"] == target, split
+        lo, hi = mix_bounds(target)
+        assert entry["bounds"] == [lo, hi], split
+    validation = manifest["validation"]
+    assert validation["holdout_overlap"] == 0
+    assert validation["d_pairs_validated"] == 630
+    assert validation["fallback_rows_exempt"] == 2481  # all synthetic A–C rows
+    assert validation["matched_gold_checked"] == 0

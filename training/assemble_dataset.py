@@ -397,6 +397,50 @@ def publish_dataset(
 # ── The CLI ──────────────────────────────────────────────────────────────
 
 
+# The --targets spec's short keys, in pinned split order.
+_TARGET_FLAG_KEYS = {SPLIT_A: "A", SPLIT_B: "B", SPLIT_C: "C", SPLIT_D: "D"}
+_SHORT_TO_SPLIT = {short: split for split, short in _TARGET_FLAG_KEYS.items()}
+
+
+def parse_targets(spec: str) -> dict[str, int]:
+    """Parse a ``--targets A=1431,B=525,C=525,D=630`` spec into the
+    ``{split: count}`` shape ``assemble_dataset`` accepts.
+
+    All four keys (A, B, C, D) must be present exactly once, each as a
+    positive integer — anything else raises ValueError so the CLI can
+    fail loudly at argument parsing, never assembling a silently wrong
+    mix. The four-value form keeps the ±MIX_TOLERANCE bounds enforcement:
+    ``assemble_dataset`` runs its mix gate against exactly these numbers.
+    """
+    targets: dict[str, int] = {}
+    for token in spec.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        key, sep, raw = token.partition("=")
+        if not sep:
+            raise ValueError(f"target {token!r} is not KEY=COUNT (expected e.g. A=1431)")
+        split = _SHORT_TO_SPLIT.get(key.strip())
+        if split is None:
+            raise ValueError(
+                f"unknown target key {key.strip()!r} (expected one of "
+                f"{', '.join(_TARGET_FLAG_KEYS.values())})"
+            )
+        if split in targets:
+            raise ValueError(f"duplicate target for key {key.strip()!r}")
+        try:
+            count = int(raw.strip())
+        except ValueError:
+            raise ValueError(f"target {token!r}: count {raw.strip()!r} is not an integer") from None
+        if count <= 0:
+            raise ValueError(f"target {token!r}: count must be positive")
+        targets[split] = count
+    missing = [short for split, short in _TARGET_FLAG_KEYS.items() if split not in targets]
+    if missing:
+        raise ValueError(f"missing target keys: {', '.join(missing)} (all four are required)")
+    return targets
+
+
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     """Assemble, validate, write (and optionally publish) the dataset.
 
@@ -404,9 +448,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     its ``.db`` sibling (the same convention generate_guard_repair's CLI
     uses). ``--holdout`` (repeatable) replaces the default exclusion set
     — the two committed eval files — with the given paths; every listed
-    file's questions must contribute ZERO rows. ``--publish`` uploads
-    the exact assembled file to ``--repo-id`` (the new pinned repo by
-    default) and records the upload in the manifest.
+    file's questions must contribute ZERO rows. ``--targets`` overrides
+    the pinned mix constants with a ``A=<n>,B=<n>,C=<n>,D=<n>`` spec
+    (all four keys required — the ruled A=1431/B=525/C=525/D=630 mix
+    publishes through it; the ±5% bounds gate runs against exactly
+    those numbers). ``--publish`` uploads the exact assembled file to
+    ``--repo-id`` (the new pinned repo by default) and records the
+    upload in the manifest.
     """
     parser = argparse.ArgumentParser(
         description="Assemble the guard-aware training dataset (pinned 2300/500/500/630 ±5%) "
@@ -431,6 +479,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     )
     parser.add_argument("--output", required=True, help="Assembled dataset JSONL output path")
     parser.add_argument(
+        "--targets",
+        default=None,
+        help="Per-split mix targets, A=<n>,B=<n>,C=<n>,D=<n> with all four keys present "
+        "(e.g. A=1431,B=525,C=525,D=630 — the ruled mix). Default: the pinned "
+        f"constants {MIX_TARGETS}.",
+    )
+    parser.add_argument(
         "--manifest",
         default=None,
         help="Assembly manifest JSON path (default: <output>.manifest.json)",
@@ -447,6 +502,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     )
     args = parser.parse_args(argv)
 
+    targets: dict[str, int] | None = None
+    if args.targets is not None:
+        try:
+            targets = parse_targets(args.targets)
+        except ValueError as exc:
+            parser.error(f"--targets: {exc}")
+
     holdout_paths = args.holdover_paths or [DEFAULT_HOLDOUT, DEFAULT_EVAL_TEST_SET]
     a_c_rows = load_jsonl(args.a_c)
     d_rows = load_jsonl(args.d)
@@ -456,7 +518,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     conn = duckdb.connect(":memory:")
     try:
         seed_all_warehouses(conn)
-        rows, report = assemble_dataset(a_c_rows, d_rows, pack=pack, conn=conn, holdout=holdout)
+        rows, report = assemble_dataset(
+            a_c_rows, d_rows, pack=pack, conn=conn, holdout=holdout, targets=targets
+        )
     finally:
         conn.close()
 
