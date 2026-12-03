@@ -1,10 +1,14 @@
 # Training the LFED NL→SQL Adapter
 
-This directory holds two model tracks:
+This directory holds three model tracks:
 
 - **LFM3 two-hop (desktop, current):** verified multi-turn trajectories, bf16
   full fine-tuning plus GRPO, and a Q8_0 GGUF for the desktop host. See
   [Phase 2](#phase-2-sovereign-two-hop-slm-pipeline-liquidailfm3-17b) below.
+- **Qwen2.5-Coder-14B guard-aware two-hop (spike generation):** the
+  model-upgrade spike lineage — SFT on guard-repair trajectories with a LoRA
+  adapter and an uncalibrated Q4_K_M GGUF published under new Hub ids. See
+  [Phase 3](#phase-3-guard-aware-two-hop-lineage-qwen25-coder-14b) below.
 - **Qwen r=64 (legacy Gradio, single-hop):** synthetic NL→SQL pairs and the
   warehouse adapter published at
   [KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora-warehouse-r64](https://huggingface.co/KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora-warehouse-r64).
@@ -104,6 +108,22 @@ The next-generation local-first desktop architecture executes a two-hop tool-cal
 | `modal_export_gguf.py` | Isolated Modal job converting bf16 to f16 GGUF, computing `llama-imatrix`, and quantizing to `Q8_0`. |
 | `reward_fn.py` | Verifiable reward: valid Hop 1 JSON and execution score positively, exact result-set match adds the largest bonus, and malformed or failing SQL is penalized. |
 | `eval_holdout_local.py` | Local private evaluation runner for testing the fine-tuned model against held-out K-12 questions. |
+
+## Phase 3: Guard-Aware Two-Hop Lineage (`Qwen2.5-Coder-14B`)
+
+The December 2026 model-upgrade spike retrained the two-hop protocol on the
+14B SQL-specialist base with a new training signal: guard-repair
+trajectories (rejection→repair pairs authored by the guard stack itself,
+teaching the model to convert guard feedback into corrected SQL):
+
+- **Model Adapter**: [`KDDSTLC/lfed-qwen2.5-coder-14b-two-hop-bf16`](https://huggingface.co/KDDSTLC/lfed-qwen2.5-coder-14b-two-hop-bf16) (LoRA r64 on `unsloth/qwen2.5-coder-14b-instruct-bnb-4bit`; 3-epoch SFT at lr 1e-4 plus execution-guided GRPO on Modal A100-80GB; the repo holds the peft adapter, merged at export).
+- **Quantized GGUF**: [`KDDSTLC/lfed-qwen2.5-coder-14b-two-hop-gguf`](https://huggingface.co/KDDSTLC/lfed-qwen2.5-coder-14b-two-hop-gguf) (`lfed-qwen2.5-coder-14b-two-hop-Q4_K_M.gguf`, ~8.37 GiB, fits the 16 GB desktop host; uncalibrated Q4_K_M — the imatrix stage was skipped under the spike's budget ruling, with a CPU-split calibrated export recorded as the follow-up). Local copy: `models/lfed-qwen2.5-coder-14b-two-hop-Q4_K_M.gguf`.
+- **Dataset**: [`KDDSTLC/lfed-qwen2.5-coder-14b-two-hop-guard-aware-trajectories`](https://huggingface.co/datasets/KDDSTLC/lfed-qwen2.5-coder-14b-two-hop-guard-aware-trajectories) (3,111 multi-turn trajectories: A′1,431 golden, B′525 self-healing, C′525 two-turn refinement, D′630 guard-repair pairs covering all seven guard kinds; zero overlap with the committed eval sets).
+
+The D-split guard-repair pairs are the lineage's distinguishing change, and
+this generation's guard-awareness is **SFT-only**: the GRPO guard reward
+terms did not fire (a deploy-mode bundle-path miss, fixed in-repo for the
+next generation), and the GRPO trace was flat (3/96 groups updated).
 
 ## Exporting the LFM3 Q8_0 GGUF
 
