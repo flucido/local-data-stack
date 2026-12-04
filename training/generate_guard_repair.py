@@ -532,27 +532,19 @@ def perturb_rate_out_of_bounds(sql: str, concept: dict[str, Any]) -> str | None:
 
 
 def perturb_k_cohort_of_one(sql: str, conn) -> str | None:
-    """Restrict the query to a single ``student_id_hash`` cohort while a
-    k-suppression HAVING stays guard-visible: the certified gold's
-    HAVING-bearing select parks in an unused CTE (guard-visible, so the
-    pre-tool guard passes and the pair rides the post-tool channel),
-    while the returned rows come from a same-scope aggregate over one
-    student — a cohort-count column of 1 that trips the post-tool
-    ``k_anonymity_breach``. DuckDB never binds the decoy CTE to the outer
-    result; that is exactly the leak the post-tool guard catches.
+    """Emit a realistic sub-cohort k-anonymity leak while preserving the
+    outer query's ``HAVING COUNT(DISTINCT student_id_hash) >= k`` clause:
+    the outer group satisfies the static pre-tool k-suppression check,
+    while a conditional ``COUNT(DISTINCT CASE WHEN student_id_hash = '<h>'
+    THEN student_id_hash END) AS student_count`` projection isolates a
+    single qualifying student (returning ``student_count = 1``), tripping
+    the post-tool ``k_anonymity_breach`` guard without relying on any
+    pre-tool bypass.
 
-    The cohort hash is selected per gold, deterministically: a probe
-    reading the source select's own FROM under its own WHERE takes
-    MIN(student_id_hash) — the first qualifying student by sort, never a
-    random sample — because a generically pinned hash can fail the
-    gold's certified filter (the December h28 class: the discipline
-    concept's ``suspension_flag = 1`` filter excludes students that only
-    appear in other tables/years), which would execute the perturbed SQL
-    to 0 rows and teach nothing. NULL (no student qualifies), a probe the
-    warehouse cannot bind, no HAVING, or unparseable input -> None, the
-    inapplicable shape.
-
-    Never mutates ``conn`` (one read-only SELECT probe runs).
+    The qualifying ``student_id_hash`` is chosen deterministically via
+    ``MIN(student_id_hash)`` over rows inside a group that satisfies the
+    gold's own FROM/JOIN/WHERE/GROUP BY/HAVING constraints. Never mutates
+    ``conn``.
     """
     tree = _parse_one(sql)
     if tree is None:
@@ -562,15 +554,18 @@ def perturb_k_cohort_of_one(sql: str, conn) -> str | None:
     if source is None or source.args.get("from_") is None:
         return None
 
-    # The qualifying-hash probe mirrors the outer query's read exactly —
-    # the same FROM factor and the same WHERE the perturbed query will
-    # carry — so a hash the probe finds is a hash the perturbed SQL
-    # executes rows for. MIN keeps it deterministic per (gold, conn).
     probe = exp.Select()
     probe.set("from_", source.args["from_"].copy())
+    if source.args.get("joins"):
+        probe.set("joins", [j.copy() for j in source.args["joins"]])
     if source.args.get("where") is not None:
         probe.set("where", source.args["where"].copy())
+    if source.args.get("group") is not None:
+        probe.set("group", source.args["group"].copy())
+    probe.set("having", source.args["having"].copy())
     probe.set("expressions", [exp.Min(this=exp.column(K_SUPPRESSION_COLUMN))])
+    probe.set("order", exp.Order(expressions=[exp.Ordered(this=exp.Literal.number(1))]))
+    probe.set("limit", exp.Limit(expression=exp.Literal.number(1)))
     try:
         rows = conn.execute(probe.sql(dialect="duckdb")).fetchall()
     except Exception:
@@ -579,44 +574,45 @@ def perturb_k_cohort_of_one(sql: str, conn) -> str | None:
         return None
     cohort_hash = str(rows[0][0])
 
-    outer = exp.Select()
-    outer.set(
-        "with_",
-        exp.With(expressions=[exp.CTE(this=source.copy(), alias=exp.to_identifier(_K_DECOY_CTE))]),
+    # Conditional single-student sub-cohort expression:
+    # COUNT(DISTINCT CASE WHEN student_id_hash = '<hash>' THEN student_id_hash END)
+    sub_cohort_count = exp.Count(
+        this=exp.Distinct(
+            expressions=[
+                exp.Case(
+                    ifs=[
+                        exp.If(
+                            this=exp.EQ(
+                                this=exp.column(K_SUPPRESSION_COLUMN),
+                                expression=exp.Literal.string(cohort_hash),
+                            ),
+                            true=exp.column(K_SUPPRESSION_COLUMN),
+                        )
+                    ]
+                )
+            ]
+        )
     )
 
-    # same grain as the gold: the group keys project alongside the
-    # cohort count the post-tool guard inspects.
+    outer = exp.Select()
     expressions: list[exp.Expression] = []
     group = source.args.get("group")
     if group is not None:
         expressions.extend(group_expr.copy() for group_expr in group.expressions)
         outer.set("group", group.copy())
-    expressions.append(
-        exp.alias_(
-            exp.Count(this=exp.Distinct(expressions=[exp.column(K_SUPPRESSION_COLUMN)])),
-            _COHORT_COUNT_ALIAS,
-        )
-    )
+    expressions.append(exp.alias_(sub_cohort_count.copy(), _COHORT_COUNT_ALIAS))
     outer.set("expressions", expressions)
     outer.set("from_", source.args["from_"].copy())
+    if source.args.get("joins"):
+        outer.set("joins", [j.copy() for j in source.args["joins"]])
+    if source.args.get("where") is not None:
+        outer.set("where", source.args["where"].copy())
 
-    # the gold's own predicates (the certified eligibility filter among
-    # them) AND the single-student restriction.
-    conjuncts = (
-        _flatten_and(source.args["where"].this) if source.args.get("where") is not None else []
+    outer_having = exp.and_(
+        source.args["having"].this.copy(),
+        exp.GT(this=sub_cohort_count.copy(), expression=exp.Literal.number(0)),
     )
-    restriction = exp.EQ(
-        this=exp.column(K_SUPPRESSION_COLUMN),
-        expression=exp.Literal.string(cohort_hash),
-    )
-    if conjuncts:
-        rebuilt: exp.Expression = exp.and_(
-            *[conjunct.copy() for conjunct in conjuncts], restriction
-        )
-    else:
-        rebuilt = restriction
-    outer.set("where", exp.Where(this=rebuilt))
+    outer.set("having", exp.Having(this=outer_having))
     return outer.sql(dialect="duckdb")
 
 

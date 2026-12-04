@@ -154,6 +154,12 @@ def run_eval(
     model_inference._llm = None
 
     conn = duckdb.connect(warehouse_path, read_only=True)
+    try:
+        from data_engine import _apply_sandbox_settings
+
+        _apply_sandbox_settings(conn)
+    except Exception:
+        pass
     device = _detect_device()
     run_meta = {
         "adapter": adapter_repo,
@@ -208,6 +214,8 @@ def run_eval(
                 entry["pruned_tables"] = turn["pruned_tables"]
                 entry["retries_used"] = retries_used
                 entry["hop2_valid"] = bool(turn["hop2_valid"])
+                entry["hop2_model_valid"] = bool(turn.get("hop2_model_valid", turn["hop2_valid"]))
+                entry["hop2_source"] = turn.get("hop2_source", "model")
                 entry["hop2_call"] = turn["hop2_call"]
                 # Ontology treatment arm only: copy the new turn keys into
                 # the trace (flag-off turns carry none of them).

@@ -9,7 +9,7 @@ This directory holds three model tracks:
   model-upgrade spike lineage — SFT on guard-repair trajectories with a LoRA
   adapter and an uncalibrated Q4_K_M GGUF published under new Hub ids. See
   [Phase 3](#phase-3-guard-aware-two-hop-lineage-qwen25-coder-14b) below.
-- **Qwen r=64 (legacy Gradio, single-hop):** synthetic NL→SQL pairs and the
+- **Qwen r=64 (legacy single-hop):** synthetic NL→SQL pairs and the
   warehouse adapter published at
   [KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora-warehouse-r64](https://huggingface.co/KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora-warehouse-r64).
   The intermediate dataset is the 25,886-pair set at

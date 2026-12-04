@@ -522,10 +522,57 @@ def test_state_kind_literals_and_mix_constants_pinned():
 
 
 def test_prompt_state_fields_pinned():
-    """PromptState carries the brief's pinned fields (plus output_columns,
-    the hop-2 scoring input the pass has always read from the item)."""
+    """PromptState carries the brief's pinned fields plus Hop-2 scoring metadata
+    (output_columns, row_count, column_types — ML-5)."""
     fields = {f.name for f in dataclasses.fields(modal_train_slm.PromptState)}
-    assert fields == {"prompt_str", "state_kind", "gold_sql", "guard_ctx", "output_columns"}
+    assert fields == {
+        "prompt_str",
+        "state_kind",
+        "gold_sql",
+        "guard_ctx",
+        "output_columns",
+        "row_count",
+        "column_types",
+    }
+
+
+def test_ml3_stratified_question_grouped_split():
+    """ML-3: train/eval split stratifies across all splits and never leaks a
+    question across train and eval (fixing the tail-slice Split D bug)."""
+    rows = []
+    for split in ("A_golden", "B_self_heal", "C_followup", "D_guard_repair"):
+        for idx in range(20):
+            rows.append(
+                {
+                    "split": split,
+                    "question": f"{split}_question_{idx}",
+                    "messages": [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": f"{split}_question_{idx}"},
+                    ],
+                }
+            )
+    # Also add a shared question appearing in both A_golden and D_guard_repair
+    rows.append(
+        {
+            "split": "D_guard_repair",
+            "question": "A_golden_question_0",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "A_golden_question_0"},
+            ],
+        }
+    )
+
+    train_rows, eval_rows = modal_train_slm.split_train_eval_stratified(
+        rows, eval_ratio=0.1, seed=42
+    )
+    assert len(train_rows) + len(eval_rows) == len(rows)
+    eval_splits = {r["split"] for r in eval_rows}
+    assert eval_splits == {"A_golden", "B_self_heal", "C_followup", "D_guard_repair"}
+    train_qs = {r["question"].lower() for r in train_rows}
+    eval_qs = {r["question"].lower() for r in eval_rows}
+    assert train_qs.isdisjoint(eval_qs)
 
 
 def test_sampler_signature_pinned():

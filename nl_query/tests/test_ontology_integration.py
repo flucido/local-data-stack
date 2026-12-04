@@ -239,6 +239,8 @@ LEGACY_TURN_KEYS = {
     "hop2_gbnf",
     "hop2_call",
     "hop2_valid",
+    "hop2_model_valid",
+    "hop2_source",
     "hop2_errors",
 }
 ONTOLOGY_TURN_KEYS = (

@@ -117,6 +117,19 @@ if TYPE_CHECKING:
 # description line; only the description + line/col position is kept.
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 
+# Always-restricted pseudonymized/raw student identifier columns even when a
+# view aliases `student_id_hash AS student_key` (e.g., v_chronic_absenteeism_risk).
+_ALWAYS_RESTRICTED_COLS: frozenset[str] = frozenset(
+    {"student_key", "student_id_raw", "student_id", "first_name", "last_name", "date_of_birth"}
+)
+
+# Table-valued functions permitted inside FROM/JOIN positions. Every other
+# table function (query_table, query, duckdb_tables, read_parquet, ...) is
+# rejected as unauthorized_table.
+_ALLOWED_TABLE_FUNCTIONS: frozenset[str] = frozenset({"unnest"})
+
+_SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*[\s\S]*?\*/")
+
 
 # ── Public contract (§6.2) ──────────────────────────────────────────────
 
@@ -204,42 +217,59 @@ def validate_hop1_sql(
     if extra_allowed_tables:
         allowed_tables.update(name.lower() for name in extra_allowed_tables)
 
-    col_select_ok: dict[str, bool] = {}
+    col_select_ok: dict[str, bool] = dict.fromkeys(_ALWAYS_RESTRICTED_COLS, False)
     for col in ctx.columns:
         key = col["col_name"].lower()
         col_select_ok[key] = col_select_ok.get(key, True) and col["select_ok"]
 
-    # Collect the outer body's selects (set-operation branches and
-    # parenthesized queries) plus every CTE body, and the CTE names to
-    # skip in table checks — derived tables and scalar subqueries are
-    # never walked (Rust collect_selects parity).
-    all_selects: list[exp.Select] = []
-    _collect_selects(statement, all_selects)
+    # Walk EVERY Select in the AST (including derived tables, JOIN subqueries,
+    # scalar subqueries, CTE bodies, and set-operation branches) for table and
+    # projection checks so subqueries cannot exfiltrate blocked tables or
+    # restricted columns (SEC-4).
+    all_selects: list[exp.Select] = list(statement.find_all(exp.Select))
 
-    cte_names: set[str] = set()
+    outer_selects: list[exp.Select] = []
+    _collect_selects(statement, outer_selects)
+
+    cte_map: dict[str, exp.CTE] = {}
     for cte in statement.find_all(exp.CTE):
-        cte_names.add(cte.alias.lower())
-        _collect_selects(cte.this, all_selects)
+        cte_map[cte.alias.lower()] = cte
+    cte_names: set[str] = set(cte_map.keys())
 
     for select in all_selects:
         _check_tables(select, allowed_tables, cte_names, violations)
         _check_projections(select, col_select_ok, violations)
 
+    # Identify CTEs actually reachable from the outer query body so unused
+    # decoy CTEs cannot satisfy required_filters or k-anonymity demands.
+    active_cte_names = _reachable_ctes(outer_selects, cte_map)
+    active_roots: list[exp.Expression] = list(outer_selects) + [
+        cte_map[cname].this for cname in active_cte_names if cte_map[cname].this is not None
+    ]
+    active_selects: list[exp.Select] = []
+    seen_select_ids: set[int] = set()
+    for root in active_roots:
+        for sel in root.find_all(exp.Select):
+            if id(sel) not in seen_select_ids:
+                seen_select_ids.add(id(sel))
+                active_selects.append(sel)
+
     # Table-scoped concept demands (final-review C1): a matched
     # concept's required_filters / k-suppression apply only when its
-    # required_tables intersect the tables this query references — a
-    # co-matched companion never contaminates a query over another
-    # concept's tables (documented Rust divergence, see module
-    # docstring).
+    # required_tables intersect the tables this query references.
     known_tables = allowed_tables | _concept_tables(ctx.matched_concepts)
     referenced = _collect_referenced_tables(statement, known_tables, cte_names)
     scoped_concepts = _scoped_concepts(ctx.matched_concepts, referenced)
 
-    _check_required_filters(sql, scoped_concepts, violations)
+    _check_required_filters(sql, active_selects, scoped_concepts, violations)
 
     needs_k = any(concept["requires_k_suppression"] for concept in scoped_concepts)
-    if needs_k and not any(
-        _having_enforces_k_min(select, ctx.k_anonymity_min) for select in all_selects
+    if needs_k and not _statement_enforces_k_min(
+        outer_selects,
+        cte_map,
+        scoped_concepts,
+        known_tables,
+        ctx.k_anonymity_min,
     ):
         violations.append(
             GuardViolation(
@@ -373,34 +403,64 @@ def _validate_table_factor(
     cte_names: set[str],
     violations: list[GuardViolation],
 ) -> None:
-    """Check one FROM/JOIN relation (Rust validate_table_factor).
+    """Check one FROM/JOIN relation.
 
-    Only real table references are checked — derived tables and
-    table-valued functions (read_csv, unnest, ...) fall through like
-    sqlparser's TableFactor::Derived / ::TableFunction arms; the baseline
-    data_engine.validate_sql still blocks file readers downstream.
+    Rejects unauthorized tables and disallowed table-valued functions
+    (query_table, query, duckdb_tables, read_parquet, ...). Derived tables
+    (Subquery) are validated when their inner Select nodes are walked.
     """
-    if not isinstance(factor, exp.Table):
+    if factor is None or isinstance(factor, exp.Subquery):
         return
-    if not isinstance(factor.this, exp.Identifier):
-        return
-    parts = [part for part in (factor.catalog, factor.db, factor.name) if part]
-    full_name = ".".join(part.lower() for part in parts)
-    if full_name in cte_names:
-        return
-    if full_name in allowed_tables:
-        return
-    if len(parts) == 1 and any(table.rsplit(".", 1)[-1] == full_name for table in allowed_tables):
-        # A bare name resolves against the active set; a schema-qualified
-        # reference had to match exactly above.
-        return
-    violations.append(
-        GuardViolation(
-            kind="unauthorized_table",
-            message=f"Table `{full_name}` is not in the active ontology subgraph.",
-            repair_hint="Use only the tables listed under [TABLES].",
+    if isinstance(factor, exp.Table):
+        if isinstance(factor.this, exp.Func | exp.Anonymous):
+            fn_name = _table_func_name(factor.this)
+            if fn_name not in _ALLOWED_TABLE_FUNCTIONS:
+                violations.append(
+                    GuardViolation(
+                        kind="unauthorized_table",
+                        message=f"Table function `{fn_name}` is not permitted in warehouse queries.",
+                        repair_hint="Use only the tables listed under [TABLES].",
+                    )
+                )
+            return
+        if not isinstance(factor.this, exp.Identifier):
+            return
+        parts = [part for part in (factor.catalog, factor.db, factor.name) if part]
+        full_name = ".".join(part.lower() for part in parts)
+        if full_name in cte_names:
+            return
+        if full_name in allowed_tables:
+            return
+        if len(parts) == 1 and any(
+            table.rsplit(".", 1)[-1] == full_name for table in allowed_tables
+        ):
+            return
+        violations.append(
+            GuardViolation(
+                kind="unauthorized_table",
+                message=f"Table `{full_name}` is not in the active ontology subgraph.",
+                repair_hint="Use only the tables listed under [TABLES].",
+            )
         )
-    )
+        return
+    if isinstance(factor, exp.Func | exp.Anonymous):
+        fn_name = _table_func_name(factor)
+        if fn_name not in _ALLOWED_TABLE_FUNCTIONS:
+            violations.append(
+                GuardViolation(
+                    kind="unauthorized_table",
+                    message=f"Table function `{fn_name}` is not permitted in warehouse queries.",
+                    repair_hint="Use only the tables listed under [TABLES].",
+                )
+            )
+
+
+def _table_func_name(func: exp.Expression) -> str:
+    if isinstance(func, exp.Anonymous):
+        return str(func.name or "unknown").lower()
+    if isinstance(func, exp.Func):
+        return str(func.sql_name() or type(func).__name__).lower()
+    return type(func).__name__.lower()
 
 
 def _check_projections(
@@ -436,68 +496,307 @@ def _check_direct_column_projection(
     col_select_ok: dict[str, bool],
     violations: list[GuardViolation],
 ) -> None:
-    """Block a restricted/hashed column projected directly.
+    """Block a restricted/hashed column projected directly or wrapped in
+    non-aggregate expressions (COALESCE, UPPER, CAST, concatenation, CASE).
 
-    Keyed by BARE column name (cross-table collisions accepted — the
-    Rust guard does the same). Functions (aggregates), binary
-    expressions, and anything nested deeper pass untouched.
+    References enclosed inside an aggregate function (COUNT, SUM, AVG, ...)
+    are permitted; inner subqueries are checked separately when their Select
+    nodes are walked.
     """
-    if isinstance(expr, exp.Column):
-        if isinstance(expr.this, exp.Star):
+    seen: set[str] = set()
+
+    def _walk(node: exp.Expression | None) -> None:
+        if node is None or isinstance(node, exp.AggFunc | exp.Subquery | exp.Select):
             return
-        name = expr.name.lower()
-        if col_select_ok.get(name) is False:
-            if expr.table:
-                repair_hint = f"Aggregate `{name}` instead of selecting it directly."
-            else:
-                repair_hint = (
-                    f"Aggregate `{name}` (e.g., COUNT(DISTINCT {name})) "
-                    "instead of selecting it directly."
+        if isinstance(node, exp.Column):
+            if isinstance(node.this, exp.Star):
+                return
+            name = node.name.lower()
+            if col_select_ok.get(name) is False and name not in seen:
+                seen.add(name)
+                if node.table:
+                    repair_hint = f"Aggregate `{name}` instead of selecting it directly."
+                else:
+                    repair_hint = (
+                        f"Aggregate `{name}` (e.g., COUNT(DISTINCT {name})) "
+                        "instead of selecting it directly."
+                    )
+                violations.append(
+                    GuardViolation(
+                        kind="restricted_column_projection",
+                        message=(
+                            f"Direct projection of restricted/hashed column `{name}` is blocked."
+                        ),
+                        repair_hint=repair_hint,
+                    )
                 )
-            violations.append(
-                GuardViolation(
-                    kind="restricted_column_projection",
-                    message=(
-                        f"Direct projection of restricted/hashed column " f"`{name}` is blocked."
-                    ),
-                    repair_hint=repair_hint,
-                )
-            )
-    elif isinstance(expr, exp.Paren):
-        _check_direct_column_projection(expr.this, col_select_ok, violations)
+            return
+        for child in node.iter_expressions():
+            _walk(child)
+
+    _walk(expr)
 
 
 def _check_required_filters(
     sql: str,
+    active_selects: list[exp.Select],
     concepts: list[dict],
     violations: list[GuardViolation],
 ) -> None:
-    """Every scoped concept's required_filters must appear in the SQL.
+    """Every scoped concept's required_filters must appear as a conjunctive
+    predicate in an active Select's WHERE/JOIN ON clause (SEC-4).
 
-    Rust parity on the containment itself: lowercase, whitespace-
-    collapsed string containment over the raw query text (the AST is
-    not consulted — comments count). The scoping to concepts whose
-    required_tables intersect the query's referenced tables is the
-    documented C1 divergence.
+    SQL comments are never eligible; OR-disjunctions cannot satisfy a required
+    filter; AST normalization accepts whitespace/quoting/commutative variants
+    (e.g. `days_enrolled>=31`, `31 <= days_enrolled`, `"days_enrolled" > 30`).
     """
-    normalized_sql = _normalize_whitespace(sql)
+    conjunctive_preds: list[exp.Expression] = []
+    for select in active_selects:
+        where = select.args.get("where")
+        if isinstance(where, exp.Where) and where.this is not None:
+            conjunctive_preds.extend(_flatten_conjuncts(where.this))
+        for join in select.args.get("joins") or []:
+            join_kind = str(join.args.get("kind") or "").upper()
+            join_side = str(join.args.get("side") or "").upper()
+            on_expr = join.args.get("on")
+            if (
+                on_expr is not None
+                and join_side not in ("LEFT", "RIGHT", "FULL")
+                and join_kind != "OUTER"
+            ):
+                conjunctive_preds.extend(_flatten_conjuncts(on_expr))
+
+    canonical_preds = {
+        norm for pred in conjunctive_preds if (norm := _canonical_predicate(pred)) is not None
+    }
+    stripped_sql = _normalize_whitespace(_SQL_COMMENT_RE.sub(" ", sql))
+
     for concept in concepts:
         for required_filter in concept["required_filters"]:
-            if _normalize_whitespace(required_filter) not in normalized_sql:
+            if not _required_filter_satisfied(required_filter, canonical_preds, stripped_sql):
                 violations.append(
                     GuardViolation(
                         kind="missing_required_filter",
                         message=(
-                            f"Metric `{concept['label']}` requires filter " f"`{required_filter}`."
+                            f"Metric `{concept['label']}` requires filter `{required_filter}`."
                         ),
                         repair_hint=f"Include `{required_filter}` in the WHERE clause.",
                     )
                 )
 
 
+def _flatten_conjuncts(expr: exp.Expression | None) -> list[exp.Expression]:
+    """Flatten top-level AND/Paren chains only; never descend into OR/NOT."""
+    if expr is None:
+        return []
+    if isinstance(expr, exp.Paren):
+        return _flatten_conjuncts(expr.this)
+    if isinstance(expr, exp.And):
+        return _flatten_conjuncts(expr.this) + _flatten_conjuncts(expr.expression)
+    return [expr]
+
+
+_FLIP_OP = {
+    ">=": "<=",
+    "<=": ">=",
+    ">": "<",
+    "<": ">",
+    "=": "=",
+    "!=": "!=",
+}
+
+
+def _canonical_predicate(expr: exp.Expression | None) -> tuple[str, str, str] | None:
+    """Normalize a simple column-vs-literal comparison to (col, op, value)."""
+    if expr is None:
+        return None
+    while isinstance(expr, exp.Paren):
+        expr = expr.this
+
+    op_map: dict[type[exp.Expression], str] = {
+        exp.GTE: ">=",
+        exp.GT: ">",
+        exp.LTE: "<=",
+        exp.LT: "<",
+        exp.EQ: "=",
+        exp.NEQ: "!=",
+    }
+    op = op_map.get(type(expr))
+    if op is None:
+        return None
+
+    left = expr.this
+    right = expr.expression
+    if isinstance(left, exp.Column) and isinstance(right, exp.Literal | exp.Boolean):
+        col = left.name.lower()
+        val = _canonical_literal(right)
+    elif isinstance(right, exp.Column) and isinstance(left, exp.Literal | exp.Boolean):
+        col = right.name.lower()
+        op = _FLIP_OP[op]
+        val = _canonical_literal(left)
+    else:
+        return None
+
+    if val is None:
+        return None
+    # Normalize strict integer bounds (`col > 30` <-> `col >= 31`, `col < 10` <-> `col <= 9`).
+    if op == ">" and _is_int_str(val):
+        op, val = ">=", str(int(val) + 1)
+    elif op == "<" and _is_int_str(val):
+        op, val = "<=", str(int(val) - 1)
+    return (col, op, val)
+
+
+def _canonical_literal(node: exp.Expression) -> str | None:
+    if isinstance(node, exp.Boolean):
+        return "true" if node.this else "false"
+    if isinstance(node, exp.Literal):
+        if node.is_number:
+            try:
+                num = float(str(node.this))
+                if num.is_integer():
+                    return str(int(num))
+                return str(num)
+            except ValueError:
+                return None
+        return f"'{str(node.this).lower()}'"
+    return None
+
+
+def _is_int_str(text: str) -> bool:
+    return text.lstrip("-").isdigit()
+
+
+def _required_filter_satisfied(
+    required_filter: str,
+    canonical_preds: set[tuple[str, str, str]],
+    stripped_sql: str,
+) -> bool:
+    try:
+        parsed = sqlglot.parse_one(required_filter, dialect="duckdb")
+    except (ParseError, TokenError):
+        parsed = None
+    target = _canonical_predicate(parsed) if parsed is not None else None
+    if target is not None:
+        if target in canonical_preds:
+            return True
+        # Also allow boolean/integer equivalence for flag filters (`flag = 1` <-> `flag = true`).
+        col, op, val = target
+        if op == "=" and val in ("1", "true"):
+            return (col, "=", "1") in canonical_preds or (col, "=", "true") in canonical_preds
+        if op == "=" and val in ("0", "false"):
+            return (col, "=", "0") in canonical_preds or (col, "=", "false") in canonical_preds
+        return False
+    # Complex filter fallback (e.g., IN (...) or IS NOT NULL): comment-stripped match.
+    return _normalize_whitespace(required_filter) in stripped_sql
+
+
 def _normalize_whitespace(text: str) -> str:
     """Lowercase and collapse all whitespace runs to single spaces."""
     return " ".join(text.lower().split())
+
+
+def _reachable_ctes(
+    outer_selects: list[exp.Select],
+    cte_map: dict[str, exp.CTE],
+) -> set[str]:
+    """Return CTE names transitively referenced by the outer query body."""
+    reachable: set[str] = set()
+    frontier: list[exp.Expression] = list(outer_selects)
+    while frontier:
+        node = frontier.pop()
+        for table in node.find_all(exp.Table):
+            if not isinstance(table.this, exp.Identifier):
+                continue
+            if table.catalog or table.db:
+                continue
+            name = table.name.lower()
+            if name in cte_map and name not in reachable:
+                reachable.add(name)
+                if cte_map[name].this is not None:
+                    frontier.append(cte_map[name].this)
+    return reachable
+
+
+def _statement_enforces_k_min(
+    outer_selects: list[exp.Select],
+    cte_map: dict[str, exp.CTE],
+    scoped_concepts: list[dict],
+    known_tables: set[str],
+    k_min: int,
+) -> bool:
+    """Every outer query branch touching a k-suppressed concept must enforce
+    k >= k_min (either directly in its own HAVING, or by reading exclusively
+    from referenced CTE(s) that enforce k >= k_min). Unused decoy CTEs and
+    partially-guarded UNIONs fail."""
+    k_tables = _concept_tables([c for c in scoped_concepts if c["requires_k_suppression"]])
+    cte_names = set(cte_map.keys())
+    checked_any = False
+
+    def _cte_enforces_k(cname: str, visiting: set[str]) -> bool:
+        if cname in visiting or cname not in cte_map:
+            return False
+        cte_selects: list[exp.Select] = []
+        _collect_selects(cte_map[cname].this, cte_selects)
+        if not cte_selects:
+            return False
+        next_visiting = visiting | {cname}
+        return all(_branch_enforces_k(s, next_visiting) for s in cte_selects)
+
+    def _branch_enforces_k(select: exp.Select, visiting: set[str]) -> bool:
+        if _having_enforces_k_min(select, k_min):
+            return True
+        direct_tables = _direct_from_join_names(select)
+        if not direct_tables:
+            return False
+        # Only inherit k-suppression if every FROM/JOIN source is a referenced
+        # CTE that enforces k_min (or a non-k-suppressed dimension table) AND
+        # at least one referenced CTE enforces k_min.
+        used_k_cte = False
+        for tname, is_qualified in direct_tables:
+            if not is_qualified and tname in cte_map:
+                if _cte_enforces_k(tname, visiting):
+                    used_k_cte = True
+                else:
+                    return False
+            else:
+                resolved = {tname}
+                if not is_qualified:
+                    resolved.update(t for t in known_tables if t.rsplit(".", 1)[-1] == tname)
+                if resolved & k_tables:
+                    return False
+        return used_k_cte
+
+    for branch in outer_selects:
+        branch_refs = _collect_referenced_tables(branch, known_tables, cte_names)
+        for cname in _reachable_ctes([branch], cte_map):
+            if cte_map[cname].this is not None:
+                branch_refs.update(
+                    _collect_referenced_tables(cte_map[cname].this, known_tables, cte_names)
+                )
+        if not (branch_refs & k_tables):
+            continue
+        checked_any = True
+        if not _branch_enforces_k(branch, set()):
+            return False
+    return checked_any
+
+
+def _direct_from_join_names(select: exp.Select) -> list[tuple[str, bool]]:
+    """Direct FROM/JOIN table or CTE names on one Select (not inner subqueries)."""
+    names: list[tuple[str, bool]] = []
+    factors: list[exp.Expression | None] = []
+    from_clause = select.args.get("from_")
+    if isinstance(from_clause, exp.From):
+        factors.append(from_clause.this)
+    for join in select.args.get("joins") or []:
+        factors.append(join.this)
+    for factor in factors:
+        if isinstance(factor, exp.Table) and isinstance(factor.this, exp.Identifier):
+            parts = [p for p in (factor.catalog, factor.db, factor.name) if p]
+            if parts:
+                names.append((".".join(p.lower() for p in parts), len(parts) > 1))
+    return names
 
 
 def _having_enforces_k_min(select: exp.Select, k_min: int) -> bool:
@@ -507,14 +806,20 @@ def _having_enforces_k_min(select: exp.Select, k_min: int) -> bool:
 
 
 def _expr_enforces_k_min(expr: exp.Expression | None, k_min: int) -> bool:
-    """Rust expr_enforces_k_min parity: GtEq COUNT >= k or Gt COUNT > k-1,
-    OR-composed through nested ANDs / parens."""
+    """COUNT >= k, COUNT > k-1, k <= COUNT, or k-1 < COUNT, composed through
+    nested ANDs / parens."""
     if isinstance(expr, exp.GTE):
         threshold = _literal_u64(expr.expression)
         return _is_count_fn(expr.this) and threshold is not None and threshold >= k_min
     if isinstance(expr, exp.GT):
         threshold = _literal_u64(expr.expression)
         return _is_count_fn(expr.this) and threshold is not None and threshold + 1 >= k_min
+    if isinstance(expr, exp.LTE):
+        threshold = _literal_u64(expr.this)
+        return _is_count_fn(expr.expression) and threshold is not None and threshold >= k_min
+    if isinstance(expr, exp.LT):
+        threshold = _literal_u64(expr.this)
+        return _is_count_fn(expr.expression) and threshold is not None and threshold + 1 >= k_min
     if isinstance(expr, exp.And):
         return _expr_enforces_k_min(expr.this, k_min) or _expr_enforces_k_min(
             expr.expression, k_min
@@ -628,22 +933,30 @@ def validate_result_rows(
         if non_null.empty:
             continue
 
-        if needs_k and dtype_kind in "iu" and _is_cohort_count_col(name):
-            min_val = int(non_null.min())
-            if 0 < min_val < ctx.k_anonymity_min:
-                violations.append(
-                    GuardViolation(
-                        kind="k_anonymity_breach",
-                        message=(
-                            f"Column `{col_name}` contains a cohort of size {min_val} "
-                            f"(minimum is {ctx.k_anonymity_min})."
-                        ),
-                        repair_hint=(
-                            "Filter out cohorts with fewer than "
-                            f"{ctx.k_anonymity_min} students before returning rows."
-                        ),
+        if needs_k and _is_cohort_count_col(name) and dtype_kind in "iuf":
+            positive_counts: list[int] = []
+            if dtype_kind in "iu":
+                positive_counts = [int(v) for v in non_null if int(v) > 0]
+            else:
+                finite_floats = [float(v) for v in non_null if math.isfinite(float(v))]
+                if finite_floats and all(v.is_integer() for v in finite_floats):
+                    positive_counts = [int(v) for v in finite_floats if int(v) > 0]
+            if positive_counts:
+                min_val = min(positive_counts)
+                if 0 < min_val < ctx.k_anonymity_min:
+                    violations.append(
+                        GuardViolation(
+                            kind="k_anonymity_breach",
+                            message=(
+                                f"Column `{col_name}` contains a cohort of size {min_val} "
+                                f"(minimum is {ctx.k_anonymity_min})."
+                            ),
+                            repair_hint=(
+                                "Filter out cohorts with fewer than "
+                                f"{ctx.k_anonymity_min} students before returning rows."
+                            ),
+                        )
                     )
-                )
 
         if rate_bound is not None and dtype_kind == "f" and _is_rate_col(name):
             upper, nominal_range = rate_bound
@@ -753,9 +1066,32 @@ def _feedback_line(kind: str, message: str, repair_hint: str) -> str:
     return f"- [{kind}] {message} Fix: {repair_hint}"
 
 
+_NON_COUNT_COL_TOKENS = (
+    "rate",
+    "pct",
+    "percent",
+    "ratio",
+    "avg",
+    "mean",
+    "score",
+    "gpa",
+    "year",
+    "grade",
+    "days",
+    "id",
+)
+
+
 def _is_cohort_count_col(name: str) -> bool:
-    """Rust is_cohort_count_col parity (name already lowercased)."""
-    return "count" in name or "student_n" in name or "cohort" in name or name == "n"
+    """Detect cohort-size columns (name already lowercased) while excluding
+    rates, scores, averages, years, and identifiers."""
+    if name == "n":
+        return True
+    if any(tok in name for tok in ("count", "student_n", "cohort", "headcount")):
+        return True
+    if any(excl in name for excl in _NON_COUNT_COL_TOKENS):
+        return False
+    return any(tok in name for tok in ("cnt", "students", "enrollment", "denom", "size"))
 
 
 def _is_rate_col(name: str) -> bool:

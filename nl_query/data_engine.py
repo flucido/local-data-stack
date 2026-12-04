@@ -164,6 +164,19 @@ FORBIDDEN_TOKENS = [
     "attach",
     "detach",
     "pragma",
+    "copy",
+    "export",
+    "import",
+    "call",
+    "set",
+    "reset",
+    "load",
+    "install",
+    "use",
+    "execute",
+    "prepare",
+    "checkpoint",
+    "vacuum",
 ]
 
 # Table-valued file readers / external-access functions. These bypass the
@@ -203,6 +216,41 @@ FORBIDDEN_FUNCTIONS = [
 _FORBIDDEN_FUNCTION_RE = re.compile(
     r"\b(" + "|".join(re.escape(f) for f in FORBIDDEN_FUNCTIONS) + r")\s*\(",
     re.IGNORECASE,
+)
+
+# Catalog-introspection, dynamic-SQL, and external-connector functions that
+# bypass schema/table allowlists even when enable_external_access = false
+# (SEC-1). Checked statically AND enforced on DuckDB's parsed AST below.
+_FORBIDDEN_CATALOG_FUNCTION_RE = re.compile(
+    r"\b(query|query_table|getenv|current_setting|set_config|"
+    r"duckdb_\w+|pragma_\w+|sqlite_\w+|postgres_\w+|mysql_\w+|http_get)\s*\(",
+    re.IGNORECASE,
+)
+
+# Only pure in-memory scalar/array expansion table functions are permitted in
+# FROM/JOIN positions. Every other TABLE_FUNCTION node (query, query_table,
+# duckdb_tables, read_parquet, glob, range, ...) is rejected fail-closed.
+_ALLOWED_TABLE_FUNCTIONS = frozenset({"unnest"})
+
+_FORBIDDEN_EXPR_FUNCTIONS = frozenset(
+    {
+        "query",
+        "query_table",
+        "getenv",
+        "current_setting",
+        "set_config",
+        "glob",
+        "columns",
+        "http_get",
+    }
+)
+_FORBIDDEN_EXPR_FUNCTION_PREFIXES = (
+    "duckdb_",
+    "pragma_",
+    "read_",
+    "sqlite_",
+    "postgres_",
+    "mysql_",
 )
 
 # Wildcard projections: `SELECT *`, `SELECT ALL *`, `SELECT DISTINCT *`, or `alias.*`.
@@ -261,6 +309,24 @@ def _validate_ast_node(node: object, allowed_schemas: set[str], cte_scope: set[s
                 _validate_ast_node(entry.get("value"), allowed_schemas, local_ctes)
 
     node_type = node.get("type")
+    if node_type in ("TABLE_FUNCTION", "TABLE_FUNCTION_REF"):
+        fn_obj = node.get("function") if isinstance(node.get("function"), dict) else {}
+        fn_name = str(fn_obj.get("function_name") or "").strip().lower()
+        if fn_name not in _ALLOWED_TABLE_FUNCTIONS:
+            raise ValueError(
+                f"Table-valued function '{fn_name or 'unknown'}' is not allowed in "
+                "read-only warehouse queries."
+            )
+
+    if node_type == "FUNCTION":
+        fn_name = str(node.get("function_name") or "").strip().lower()
+        if fn_name in _FORBIDDEN_EXPR_FUNCTIONS or fn_name.startswith(
+            _FORBIDDEN_EXPR_FUNCTION_PREFIXES
+        ):
+            raise ValueError(
+                f"Forbidden function '{fn_name}' is not allowed in read-only warehouse queries."
+            )
+
     if node_type == "BASE_TABLE":
         catalog = str(node.get("catalog_name") or "").strip().lower()
         schema = str(node.get("schema_name") or "").strip().lower()
@@ -517,55 +583,45 @@ def validate_sql(sql: str, conn: duckdb.DuckDBPyConnection | None = None) -> Non
     if not sql:
         raise ValueError("Empty SQL query — nothing to execute.")
 
-    # Forbidden tokens FIRST (DROP/INSERT don't contain SELECT but are worse).
-    sql_lower = sql.lower()
-    for token in FORBIDDEN_TOKENS:
-        if re.search(rf"\b{token}\b", sql_lower):
-            raise ValueError(
-                f"Forbidden operation detected: '{token}'. Only SELECT queries are allowed."
-            )
-
-    if "SELECT" not in sql.upper():
-        raise ValueError("Only SELECT queries are allowed. No SELECT found.")
-
-    # Block table-valued file readers (read_parquet, read_csv, read_text, ...).
-    # These would let a query escape the warehouse catalog and read arbitrary
-    # files (including raw PII Parquet) from disk.
-    fn_match = _FORBIDDEN_FUNCTION_RE.search(sql)
-    if fn_match:
-        raise ValueError(
-            f"Forbidden file-reading function detected: '{fn_match.group(1).lower()}'. "
-            "Only queries against warehouse tables are allowed."
-        )
-
-    # Block wildcard SELECT * / alias.* against PII-bearing protected tables.
-    if _WILDCARD_SELECT_RE.search(sql):
-        for name in PROTECTED_TABLE_NAMES:
-            if re.search(rf"\b{re.escape(name)}\b", sql_lower):
-                raise ValueError(
-                    f"Wildcard SELECT * against protected table '{name}' is not allowed. "
-                    "Select only the specific non-PII columns you need."
-                )
-
-    for blocked in BLOCKED_SCHEMAS:
-        if re.search(rf"\b{re.escape(blocked)}\.", sql_lower):
-            raise ValueError(
-                f"Reference to blocked schema detected: '{blocked}'. "
-                "Only queries against exposed schemas are allowed."
-            )
-    for pat in _BLOCKED_SCHEMA_PATTERNS:
-        if pat.search(sql_lower):
-            raise ValueError(
-                "Reference to a blocked schema pattern detected. "
-                "Only queries against exposed schemas are allowed."
-            )
-
+    # Strip string literals and comments FIRST so keywords inside string values
+    # (e.g., WHERE status = 'Updated') do not false-positive while DDL/DML and
+    # catalog-escape tokens in SQL code are always caught.
     no_strings = _SINGLE_QUOTED_LITERAL_RE.sub("''", sql)
     no_comments = _SQL_COMMENT_RE.sub(" ", no_strings)
     normalized_lower = _DOUBLE_QUOTED_IDENT_RE.sub(
         lambda m: m.group(1).replace('""', '"'), no_comments
     ).lower()
 
+    # Forbidden tokens FIRST (DROP/INSERT/COPY don't need SELECT to be dangerous).
+    for token in FORBIDDEN_TOKENS:
+        if re.search(rf"\b{token}\b", normalized_lower):
+            raise ValueError(
+                f"Forbidden operation detected: '{token}'. Only SELECT queries are allowed."
+            )
+
+    if "select" not in normalized_lower:
+        raise ValueError("Only SELECT queries are allowed. No SELECT found.")
+
+    # Block table-valued file readers (read_parquet, read_csv, read_text, ...).
+    # These would let a query escape the warehouse catalog and read arbitrary
+    # files (including raw PII Parquet) from disk.
+    fn_match = _FORBIDDEN_FUNCTION_RE.search(normalized_lower)
+    if fn_match:
+        raise ValueError(
+            f"Forbidden file-reading function detected: '{fn_match.group(1).lower()}'. "
+            "Only queries against warehouse tables are allowed."
+        )
+
+    # Block catalog-introspection and dynamic-SQL table functions (SEC-1:
+    # query_table, query, duckdb_tables, duckdb_columns, pragma_*, getenv, ...).
+    cat_fn_match = _FORBIDDEN_CATALOG_FUNCTION_RE.search(normalized_lower)
+    if cat_fn_match:
+        raise ValueError(
+            f"Forbidden function detected: '{cat_fn_match.group(1).lower()}'. "
+            "Only queries against exposed warehouse tables are allowed."
+        )
+
+    # Block wildcard SELECT * / alias.* against PII-bearing protected tables.
     if _WILDCARD_SELECT_RE.search(normalized_lower):
         for name in PROTECTED_TABLE_NAMES:
             if re.search(rf"\b{re.escape(name)}\b", normalized_lower):
@@ -574,13 +630,33 @@ def validate_sql(sql: str, conn: duckdb.DuckDBPyConnection | None = None) -> Non
                     "Select only the specific non-PII columns you need."
                 )
 
+    for blocked in BLOCKED_SCHEMAS:
+        if re.search(rf"\b{re.escape(blocked)}\.", normalized_lower):
+            raise ValueError(
+                f"Reference to blocked schema detected: '{blocked}'. "
+                "Only queries against exposed schemas are allowed."
+            )
+    for pat in _BLOCKED_SCHEMA_PATTERNS:
+        if pat.search(normalized_lower):
+            raise ValueError(
+                "Reference to a blocked schema pattern detected. "
+                "Only queries against exposed schemas are allowed."
+            )
+
     allowed = {s.lower() for s in get_exposed_schemas()}
     ast = _serialize_sql_ast(sql, conn=conn)
     if ast is not None and not ast.get("error", False):
         stmts = ast.get("statements") or []
         if len(stmts) != 1:
             raise ValueError("Only a single SELECT statement is allowed.")
-        _validate_ast_node(stmts[0].get("node"), allowed, {"_safe", "_base", "_desc"})
+        stmt_node = stmts[0].get("node")
+        if not isinstance(stmt_node, dict) or stmt_node.get("type") not in (
+            "SELECT_NODE",
+            "SET_OPERATION_NODE",
+            "CTE_NODE",
+        ):
+            raise ValueError("Only a single read-only SELECT statement is allowed.")
+        _validate_ast_node(stmt_node, allowed, {"_safe", "_base", "_desc"})
     else:
         for qualifier in re.findall(
             r"\b(?:from|join)\s+([a-z_][a-z0-9_]*)\s*\.\s*[a-z_][a-z0-9_]*",

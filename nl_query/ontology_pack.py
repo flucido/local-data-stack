@@ -69,7 +69,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -116,8 +118,13 @@ FTS_STOPWORDS: frozenset[str] = frozenset(
 )
 
 # A concept qualifies only with this many distinct question-token hits
-# against its FTS text (porter-stemmed on both sides).
+# against its FTS text (porter-stemmed on both sides), OR a single hit on
+# a distinctive K-12 accountability acronym below.
 MIN_TOKEN_OVERLAPS = 2
+
+DISTINCTIVE_ACRONYM_TOKENS: frozenset[str] = frozenset(
+    {"elpi", "elpac", "ela", "dfs", "caaspp", "sbac", "frpm", "oss"}
+)
 
 # Anchors rendered inline per column (the compiler caps at the same value).
 MAX_ANCHORS_PER_COL = 8
@@ -177,9 +184,13 @@ def _content_tokens(user_query: str) -> list[str]:
             current = []
     if current:
         tokens.append("".join(current))
-    return [
-        token.lower() for token in tokens if len(token) >= 2 and token.lower() not in FTS_STOPWORDS
-    ]
+    return list(
+        dict.fromkeys(
+            token.lower()
+            for token in tokens
+            if len(token) >= 2 and token.lower() not in FTS_STOPWORDS
+        )
+    )
 
 
 def build_fts5_or_query(user_query: str) -> str | None:
@@ -277,6 +288,208 @@ def _format_hop1_block(
     return "\n".join(out)
 
 
+# ── JSON → SQLite FTS5 materialization (ML-1) ───────────────────────────
+
+_BUNDLE_DDL = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE concepts (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    label TEXT NOT NULL,
+    sql_expr TEXT NOT NULL,
+    required_tables_json TEXT NOT NULL,
+    required_filters_json TEXT NOT NULL,
+    unit TEXT,
+    requires_k_suppression INTEGER NOT NULL DEFAULT 1,
+    genui_archetypes_json TEXT NOT NULL,
+    token_est INTEGER NOT NULL
+);
+CREATE VIRTUAL TABLE concepts_fts USING fts5(
+    concept_id UNINDEXED,
+    label,
+    synonyms,
+    tokenize = 'porter unicode61'
+);
+CREATE TABLE columns (
+    table_name TEXT NOT NULL,
+    table_alias TEXT NOT NULL,
+    col_name TEXT NOT NULL,
+    col_type TEXT NOT NULL,
+    role TEXT NOT NULL,
+    pii TEXT NOT NULL,
+    select_ok INTEGER NOT NULL,
+    anchors_json TEXT,
+    token_est INTEGER NOT NULL,
+    PRIMARY KEY (table_name, col_name)
+);
+CREATE TABLE joins (
+    left_table TEXT NOT NULL,
+    right_table TEXT NOT NULL,
+    join_sql TEXT NOT NULL,
+    cardinality TEXT NOT NULL,
+    token_est INTEGER NOT NULL,
+    PRIMARY KEY (left_table, right_table)
+);
+"""
+
+
+def _write_sqlite_from_bundle_dict(bundle: dict[str, Any], db_path: Path) -> Path:
+    """Materialize a compiled ontology_bundle.json dict into a SQLite FTS5 DB.
+
+    Writes atomically via sibling temp file + os.replace; falls back to a
+    temp-dir cache keyed by source_sha256 if db_path.parent is read-only.
+    """
+    target = db_path
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(f".db.{os.getpid()}.tmp")
+        tmp_path.touch()
+        tmp_path.unlink()
+    except OSError:
+        sha = str(bundle.get("source_sha256") or "nosha")[:16]
+        cache_dir = Path(tempfile.gettempdir()) / "lfed_ontology_bundles"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        target = cache_dir / f"{db_path.stem}_{sha}.db"
+        tmp_path = target.with_suffix(f".db.{os.getpid()}.tmp")
+
+    if tmp_path.exists():
+        tmp_path.unlink()
+    conn = sqlite3.connect(tmp_path)
+    try:
+        conn.executescript(_BUNDLE_DDL)
+        meta_rows = [
+            ("bundle_version", str(bundle.get("bundle_version") or "unknown")),
+            ("source_sha256", str(bundle.get("source_sha256") or "")),
+            ("compiled_at_utc", str(bundle.get("compiled_at_utc") or "")),
+            (
+                "k_anonymity_min",
+                str((bundle.get("global_rules") or {}).get("k_anonymity_min", 5)),
+            ),
+            (
+                "blocked_schemas_json",
+                json.dumps((bundle.get("global_rules") or {}).get("blocked_schemas") or []),
+            ),
+        ]
+        conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", meta_rows)
+
+        for c in bundle.get("concepts") or []:
+            conn.execute(
+                """
+                INSERT INTO concepts (
+                    id, kind, label, sql_expr, required_tables_json,
+                    required_filters_json, unit, requires_k_suppression,
+                    genui_archetypes_json, token_est
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    c["id"],
+                    c.get("kind", "metric"),
+                    c["label"],
+                    c["sql_expr"],
+                    json.dumps(c.get("required_tables") or []),
+                    json.dumps(c.get("required_filters") or []),
+                    c.get("unit") or "count",
+                    1 if c.get("requires_k_suppression", True) else 0,
+                    json.dumps(c.get("genui_archetypes") or []),
+                    int(c.get("token_est", 1)),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO concepts_fts (concept_id, label, synonyms) VALUES (?, ?, ?)",
+                (c["id"], c["label"], " ".join(c.get("synonyms") or [])),
+            )
+
+        for table_name, tmeta in (bundle.get("tables") or {}).items():
+            alias = tmeta.get("alias") or table_name.rsplit(".", 1)[-1]
+            for col in tmeta.get("columns") or []:
+                conn.execute(
+                    """
+                    INSERT INTO columns (
+                        table_name, table_alias, col_name, col_type, role, pii,
+                        select_ok, anchors_json, token_est
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        table_name,
+                        alias,
+                        col["name"],
+                        col.get("type", "VARCHAR"),
+                        col.get("role", "dim"),
+                        col.get("pii", "none"),
+                        1 if col.get("select_ok", True) else 0,
+                        json.dumps(col.get("anchors") or []),
+                        int(col.get("token_est", 1)),
+                    ),
+                )
+
+        for j in bundle.get("joins") or []:
+            conn.execute(
+                """
+                INSERT INTO joins (left_table, right_table, join_sql, cardinality, token_est)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    j["left"],
+                    j["right"],
+                    j["sql"],
+                    j.get("cardinality", "many_to_one"),
+                    int(j.get("token_est", 1)),
+                ),
+            )
+
+        conn.execute("INSERT INTO concepts_fts(concepts_fts) VALUES('optimize')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    os.replace(tmp_path, target)
+    return target
+
+
+def ensure_sqlite_bundle(bundle_path: str | Path) -> Path:
+    """Resolve or auto-materialize the SQLite FTS5 bundle from a .db or .json path.
+
+    When a caller passes ``schema/ontology_bundle.db`` (or ``.json``) and the
+    gitignored ``.db`` file is missing or stale relative to the committed
+    sibling ``.json``, deterministically builds the SQLite index in place
+    (or in tempdir if the parent directory is read-only). Raises
+    FileNotFoundError when neither the requested .db nor a sibling .json exists.
+    """
+    path = Path(bundle_path)
+    if path.suffix.lower() == ".json":
+        json_path = path
+        db_path = path.with_suffix(".db")
+    else:
+        db_path = path
+        json_path = path.with_suffix(".json")
+
+    if not json_path.exists():
+        if not db_path.exists():
+            raise FileNotFoundError(f"ontology bundle not found: {bundle_path}")
+        return db_path
+
+    bundle = json.loads(json_path.read_text(encoding="utf-8"))
+    expected_sha = str(bundle.get("source_sha256") or "")
+    expected_ts = str(bundle.get("compiled_at_utc") or "")
+
+    if db_path.exists():
+        try:
+            check = sqlite3.connect(f"file:{quote(str(db_path))}?mode=ro", uri=True)
+            try:
+                meta = dict(check.execute("SELECT key, value FROM meta").fetchall())
+            finally:
+                check.close()
+            if (
+                meta.get("source_sha256", "") == expected_sha
+                and meta.get("compiled_at_utc", "") == expected_ts
+            ):
+                return db_path
+        except sqlite3.DatabaseError:
+            pass
+
+    return _write_sqlite_from_bundle_dict(bundle, db_path)
+
+
 # ── The packer ──────────────────────────────────────────────────────────
 
 
@@ -285,7 +498,9 @@ class OntologyPack:
 
     The school dim is resolved from the bundle's tables at open time
     (see resolve_school_dim), so a school mention activates the dim the
-    bundle actually curates.
+    bundle actually curates. If a gitignored ``.db`` path is missing or stale
+    next to its committed ``.json`` sibling, ``OntologyPack`` deterministically
+    materializes the SQLite FTS5 index automatically (ML-1).
     """
 
     _CONCEPTS_SQL = """
@@ -296,7 +511,6 @@ class OntologyPack:
         JOIN concepts c ON c.id = f.concept_id
         WHERE concepts_fts MATCH ?
         ORDER BY bm25(concepts_fts)
-        LIMIT 10
     """
     _JOINS_SQL = "SELECT left_table, right_table, join_sql, cardinality, token_est FROM joins"
     _COLUMNS_SQL = (
@@ -308,19 +522,23 @@ class OntologyPack:
     _TOKEN_SQL = "SELECT concept_id FROM concepts_fts WHERE concepts_fts MATCH ?"
 
     def __init__(self, db_path: str) -> None:
-        """Open the compiled bundle read-only.
+        """Open the compiled bundle read-only (auto-materializing from sibling
+        .json when .db is missing or stale).
 
-        Raises FileNotFoundError when db_path is missing, and surfaces
-        sqlite3.DatabaseError (read-only open, nothing modified) when the
-        file exists but is not a valid SQLite bundle.
+        Raises FileNotFoundError when neither db_path nor its sibling .json
+        exists, and surfaces sqlite3.DatabaseError when the file exists but
+        is not a valid SQLite bundle.
         """
-        path = Path(db_path)
-        if not path.exists():
-            raise FileNotFoundError(f"ontology bundle not found: {db_path}")
+        resolved_path = ensure_sqlite_bundle(db_path)
 
-        conn = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True)
+        conn = sqlite3.connect(
+            f"file:{quote(str(resolved_path))}?mode=ro",
+            uri=True,
+            check_same_thread=False,
+        )
         try:
             self._bundle_version = self._read_meta(conn, "bundle_version", "unknown")
+            self._source_sha256 = self._read_meta(conn, "source_sha256", "")
             k_raw = self._read_meta(conn, "k_anonymity_min", "5")
             try:
                 self._k_anonymity_min = int(k_raw)
@@ -334,6 +552,23 @@ class OntologyPack:
             conn.close()
             raise
         self._conn = conn
+        self._db_path = resolved_path
+
+    def close(self) -> None:
+        """Close the underlying read-only SQLite connection."""
+        if getattr(self, "_conn", None) is not None:
+            self._conn.close()
+            self._conn = None
+
+    def __enter__(self) -> OntologyPack:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    @property
+    def source_sha256(self) -> str:
+        return self._source_sha256
 
     @staticmethod
     def _read_meta(conn: sqlite3.Connection, key: str, default: str) -> str:
@@ -464,11 +699,16 @@ class OntologyPack:
             return [], 0
 
         overlap_counts: dict[str, int] = {}
+        acronym_hits: set[str] = set()
         for token in _content_tokens(question):
             for (concept_id,) in self._conn.execute(self._TOKEN_SQL, (f'"{token}"',)):
                 overlap_counts[concept_id] = overlap_counts.get(concept_id, 0) + 1
+                if token in DISTINCTIVE_ACRONYM_TOKENS:
+                    acronym_hits.add(concept_id)
         qualified = {
-            concept_id for concept_id, hits in overlap_counts.items() if hits >= MIN_TOKEN_OVERLAPS
+            concept_id
+            for concept_id, hits in overlap_counts.items()
+            if hits >= MIN_TOKEN_OVERLAPS or concept_id in acronym_hits
         }
         if not qualified:
             return [], 0

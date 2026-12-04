@@ -43,6 +43,9 @@ class TrainBranchConfig:
     bf16_repo: str
     gguf_repo: str
     preflight_note: str | None = None
+    # Unquantized bf16 Hub model to merge the trained LoRA adapter into at
+    # export time (ML-7), eliminating NF4 dequant->add->requant precision loss.
+    merge_base_model_id: str | None = None
 
 
 BASES: dict[str, TrainBranchConfig] = {
@@ -56,6 +59,7 @@ BASES: dict[str, TrainBranchConfig] = {
         export_tier="Q4_K_M",
         bf16_repo="KDDSTLC/lfed-qwen2.5-coder-14b-two-hop-bf16",
         gguf_repo="KDDSTLC/lfed-qwen2.5-coder-14b-two-hop-gguf",
+        merge_base_model_id="Qwen/Qwen2.5-Coder-14B-Instruct",
     ),
     # The 8B: Q8_0 fits at 8B, but the branch carries the spec's viability
     # caveat — a reasoning-only MoE whose `lfm2moe` architecture must pass

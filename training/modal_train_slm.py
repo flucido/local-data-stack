@@ -303,6 +303,8 @@ class PromptState:
     gold_sql: str | None
     guard_ctx: GuardRewardContext | None
     output_columns: list[str] | None = None
+    row_count: int = 5
+    column_types: dict[str, str] | None = None
 
 
 def _chatml_prefix(prefix_msgs: list[dict[str, Any]]) -> str:
@@ -387,12 +389,15 @@ def _guard_pack() -> Any | None:
     json_path = Path(bundle_key)
     db_path = json_path.with_suffix(".db")
     pack = None
-    if json_path.exists() and db_path.exists():
+    if json_path.exists() or db_path.exists():
         if str(PROJECT_ROOT / "nl_query") not in sys.path:
             sys.path.insert(0, str(PROJECT_ROOT / "nl_query"))
         from ontology_pack import OntologyPack
 
-        pack = OntologyPack(str(db_path))
+        # OntologyPack auto-materializes the SQLite FTS5 index from the
+        # committed ontology_bundle.json when the gitignored .db is missing
+        # (ML-1), and fails loudly if the committed bundle is corrupt.
+        pack = OntologyPack(str(db_path if db_path.exists() else json_path))
     else:
         print(
             f"  [GRPO sampler] ontology bundle not found at {json_path} — guard "
@@ -446,14 +451,23 @@ def _fresh_state(item: dict[str, Any], pack: Any | None) -> PromptState:
 
 def _hop2_state(item: dict[str, Any]) -> PromptState:
     """A post-success hop-2 prompt: the prefix ends at the successful
-    query's tool summary, and the rollout scores via
-    score_hop2_completion over the item's output_columns, as today."""
+    query's tool summary, and the rollout scores via score_hop2_completion
+    with real row_count and column_types parsed from the Hop-1 summary (ML-5)."""
+    payload = _msgs3_payload(item["messages"]) or {}
+    raw_row_count = payload.get("row_count")
+    row_count = int(raw_row_count) if isinstance(raw_row_count, int) else 5
+    col_types: dict[str, str] = {}
+    for col in payload.get("columns") or []:
+        if isinstance(col, dict) and col.get("name") and col.get("type"):
+            col_types[str(col["name"])] = str(col["type"])
     return PromptState(
         prompt_str=_chatml_prefix(item["messages"][:4]),
         state_kind=HOP2_POST_SUCCESS,
         gold_sql=None,
         guard_ctx=None,
         output_columns=list(item.get("output_columns") or []),
+        row_count=row_count,
+        column_types=col_types or None,
     )
 
 
@@ -602,6 +616,76 @@ def build_grpo_prompt_states(
     return states
 
 
+def split_train_eval_stratified(
+    raw_rows: list[dict[str, Any]],
+    eval_ratio: float = 0.05,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically shuffle and split trajectories into train / eval by
+    question group, stratified across split buckets (A/B/C/D) (ML-3).
+
+    Guarantees:
+      - No question spans train and eval (preventing A–C <-> D leakage).
+      - Eval spans every split present in ``raw_rows`` rather than slicing
+        only the tail Split D block.
+      - Both returned lists are deterministically shuffled.
+    """
+    rng = random.Random(seed)
+    by_question: dict[str, list[dict[str, Any]]] = {}
+    for row in raw_rows:
+        qkey = " ".join(_question_of(row).lower().split()) or f"__row_{len(by_question)}"
+        by_question.setdefault(qkey, []).append(row)
+
+    # Stratify question groups by their primary split label
+    by_stratum: dict[str, list[str]] = {}
+    for qkey, group in by_question.items():
+        splits = sorted({str(r.get("split") or "unknown") for r in group})
+        stratum_key = splits[0]
+        by_stratum.setdefault(stratum_key, []).append(qkey)
+
+    train_rows: list[dict[str, Any]] = []
+    eval_rows: list[dict[str, Any]] = []
+    for stratum_key in sorted(by_stratum.keys()):
+        qkeys = list(by_stratum[stratum_key])
+        rng.shuffle(qkeys)
+        n_eval = max(1, int(round(len(qkeys) * eval_ratio))) if len(qkeys) > 1 else 0
+        eval_qkeys = set(qkeys[:n_eval])
+        for qkey in qkeys:
+            if qkey in eval_qkeys:
+                eval_rows.extend(by_question[qkey])
+            else:
+                train_rows.extend(by_question[qkey])
+
+    rng.shuffle(train_rows)
+    rng.shuffle(eval_rows)
+    return train_rows, eval_rows
+
+
+def _completion_token_mask(
+    target_ids: Any,
+    eos_ids: list[int],
+    pad_id: int,
+) -> Any:
+    """Build a float mask over generated completion tokens that keeps the FIRST
+    EOS/<|im_end|> stop token in the policy gradient and masks out every token
+    after it (even when pad_token_id == eos_token_id) (ML-5)."""
+    import torch
+
+    batch, seq_len = target_ids.shape
+    mask = torch.zeros((batch, seq_len), dtype=torch.float32, device=target_ids.device)
+    stop_set = set(eos_ids)
+    for b in range(batch):
+        row = target_ids[b].tolist()
+        for t, tok in enumerate(row):
+            if tok in stop_set:
+                mask[b, t] = 1.0  # include the stop token itself
+                break
+            if tok == pad_id and pad_id not in stop_set:
+                break
+            mask[b, t] = 1.0
+    return mask
+
+
 def run_execution_guided_grpo_pass(
     model: Any,
     tokenizer: Any,
@@ -609,7 +693,8 @@ def run_execution_guided_grpo_pass(
     num_prompts: int = 96,
     group_size: int = 4,
     lr: float = 5e-6,
-    max_new_tokens: int = 220,
+    max_new_tokens: int = 384,
+    kl_beta: float = 0.04,
 ) -> dict[str, float]:
     """Run Stage 2 execution-guided GRPO alignment over the four prompt
     states `build_grpo_prompt_states` samples — fresh Hop 1 questions,
@@ -680,7 +765,12 @@ def run_execution_guided_grpo_pass(
             if "<|im_end|>" in comp_text:
                 comp_text = comp_text.split("<|im_end|>")[0]
             if state.state_kind == HOP2_POST_SUCCESS:
-                r = score_hop2_completion(comp_text, output_columns=state.output_columns or [])
+                r = score_hop2_completion(
+                    comp_text,
+                    output_columns=state.output_columns or [],
+                    row_count=state.row_count,
+                    column_types=state.column_types,
+                )
             else:
                 r = score_hop1_completion(
                     comp_text, gold_sql=state.gold_sql, conn=conn, guard_ctx=state.guard_ctx
@@ -699,20 +789,35 @@ def run_execution_guided_grpo_pass(
         # 2. Policy gradient step on rollout completions weighted by group-relative advantage
         model.train()
         optimizer.zero_grad()
-        pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id or 0
-        attn_mask = (gen_out != pad_id).long()
+        pad_id = (
+            tokenizer.pad_token_id
+            if tokenizer.pad_token_id is not None
+            else (tokenizer.eos_token_id or 0)
+        )
+        target_ids = gen_out[:, prompt_len:]
+        target_mask = _completion_token_mask(target_ids, eos_ids, pad_id)
+        prompt_mask = torch.ones((group_size, prompt_len), dtype=torch.long, device=device)
+        attn_mask = torch.cat([prompt_mask, target_mask.long()], dim=1)
+
         outputs = model(input_ids=gen_out, attention_mask=attn_mask)
         logits = outputs.logits[:, prompt_len - 1 : -1, :]
-        target_ids = gen_out[:, prompt_len:]
-        target_mask = (target_ids != pad_id).float()
 
         log_probs = torch.log_softmax(logits.float(), dim=-1)
         token_log_probs = log_probs.gather(dim=-1, index=target_ids.unsqueeze(-1)).squeeze(-1)
-        seq_log_probs = (token_log_probs * target_mask).sum(dim=-1) / target_mask.sum(dim=-1).clamp(
-            min=1.0
-        )
+        denom = target_mask.sum(dim=-1).clamp(min=1.0)
+        seq_log_probs = (token_log_probs * target_mask).sum(dim=-1) / denom
 
         pg_loss = -(advantages.detach() * seq_log_probs).mean()
+        if kl_beta > 0.0 and hasattr(model, "disable_adapter"):
+            with torch.no_grad(), model.disable_adapter():
+                ref_outputs = model(input_ids=gen_out, attention_mask=attn_mask)
+                ref_logits = ref_outputs.logits[:, prompt_len - 1 : -1, :]
+                ref_log_probs = torch.log_softmax(ref_logits.float(), dim=-1)
+                ref_token_lp = ref_log_probs.gather(dim=-1, index=target_ids.unsqueeze(-1)).squeeze(
+                    -1
+                )
+            approx_kl = ((token_log_probs - ref_token_lp) * target_mask).sum(dim=-1) / denom
+            pg_loss = pg_loss + kl_beta * approx_kl.mean()
         pg_loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
@@ -745,9 +850,10 @@ def run_execution_guided_grpo_pass(
 def train_two_hop(
     branch: str = "qwen2.5-coder-14b",
     num_epochs: float = 3.0,
-    learning_rate: float = 2e-5,
+    learning_rate: float = 1e-4,
     max_seq_length: int = 3072,
     grpo_prompts: int = 96,
+    dataset_path: str = "/vol/lfm3_two_hop_3k.jsonl",
     push_to_hf: bool = True,
 ) -> dict[str, Any]:
     """Run LoRA r64 SFT + Execution-Guided GRPO on one spike branch.
@@ -761,7 +867,7 @@ def train_two_hop(
     import torch
     from datasets import Dataset
     from huggingface_hub import HfApi, snapshot_download
-    from peft import LoraConfig, get_peft_model
+    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments
 
     if "/root/project" not in sys.path:
@@ -797,7 +903,14 @@ def train_two_hop(
         device_map="cuda:0",
     )
     model.config.use_cache = False
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    if getattr(model, "is_loaded_in_4bit", False) or getattr(model, "is_loaded_in_8bit", False):
+        model = prepare_model_for_kbit_training(
+            model,
+            use_gradient_checkpointing=True,
+            gradient_checkpointing_kwargs={"use_reentrant": False},
+        )
+    else:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     # LoRA r64 wrap (the legacy 14B lineage's regime): the branch config's
     # kwargs dict applied to peft.LoraConfig. `base_model_name_or_path` is
@@ -816,31 +929,42 @@ def train_two_hop(
         f"{trainable_params:,}/{total_params:,} trainable params (LoRA r={branch_cfg.lora_r})"
     )
 
-    # 1. Load 3,000 verified multi-turn Two-Hop trajectories
+    # 1. Load verified multi-turn Two-Hop trajectories
     volume.reload()
-    dataset_path = Path("/vol/lfm3_two_hop_3k.jsonl")
-    if not dataset_path.exists():
-        raise FileNotFoundError(f"Expected training dataset at {dataset_path}")
+    resolved_dataset_path = Path(dataset_path)
+    if not resolved_dataset_path.exists():
+        raise FileNotFoundError(f"Expected training dataset at {resolved_dataset_path}")
 
     raw_rows: list[dict[str, Any]] = []
-    with dataset_path.open("r", encoding="utf-8") as f:
+    with resolved_dataset_path.open("r", encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 raw_rows.append(json.loads(line))
 
-    print(f"📚 Tokenizing {len(raw_rows)} trajectories with completion-only loss masking...")
-    tokenized_samples: list[dict[str, list[int]]] = []
-    for row in raw_rows:
-        tok = tokenize_trajectory_with_loss_mask(
-            row["messages"], tokenizer=tokenizer, max_length=max_seq_length
-        )
-        if tok is not None:
-            tokenized_samples.append(tok)
+    # Question-grouped stratified 95/5 split across A/B/C/D (ML-3) so eval_ds
+    # spans every split, no question leaks across train/eval, and GRPO trains
+    # strictly on train_rows.
+    train_rows, eval_rows = split_train_eval_stratified(raw_rows, eval_ratio=0.05, seed=42)
 
-    # Split 95% train / 5% eval
-    split_idx = int(len(tokenized_samples) * 0.95)
-    train_ds = Dataset.from_list(tokenized_samples[:split_idx])
-    eval_ds = Dataset.from_list(tokenized_samples[split_idx:])
+    print(
+        f"📚 Tokenizing {len(train_rows)} train / {len(eval_rows)} eval trajectories "
+        "with completion-only loss masking..."
+    )
+    train_samples = [
+        tok
+        for row in train_rows
+        if (tok := tokenize_trajectory_with_loss_mask(row["messages"], tokenizer, max_seq_length))
+        is not None
+    ]
+    eval_samples = [
+        tok
+        for row in eval_rows
+        if (tok := tokenize_trajectory_with_loss_mask(row["messages"], tokenizer, max_seq_length))
+        is not None
+    ]
+
+    train_ds = Dataset.from_list(train_samples)
+    eval_ds = Dataset.from_list(eval_samples)
     print(f"📊 Tokenized dataset: {len(train_ds)} train / {len(eval_ds)} eval sequences")
 
     # 2. Stage 1: Native bfloat16 SFT (3 epochs, NEFTune=5.0, save_strategy="no")
@@ -895,7 +1019,7 @@ def train_two_hop(
         grpo_metrics = run_execution_guided_grpo_pass(
             model=model,
             tokenizer=tokenizer,
-            trajectories=raw_rows,
+            trajectories=train_rows,
             num_prompts=grpo_prompts,
             group_size=4,
             lr=5e-6,

@@ -78,6 +78,7 @@ def test_bases_registry_is_exactly_the_two_spike_branches():
         "bf16_repo",
         "gguf_repo",
         "preflight_note",
+        "merge_base_model_id",
     }
 
 

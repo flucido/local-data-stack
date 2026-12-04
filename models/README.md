@@ -20,7 +20,7 @@ The bf16 training checkpoint is published separately at
 `KDDSTLC/lfed-lfm3-1.7b-two-hop-bf16`; the GGUF export job downloads it, so
 you do not need it for desktop inference.
 
-## lora-warehouse-r64 (legacy Gradio)
+## lora-warehouse-r64 (legacy single-hop)
 
 Trained on the real warehouse schema (main_core, main_analytics, main_staging — ~30+ tables).
 Rank 64, alpha 64, all linear layers. This is the single-hop Qwen adapter; it

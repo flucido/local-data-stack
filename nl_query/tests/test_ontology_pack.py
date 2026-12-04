@@ -607,3 +607,34 @@ def test_fallback_restricted_column_check_fires_through_the_guard(tmp_path):
     )
     assert agg.is_valid
     assert agg.violations == []
+
+
+def test_ml1_auto_materializes_missing_db_from_sibling_json(tmp_path):
+    """ML-1: opening a missing .db path auto-materializes SQLite FTS5 when
+    its sibling .json bundle exists, and closes cleanly as a context manager."""
+    db_path = Path(_compile_certified(tmp_path))
+    db_path.unlink()
+    assert not db_path.exists()
+
+    with OntologyPack(str(db_path)) as pack:
+        assert db_path.exists()
+        assert pack.source_sha256 != ""
+        ctx = pack.pack_for_query("What is the chronic absenteeism rate by school?")
+        assert ctx.fallback is False
+        assert any(c["id"] == "metric.cde_chronic_absenteeism" for c in ctx.matched_concepts)
+
+
+def test_m1_token_dedup_and_distinctive_acronym_hits(tmp_path):
+    """M1: repeating a single token does not bypass MIN_TOKEN_OVERLAPS, while
+    distinctive K-12 accountability acronyms (ELPI, ELA, DFS) qualify on 1 hit."""
+    with OntologyPack(_compile_certified(tmp_path)) as pack:
+        repeated = pack.pack_for_query("Show rate and rate for each district")
+        assert repeated.fallback is True
+
+        elpi = pack.pack_for_query("What is our ELPI?")
+        assert elpi.fallback is False
+        assert any(c["id"] == "metric.cde_elpi" for c in elpi.matched_concepts)
+
+        dfs = pack.pack_for_query("Show DFS by county")
+        assert dfs.fallback is False
+        assert any(c["id"] == "metric.cde_ela" for c in dfs.matched_concepts)

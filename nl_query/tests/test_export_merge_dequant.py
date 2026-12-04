@@ -78,6 +78,9 @@ def _install_modal_stub() -> None:
             return lambda fn: fn  # the undecorated function stays importable
 
     class _StubImage:
+        def apt_install(self, *args, **kwargs):
+            return self
+
         def pip_install(self, *args, **kwargs):
             return self
 
@@ -93,6 +96,10 @@ def _install_modal_stub() -> None:
     class _ImageFactory:
         @staticmethod
         def debian_slim(*args, **kwargs):
+            return _StubImage()
+
+        @staticmethod
+        def from_registry(*args, **kwargs):
             return _StubImage()
 
     class _StubVolume:

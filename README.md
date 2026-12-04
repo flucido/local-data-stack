@@ -7,7 +7,6 @@
   <a href="https://huggingface.co/datasets/KDDSTLC/lfed-lfm3-two-hop-trajectories">Two-hop data</a> ·
   <a href="https://huggingface.co/KDDSTLC/lfed-lfm3-1.7b-two-hop-bf16">LFM3-1.7B (bf16)</a> ·
   <a href="https://huggingface.co/KDDSTLC/lfed-lfm3-1.7b-two-hop-gguf">LFM3-1.7B (Q8_0 GGUF)</a> ·
-  <a href="https://huggingface.co/spaces/KDDSTLC/LFED">Live demo</a> ·
   <a href="https://flucido.github.io/local-data-stack/diagrams/">Diagrams</a> ·
   <a href="#reproduce-locally">Reproduce locally</a>
 </p>
@@ -36,7 +35,7 @@ Read the [60-second overview](https://research.lucidotechnologyconsulting.com/ov
 - **Sources:** Aeries SIS exports and California Department of Education public files (24 download domains).
 - **Deterministic path:** dlt loads Stage 1 schemas with a refresh-on-rebuild destination, dbt builds staging, privacy, core, feature, and analytics models, and the pipeline assembles a blue/green DuckDB file that replaces the live warehouse only after dbt tests pass.
 - **Privacy boundary:** student identifiers become HMAC-SHA256 `student_id_hash` values; raw names, dates of birth, and contact fields are dropped after the encrypted re-identification lookup is built, cohorts below `k >= 5` are suppressed, and every query runs read-only behind schema/column allowlists and a DuckDB sandbox.
-- **Interfaces:** Rill provides four California School Dashboard views; the Gradio app answers questions with the warehouse-schema NL-to-SQL model, and the desktop workspace runs the LFM3 two-hop loop locally.
+- **Interfaces:** Rill provides four California School Dashboard views, and the native desktop workspace runs the two-hop NL-to-SQL + Generative UI loop locally (with `nl_query/` providing the Python inference, ontology-guardrail, and evaluation harness).
 - **Evidence:** the evaluation harness records execution match, exact match, Hop 2 validity, row counts, and mismatch samples per question. The legacy 20-prompt set writes `nl_query/traces_eval_test_set_<timestamp>.jsonl`; the 30-prompt two-hop holdout runs with `--two-hop`. Inspect or replicate traces before treating any generated SQL as authoritative.
 - **Review:** generated SQL and charts require human review before operational use.
 
@@ -192,7 +191,7 @@ uv run pytest nl_query/tests oss_framework/tests -q
 - The Rill CLI for dashboard development.
 - Node 22+ for the desktop TypeScript UI, and a Rust toolchain for the desktop host.
 - Network access for dependencies and Hugging Face model downloads.
-- About 1.8 GB for the LFM3 Q8_0 GGUF used by the desktop host; the legacy Qwen r=64 Gradio path needs roughly 9–10 GB plus runtime headroom.
+- About 1.8 GB for the LFM3 Q8_0 GGUF (~8.4 GB for the Qwen2.5-Coder-14B two-hop Q4_K_M GGUF) used by the local inference server.
 - Aeries/CDE source data for a full district reproduction. The included five-row Parquet sample is useful for inspection, but it does not reproduce district results.
 
 ### 1. Install the framework
@@ -250,34 +249,7 @@ rill start
 cd ..
 ```
 
-### 5. Run the NL-to-SQL app
-
-The Gradio app is the single-hop legacy interface. It selects a backend automatically:
-
-| Hardware | Backend | Model path |
-| --- | --- | --- |
-| CUDA GPU | transformers + PEFT | 4-bit Qwen2.5-Coder-14B base plus the r=64 LoRA adapter |
-| Apple Silicon | llama.cpp + Metal | Local warehouse r=64 GGUF; public Hub fallback is older v1 |
-| CPU | llama.cpp | Local warehouse r=64 GGUF; public Hub fallback is older v1 and slower |
-
-Override selection with `LFED_BACKEND=transformers` or `LFED_BACKEND=llamacpp`.
-
-```bash
-uv sync --extra dev --extra nl-query
-uv run hf download KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora-warehouse-r64 --local-dir models/lora-warehouse-r64
-set -a; . ./.env; set +a
-cd nl_query
-uv run python -m app
-cd ..
-```
-
-The CUDA path uses `unsloth/qwen2.5-coder-14b-instruct-bnb-4bit` plus the r=64 LoRA adapter. The Apple Silicon/CPU resolver checks `LFED_GGUF_PATH`, then `models/lfed-qwen2.5-coder-14b-sql-warehouse-r64-Q4_K_M.gguf`, then falls back to `KDDSTLC/lfed-qwen2.5-coder-14b-sql-gguf`, the older v1 five-table model. Use the local warehouse-r64 GGUF when evaluating the current schema. Model download happens before inference becomes local.
-
-The two-hop LFM3 path used by the desktop app and by `nl_query.eval --two-hop` is documented in Mode 3 above. The desktop host is the primary two-hop surface.
-
-> **Why two backends?** The 4-bit transformers base was chosen for Hugging Face Spaces ZeroGPU, where GPU access is CUDA/PyTorch-based. bitsandbytes 4-bit inference does not support Apple Silicon. On macOS, a merged Q4_K_M GGUF uses llama.cpp with Metal and is designed to fit within a 16 GB machine; the warehouse-r64 GGUF must be supplied locally because the public Hub GGUF is the older v1 fallback.
-
-### 6. Run the evaluation harness
+### 5. Run the evaluation harness
 
 ```bash
 set -a; . ./.env; set +a
@@ -303,7 +275,6 @@ Each run writes per-question JSONL traces next to the test set (`traces_<test-se
 | Legacy Training data | [KDDSTLC/lfed-training-data](https://huggingface.co/datasets/KDDSTLC/lfed-training-data) | 25,886 synthetic NL-to-SQL pairs |
 | Legacy Qwen adapter | [KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora-warehouse-r64](https://huggingface.co/KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora-warehouse-r64) | Warehouse-schema r=64 LoRA |
 | Legacy Qwen GGUF | [KDDSTLC/lfed-qwen2.5-coder-14b-sql-gguf](https://huggingface.co/KDDSTLC/lfed-qwen2.5-coder-14b-sql-gguf) | Older v1 five-table llama.cpp fallback |
-| Live interface | [KDDSTLC/LFED](https://huggingface.co/spaces/KDDSTLC/LFED) | Hosted Gradio demonstration |
 
 The earlier r=32 adapter remains available as a rollback and comparison artifact at [KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora](https://huggingface.co/KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora).
 
@@ -351,7 +322,7 @@ The project is looking for:
 local-data-stack/
 ├── desktop/             # Rust desktop host (Tao+Wry), SQL/Arrow IPC, and React 19 UI
 ├── oss_framework/       # dlt, dbt, DuckDB, orchestration, tests
-├── nl_query/            # Gradio app, inference backends, SQL guard, evaluation
+├── nl_query/            # Inference backends, SQL/ontology guards, evaluation harness
 ├── training/            # Two-hop trajectory generation, SFT + GRPO, GGUF export
 ├── rill_project/        # Metrics, dashboards, models, alerts, APIs
 ├── models/              # Local model instructions and calibrated GGUF weights
@@ -367,7 +338,7 @@ local-data-stack/
 <details>
 <summary>Model training</summary>
 
-`training/` carries two tracks. The desktop path is the LFM3 two-hop track: `modal_generate.py` builds verified multi-turn trajectories, `modal_train_slm.py` runs bf16 full fine-tuning plus execution-guided GRPO, and `modal_export_gguf.py` produces the calibrated Q8_0 GGUF. The legacy Qwen track (`generate_pairs.py`, `modal_generate.py`, and QLoRA training) remains for the Gradio app and rollback artifacts. See [`training/README.md`](training/README.md) and [`models/README.md`](models/README.md).
+`training/` carries the two-hop training tracks (`modal_generate.py`, `generate_guard_repair.py`, `assemble_dataset.py`, `modal_train_slm.py`, `modal_export_gguf.py`) along with legacy single-hop rollback artifacts. See [`training/README.md`](training/README.md) and [`models/README.md`](models/README.md).
 
 ```bash
 # Legacy local pair generation / Modal generation

@@ -89,12 +89,11 @@ jupyter = [
     "ipywidgets>=8.0.0",
 ]
 
-# Natural-language query layer (nl_query/): Gradio UI + fine-tuned Qwen2.5
-# NL→SQL model. Heavy ML deps, installed only when running the NL→SQL app.
+# Natural-language query layer (nl_query/): inference backends, ontology
+# guardrails, and evaluation harness. Heavy ML deps, installed only when
+# running local model inference or evaluation.
 nl-query = [
-    "gradio>=6.15.0",
     "huggingface_hub>=0.26.0",
-    "hf_transfer",
     "torch",
     "transformers>=4.46.0",
     "peft>=0.13.0",
@@ -102,8 +101,6 @@ nl-query = [
     "accelerate>=1.0.0",
     # Local (no-GPU / product) inference backend
     "llama-cpp-python>=0.3.0",
-    # Optional HF Spaces ZeroGPU helper (no-op locally)
-    "spaces",
 ]
 
 # All optional dependencies

@@ -235,7 +235,7 @@ def generate_extra_k12_pairs() -> list[dict[str, str]]:
                     },
                     {
                         "question": f"Show CAASPP mean scale score and percentage meeting or exceeding standard for {rc_label} ({rc_code}) in {cde_yr}.",
-                        "sql": f"SELECT cds_code, reporting_category_label, students_tested, mean_scale_score, pct_standard_met_and_above, pct_standard_not_met FROM main_staging.stg_cde__assessment_caspp WHERE academic_year = '{cde_yr}' AND reporting_category = '{rc_code}' ORDER BY mean_scale_score DESC",
+                        "sql": f"SELECT cds_code, reporting_category_label, sbac_students_tested, sbac_mean_scale_score, sbac_pct_standard_met_above, sbac_pct_standard_not_met FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND reporting_category = '{rc_code}' AND aggregate_level = 'S' ORDER BY sbac_mean_scale_score DESC",
                         "domain": "k12",
                     },
                 ]
@@ -245,17 +245,17 @@ def generate_extra_k12_pairs() -> list[dict[str, str]]:
             [
                 {
                     "question": f"Show total expulsions and expulsion rate by school in {cde_yr}.",
-                    "sql": f"SELECT school_name, district_name, cumulative_enrollment, total_expulsions, expulsion_rate_total FROM main_staging.stg_cde__expulsion WHERE academic_year = '{cde_yr}' AND aggregate_level = 'S' AND reporting_category = 'TA' ORDER BY total_expulsions DESC",
+                    "sql": f"SELECT school_name, district_name, en_cumulative_enrollment, ex_total_expulsions, ex_expulsion_rate_pct FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND aggregate_level = 'S' AND reporting_category = 'TA' ORDER BY ex_total_expulsions DESC",
                     "domain": "k12",
                 },
                 {
                     "question": f"Show physical and mechanical restraint counts by school and county in {cde_yr}.",
-                    "sql": f"SELECT school_name, county_name, count_of_physical_restraints, count_of_mechanical_restraints, count_of_seclusions FROM main_staging.stg_cde__restraint_seclusion WHERE academic_year = '{cde_yr}' AND aggregate_level = 'S' AND reporting_category = 'TA' ORDER BY count_of_physical_restraints DESC",
+                    "sql": f"SELECT school_name, county_name, rs_physical_restraints, rs_mechanical_restraints, rs_seclusions FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND aggregate_level = 'S' AND reporting_category = 'TA' ORDER BY rs_physical_restraints DESC",
                     "domain": "k12",
                 },
                 {
                     "question": f"Compare free meal count and FRPM eligibility percentage across schools in {cde_yr}.",
-                    "sql": f"SELECT school_name, district_name, enrollment_k12, free_meal_count_k12, percent_eligible_free_k12, percent_eligible_frpm_k12 FROM main_staging.stg_cde__frpm WHERE academic_year = '{cde_yr}' AND reporting_category = 'TA' ORDER BY percent_eligible_frpm_k12 DESC",
+                    "sql": f"SELECT school_name, district_name, frpm_enrollment_k12, frpm_free_count_k12, frpm_free_pct_k12, frpm_reduced_pct_k12 FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND reporting_category = 'TA' AND aggregate_level = 'S' ORDER BY frpm_free_pct_k12 DESC",
                     "domain": "k12",
                 },
             ]

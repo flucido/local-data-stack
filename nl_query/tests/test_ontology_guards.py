@@ -308,15 +308,36 @@ def test_missing_required_filter():
     )
     assert loose.is_valid
 
-    # ...and the collapse is literal: a no-space form does not contain
-    # the collapsed filter, so it still violates (string containment,
-    # not AST matching — deliberate Rust parity).
+    # AST-normalized filter matching accepts valid whitespace/quoting/commutative
+    # forms (`eligible_days>=31`, `31 <= eligible_days`, `eligible_days > 30`)
+    # while rejecting SQL comments and OR-tautologies (SEC-4).
     tight = validate_hop1_sql(
         f"SELECT school_code, {COMPANION_METRIC} AS chronic_n FROM {FACT_TABLE} "
         f"WHERE eligible_days>=31 GROUP BY school_code {COMPANION_K_HAVING}",
         COMPANION_CTX,
     )
-    assert [v.kind for v in tight.violations] == ["missing_required_filter"]
+    assert tight.is_valid
+
+    flipped = validate_hop1_sql(
+        f"SELECT school_code, {COMPANION_METRIC} AS chronic_n FROM {FACT_TABLE} "
+        f"WHERE 31 <= eligible_days GROUP BY school_code {COMPANION_K_HAVING}",
+        COMPANION_CTX,
+    )
+    assert flipped.is_valid
+
+    comment_bypass = validate_hop1_sql(
+        f"SELECT school_code, {COMPANION_METRIC} AS chronic_n FROM {FACT_TABLE} "
+        f"/* eligible_days >= 31 */ GROUP BY school_code {COMPANION_K_HAVING}",
+        COMPANION_CTX,
+    )
+    assert [v.kind for v in comment_bypass.violations] == ["missing_required_filter"]
+
+    or_tautology = validate_hop1_sql(
+        f"SELECT school_code, {COMPANION_METRIC} AS chronic_n FROM {FACT_TABLE} "
+        f"WHERE eligible_days >= 31 OR 1 = 1 GROUP BY school_code {COMPANION_K_HAVING}",
+        COMPANION_CTX,
+    )
+    assert [v.kind for v in or_tautology.violations] == ["missing_required_filter"]
 
 
 # ── (f) k-anonymity suppression ─────────────────────────────────────────
@@ -673,11 +694,87 @@ def test_k_breach_count_column_heuristics():
 
 
 def test_k_breach_skips_non_integer_columns():
-    """Rust min_integer_value parity: only integer-typed columns are
-    k-checked (a float-typed count is not an Int/UInt Arrow array)."""
-    result = validate_result_rows(pd.DataFrame({"student_count": [3.0, 2.0]}), POST_CTX)
-    assert result.is_valid
-    assert result.violations == []
+    """Fractional float columns (e.g. average counts) are skipped, whereas
+    nullable integer columns promoted to float64 by pandas NaN are caught (SEC-4)."""
+    fractional = validate_result_rows(pd.DataFrame({"student_count": [3.5, 2.25]}), POST_CTX)
+    assert fractional.is_valid
+    assert fractional.violations == []
+
+    nullable_int = validate_result_rows(
+        pd.DataFrame({"total_students": [3.0, float("nan")]}), POST_CTX
+    )
+    assert [v.kind for v in nullable_int.violations] == ["k_anonymity_breach"]
+
+
+def test_sec4_hardened_bypasses_blocked():
+    """Regression suite for SEC-4: derived tables, expression-wrapped
+    restricted columns, decoy CTEs, partial UNION k-suppression, and
+    student_key projection must all be rejected."""
+    # 1. Derived table targeting unauthorized PII lookup
+    derived_unauth = validate_hop1_sql(
+        "SELECT t.x FROM (SELECT 1 AS x FROM main_privacy_sensitive.priv_pii_lookup_table) t",
+        MART_CTX,
+    )
+    assert "unauthorized_table" in [v.kind for v in derived_unauth.violations]
+
+    # 2. Derived table aliasing restricted column
+    derived_restricted = validate_hop1_sql(
+        f"SELECT t.sid FROM (SELECT student_id_hash AS sid FROM {FACT_TABLE} "
+        f"WHERE eligible_days >= 31) t GROUP BY t.sid HAVING COUNT(*) >= 5",
+        COMPANION_CTX,
+    )
+    assert "restricted_column_projection" in [v.kind for v in derived_restricted.violations]
+
+    # 3. Expression-wrapped restricted columns (COALESCE, UPPER, CAST)
+    for expr in (
+        "COALESCE(student_id_hash, '')",
+        "UPPER(student_id_hash)",
+        "CAST(student_id_hash AS VARCHAR)",
+    ):
+        wrapped = validate_hop1_sql(
+            f"SELECT {expr} AS sid FROM {FACT_TABLE} WHERE eligible_days >= 31 "
+            f"GROUP BY school_code {COMPANION_K_HAVING}",
+            COMPANION_CTX,
+        )
+        assert "restricted_column_projection" in [v.kind for v in wrapped.violations], expr
+
+    # 4. Always-restricted student_key alias
+    skey = validate_hop1_sql(f"SELECT student_key FROM {MART_TABLE}", MART_CTX)
+    assert "restricted_column_projection" in [v.kind for v in skey.violations]
+
+    # 5. Unused decoy CTE with HAVING does NOT satisfy outer k>=5
+    decoy_cte = validate_hop1_sql(
+        f"WITH decoy AS (SELECT school_code FROM {FACT_TABLE} WHERE eligible_days >= 31 "
+        f"GROUP BY school_code {COMPANION_K_HAVING}) "
+        f"SELECT school_code, COUNT(DISTINCT student_id_hash) AS n FROM {FACT_TABLE} "
+        f"WHERE eligible_days >= 31 GROUP BY school_code",
+        COMPANION_CTX,
+    )
+    assert "missing_k_anonymity_suppression" in [v.kind for v in decoy_cte.violations]
+
+    # 6. Partial UNION branch without k>=5 fails
+    partial_union = validate_hop1_sql(
+        f"SELECT school_code FROM {FACT_TABLE} WHERE eligible_days >= 31 "
+        f"GROUP BY school_code {COMPANION_K_HAVING} "
+        f"UNION ALL "
+        f"SELECT school_code FROM {FACT_TABLE} WHERE eligible_days >= 31 "
+        f"GROUP BY school_code",
+        COMPANION_CTX,
+    )
+    assert "missing_k_anonymity_suppression" in [v.kind for v in partial_union.violations]
+
+    # 7. Flipped threshold 5 <= COUNT(...) passes
+    flipped_k = validate_hop1_sql(
+        f"SELECT school_code, {COMPANION_METRIC} AS chronic_n FROM {FACT_TABLE} "
+        f"WHERE eligible_days >= 31 GROUP BY school_code "
+        f"HAVING 5 <= COUNT(DISTINCT student_id_hash)",
+        COMPANION_CTX,
+    )
+    assert flipped_k.is_valid
+
+    # 8. Table functions (query_table, duckdb_tables) blocked
+    tf = validate_hop1_sql("SELECT * FROM query_table('main_core.dim_students')", MART_CTX)
+    assert "unauthorized_table" in [v.kind for v in tf.violations]
 
 
 # ── Part 2: (b) rate bounds on the executed rows ──────────────────────────

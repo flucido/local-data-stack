@@ -561,3 +561,19 @@ def test_ordering_properties(matched_ctx):
 
     # The exhaustion penalty matches the malformed-SQL penalty.
     assert score_hop1_completion("not json at all") == GUARD_EXHAUSTION_PENALTY == -1.0
+
+
+def test_ml5_select_1_earns_no_guard_bonus(matched_ctx):
+    """ML-5: trivial table-free SQL like SELECT 1 must never collect
+    GUARD_CLEAN_FIRST_BONUS or GUARD_REPAIR_BONUS."""
+    base = score_hop1_completion(_envelope("SELECT 1 AS x"))
+    clean_first = score_hop1_completion(
+        _envelope("SELECT 1 AS x"),
+        guard_ctx=_guard_ctx(matched_ctx, "matched", 0, 3, False),
+    )
+    repair = score_hop1_completion(
+        _envelope("SELECT 1 AS x"),
+        guard_ctx=_guard_ctx(matched_ctx, "matched", 1, 3, True),
+    )
+    assert clean_first == base
+    assert repair == base

@@ -59,11 +59,18 @@ _REWARD_CONN: duckdb.DuckDBPyConnection | None = None
 
 
 def get_reward_conn() -> duckdb.DuckDBPyConnection:
-    """Lazy-initialize a seeded in-memory DuckDB connection for fast GRPO reward evaluation."""
+    """Lazy-initialize a sandboxed, seeded in-memory DuckDB connection for GRPO reward evaluation."""
     global _REWARD_CONN
     if _REWARD_CONN is None:
         _REWARD_CONN = duckdb.connect(":memory:")
         seed_all_warehouses(_REWARD_CONN)
+        # Sandbox the reward connection so GRPO rollouts cannot read local files
+        # or modify DuckDB configuration (ML-5).
+        try:
+            _REWARD_CONN.execute("SET enable_external_access = false")
+            _REWARD_CONN.execute("SET lock_configuration = true")
+        except duckdb.Error:
+            pass
     return _REWARD_CONN
 
 
@@ -131,11 +138,15 @@ def _apply_guard_terms(base: float, pred_sql: str, guard_ctx: GuardRewardContext
         # to validate against either.
         return base
 
-    from ontology_guards import validate_hop1_sql
+    from ontology_guards import referenced_tables, validate_hop1_sql
 
     guard = validate_hop1_sql(pred_sql, guard_ctx.packed)
 
     if guard.is_valid:
+        # Close SELECT 1 reward hack (ML-5): a trivial table-free query must
+        # never earn guard-clean or guard-repair bonuses.
+        if not referenced_tables(pred_sql):
+            return base
         if guard_ctx.attempt_index == 0 and not guard_ctx.guard_rejection_in_prompt:
             return base + GUARD_CLEAN_FIRST_BONUS
         if guard_ctx.guard_rejection_in_prompt:
@@ -186,6 +197,9 @@ def score_hop1_completion(
 
     db = conn or get_reward_conn()
     try:
+        from data_engine import validate_sql
+
+        validate_sql(pred_sql)
         pred_rows = db.execute(f"SELECT * FROM (\n{pred_sql}\n) AS _pred LIMIT 500").fetchall()
     except Exception:
         # The execution core's flat failure. pred_sql stays alive so the
@@ -275,6 +289,9 @@ def two_hop_grpo_reward_func(
     completions: list[str],
     gold_sql: list[str | None] | None = None,
     output_columns: list[list[str] | None] | None = None,
+    guard_ctxs: list[GuardRewardContext | None] | None = None,
+    row_counts: list[int | None] | None = None,
+    column_types: list[dict[str, str] | None] | None = None,
     **kwargs: Any,
 ) -> list[float]:
     """TRL `GRPOTrainer`-compatible batch reward function."""
@@ -285,12 +302,20 @@ def two_hop_grpo_reward_func(
         comp_str = comp if isinstance(comp, str) else str(comp)
         g_sql = gold_sql[idx] if (gold_sql and idx < len(gold_sql)) else None
         out_cols = output_columns[idx] if (output_columns and idx < len(output_columns)) else None
+        g_ctx = guard_ctxs[idx] if (guard_ctxs and idx < len(guard_ctxs)) else None
+        r_cnt = row_counts[idx] if (row_counts and idx < len(row_counts)) else None
+        c_types = column_types[idx] if (column_types and idx < len(column_types)) else None
 
         # Detect whether this prompt is asking for Hop 2 (`duckdb_result_summary` in last tool turn)
         if '"status":"ok"' in prompt and '"sample_rows":' in prompt and out_cols:
-            r = score_hop2_completion(comp_str, output_columns=out_cols)
+            r = score_hop2_completion(
+                comp_str,
+                output_columns=out_cols,
+                row_count=r_cnt if r_cnt is not None else 5,
+                column_types=c_types,
+            )
         else:
-            r = score_hop1_completion(comp_str, gold_sql=g_sql, conn=db)
+            r = score_hop1_completion(comp_str, gold_sql=g_sql, conn=db, guard_ctx=g_ctx)
         rewards.append(r)
 
     return rewards

@@ -615,7 +615,7 @@ def generate_sql_streaming(
     schema: dict | None = None,
 ) -> Generator[str, None, None]:
     """
-    Stream SQL for real-time Gradio display. Yields the full accumulated
+    Stream SQL tokens for interactive display. Yields the full accumulated
     text so far on each chunk; stops when a stop sequence appears.
     """
     if llm is None:
@@ -765,10 +765,10 @@ def synthesize_semantic_hop2_ui(user_question: str, result_summary: dict) -> dic
             "chart_variant": "stacked_bar" if non_x_non_num else "line",
             "x_column": x_col,
             "y_columns": [val_col],
-            "value_format": val_fmt,
         }
         if non_x_non_num:
             ts_comp["series_column"] = non_x_non_num[0]
+        ts_comp["value_format"] = val_fmt
         components.append(ts_comp)
     # Archetype 4: Categorical Breakdown
     elif row_count >= 2 and numeric_cols:
@@ -1049,6 +1049,8 @@ def generate_two_hop_turn(
 
     hop2_call: dict | None = None
     hop2_valid = False
+    hop2_model_valid = False
+    hop2_source = "fallback"
     hop2_errors: list[str] = []
     hop2_ontology_valid: bool | None = None
     try:
@@ -1064,6 +1066,8 @@ def generate_two_hop_turn(
                 if ok:
                     hop2_call = candidate_hop2
                     hop2_valid = True
+                    hop2_model_valid = True
+                    hop2_source = "model"
                     hop2_errors = []
                     if packed is not None:
                         # Ontology GenUI verdict — recorded separately from
@@ -1081,6 +1085,7 @@ def generate_two_hop_turn(
     if hop2_call is None:
         hop2_call = synthesize_semantic_hop2_ui(user_question, result_summary)
         hop2_valid, hop2_errors = validate_hop2_call(hop2_call, result_summary=result_summary)
+        hop2_source = "fallback"
         # hop2_ontology_valid stays None: the payload came from fallback
         # synthesis, not model generation.
 
@@ -1096,6 +1101,8 @@ def generate_two_hop_turn(
         "hop2_gbnf": hop2_gbnf,
         "hop2_call": hop2_call,
         "hop2_valid": hop2_valid,
+        "hop2_model_valid": hop2_model_valid,
+        "hop2_source": hop2_source,
         "hop2_errors": hop2_errors,
     }
     if packed is not None:

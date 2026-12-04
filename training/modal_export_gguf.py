@@ -43,16 +43,15 @@ train_vol = modal.Volume.from_name("lfed-training-data", create_if_missing=True)
 gguf_vol = modal.Volume.from_name("lfed-gguf-export", create_if_missing=True)
 
 export_image = (
-    modal.Image.debian_slim(python_version="3.11")
+    # CUDA devel image so llama-imatrix builds with -DGGML_CUDA=ON and runs on
+    # the allocated A100 (~2 min instead of >3h CPU, ML-7).
+    modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.12")
+    .apt_install("git", "build-essential", "libcurl4-openssl-dev")
     .pip_install(
         "cmake>=3.28.0",
         "ninja>=1.11.0",
         "torch>=2.5.0",
         "transformers>=5.12.0",
-        # Task 13: peft merges the trained adapter into the base;
-        # bitsandbytes loads the legacy 14B base checkpoint in its
-        # recorded 4-bit form (dequantize-merge needs it); accelerate
-        # backs device_map.
         "peft>=0.14.0",
         "bitsandbytes>=0.45.0",
         "accelerate>=1.2.0",
@@ -65,7 +64,7 @@ export_image = (
     )
     .run_commands(
         "python3 -c \"import urllib.request, tarfile; urllib.request.urlretrieve('https://github.com/ggml-org/llama.cpp/archive/refs/heads/master.tar.gz', '/tmp/llama.tar.gz'); tf=tarfile.open('/tmp/llama.tar.gz'); tf.extractall('/opt'); import os; os.rename('/opt/llama.cpp-master', '/opt/llama.cpp')\"",
-        "cmake -S /opt/llama.cpp -B /opt/llama.cpp/build -DGGML_CUDA=OFF -DLLAMA_CURL=OFF",
+        "cmake -S /opt/llama.cpp -B /opt/llama.cpp/build -DGGML_CUDA=ON -DLLAMA_CURL=OFF -DCMAKE_CUDA_ARCHITECTURES=80",
         "cmake --build /opt/llama.cpp/build --config Release -j $(nproc) --target llama-quantize llama-imatrix",
     )
     .add_local_dir(
@@ -230,25 +229,22 @@ def export_two_hop_gguf(
         print(f"☁️ Downloading trained LoRA adapter from HF Hub: {branch_cfg.bf16_repo}")
         snapshot_download(repo_id=branch_cfg.bf16_repo, local_dir=str(work_adapter), token=hf_token)
 
-    print(f"☁️ Downloading base checkpoint: {branch_cfg.base_model_id}")
-    base_dir = snapshot_download(repo_id=branch_cfg.base_model_id, token=hf_token)
+    merge_base_id = branch_cfg.merge_base_model_id or branch_cfg.base_model_id
+    print(f"☁️ Downloading unquantized merge base checkpoint: {merge_base_id}")
+    base_dir = snapshot_download(repo_id=merge_base_id, token=hf_token)
 
-    # 1. Merge-LoRA-then-quantize: peft merge_and_unload -> dequantize to
-    # plain bf16 -> merged bf16 on disk
+    # 1. Merge-LoRA-then-quantize into unquantized bf16 base (ML-7: avoids
+    # NF4 dequant->add->requant precision loss; _dequantize_merged_model
+    # remains as a safe fallback for any quantized base).
     merged_dir = Path("/tmp/merged-bf16")
     if merged_dir.exists():
         shutil.rmtree(merged_dir)
     merged_dir.mkdir(parents=True, exist_ok=True)
-    print(f"🔀 Merging LoRA adapter (r={branch_cfg.lora_r}) into {branch_cfg.base_model_id}...")
+    print(f"🔀 Merging LoRA adapter (r={branch_cfg.lora_r}) into {merge_base_id}...")
     base_model = AutoModelForCausalLM.from_pretrained(
         base_dir,
         dtype=torch.bfloat16,
         trust_remote_code=True,
-        # The 14B base is recorded as a bnb-4bit checkpoint: it loads in
-        # its 4-bit form (CUDA). peft merges the adapter INTO those
-        # quantized weights (dequant→add→requant per module, its own
-        # rounding-error warning) — the merge does NOT dequantize the
-        # model, so the dequantize step below must run before saving.
         device_map="cuda:0",
     )
     merged_model = PeftModel.from_pretrained(base_model, str(work_adapter))
@@ -309,6 +305,8 @@ def export_two_hop_gguf(
             "512",
             "--chunks",
             "32",
+            "-ngl",
+            "99",
             "-t",
             "8",
         ]
@@ -364,7 +362,7 @@ tags:
 
 # {branch_cfg.gguf_repo}
 
-Calibrated `{branch_cfg.export_tier}` GGUF export (`{quant_size_mb} MB`) of **`{branch_cfg.bf16_repo}`** — the `{branch}` branch: LoRA r{branch_cfg.lora_r} over `{branch_cfg.base_model_id}`, merged via peft `merge_and_unload` before quantization, trained on the verified Multi-Turn Two-Hop trajectories across K-12 Education and Personal Finance & Budget.
+Calibrated `{branch_cfg.export_tier}` GGUF export (`{quant_size_mb} MB`) of **`{branch_cfg.bf16_repo}`** — the `{branch}` branch: LoRA r{branch_cfg.lora_r} trained over `{branch_cfg.base_model_id}`, merged into `{merge_base_id}` before quantization, trained on the verified Multi-Turn Two-Hop guard-aware K-12 Education Accountability trajectories.
 """
         Path("/tmp/README_GGUF.md").write_text(readme_md, encoding="utf-8")
         api.upload_file(

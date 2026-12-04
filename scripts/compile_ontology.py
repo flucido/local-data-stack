@@ -423,7 +423,7 @@ def main() -> int:
         "--input", "-i", type=Path, required=True, help="Path to Apache Ossie YAML export"
     )
     parser.add_argument("--json-out", type=Path, default=Path("schema/ontology_bundle.json"))
-    parser.add_argument("--db-out", type=Path, default=Path("data/ontology_bundle.db"))
+    parser.add_argument("--db-out", type=Path, default=Path("schema/ontology_bundle.db"))
     parser.add_argument("--version", type=str, default=None, help="Override bundle_version string")
     parser.add_argument("--k-min", type=int, default=5, help="Minimum cohort size for k-anonymity")
     parser.add_argument(
