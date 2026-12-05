@@ -28,8 +28,8 @@ export const BudgetVarianceChart: React.FC<ComponentProps> = ({ spec, rows }) =>
     );
   }
 
-  const maxBound = Math.max(
-    1,
+  const rawMaxBound = Math.max(
+    0,
     ...rows.map((r) =>
       Math.max(
         Math.abs(safeNum(r[spec.actual_column])),
@@ -37,6 +37,7 @@ export const BudgetVarianceChart: React.FC<ComponentProps> = ({ spec, rows }) =>
       )
     )
   );
+  const maxBound = rawMaxBound > 0 ? rawMaxBound : 1;
 
   return (
     <section
@@ -70,7 +71,7 @@ export const BudgetVarianceChart: React.FC<ComponentProps> = ({ spec, rows }) =>
           const actual = safeNum(row[spec.actual_column]);
           const budget = safeNum(row[spec.budget_column]);
           const diff =
-            spec.variance_column && row[spec.variance_column] !== undefined
+            spec.variance_column && row[spec.variance_column] != null
               ? safeNum(row[spec.variance_column])
               : actual - budget;
           const isOver = diff > 0.01;
@@ -108,7 +109,9 @@ export const BudgetVarianceChart: React.FC<ComponentProps> = ({ spec, rows }) =>
                 />
                 <div
                   className="bullet-marker"
-                  style={{ left: `${budgetPct}%` }}
+                  style={{
+                    left: `clamp(0px, calc(${budgetPct}% - 1.5px), calc(100% - 3px))`,
+                  }}
                   title={`Budget Target: ${formatMetricValue(budget, spec.value_format)}`}
                 />
               </div>

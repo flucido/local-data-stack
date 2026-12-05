@@ -625,4 +625,119 @@ describe("Generative UI Canonical Registry & Arrow IPC Client", () => {
     expect(screen.getByText(/Page 2 of 2/i)).toBeInTheDocument();
     expect(screen.getByText("School 105")).toBeInTheDocument();
   });
+
+  it("preserves FilterBar state across query_id updates, handles sub-1% *_pct columns, and avoids null +0.0% KPI deltas", async () => {
+    const { detectColumnIsRatio, formatMetricValue } = await import(
+      "../lib/formatters"
+    );
+    // Sub-1% *_pct column (e.g., ex_expulsion_rate_pct = 0.264%) must NOT inflate 100x
+    const isExpulsionRatio = detectColumnIsRatio(
+      [0.065, 0.142, 0.264],
+      "ex_expulsion_rate_pct"
+    );
+    expect(isExpulsionRatio).toBe(false);
+    expect(formatMetricValue(0.264, "percent", isExpulsionRatio)).toBe("0.26%");
+
+    // True 0..1 ratio column (attendance_rate = 0.942) still scales to 94.20%
+    const isAttRatio = detectColumnIsRatio([0.912, 0.942], "attendance_rate");
+    expect(isAttRatio).toBe(true);
+    expect(formatMetricValue(0.942, "percent", isAttRatio)).toBe("94.20%");
+
+    // KPIGrid with null delta_column must NOT render a bogus +0.0% badge
+    const kpiNullDelta = RenderWorkspaceUISchema.parse({
+      tool: "render_workspace_ui",
+      arguments: {
+        title: "Null Delta Check",
+        narrative_summary: "Checks SQL null delta handling.",
+        components: [
+          {
+            component: "KPIGrid",
+            metrics: [
+              {
+                label: "Expulsion Rate",
+                value_column: "ex_expulsion_rate_pct",
+                value_format: "percent",
+                delta_column: "expulsion_delta",
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const { container, unmount } = render(
+      <WorkspaceRenderer
+        turnId="q_stable_turn"
+        uiPayload={kpiNullDelta}
+        rows={[{ ex_expulsion_rate_pct: 0.264, expulsion_delta: null }]}
+        baseRows={[{ ex_expulsion_rate_pct: 0.264, expulsion_delta: null }]}
+        onApplyFilters={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId("kpi-value-ex_expulsion_rate_pct").textContent).toBe(
+      "0.26%"
+    );
+    expect(container.querySelector(".kpi-delta")).toBeNull();
+    unmount();
+
+    // FilterBar keeps active pill state when resultSummary.query_id changes under stable turnId
+    const filterPayload = RenderWorkspaceUISchema.parse({
+      tool: "render_workspace_ui",
+      arguments: {
+        title: "Filter Persistence",
+        narrative_summary: "Verifies FilterBar stays mounted.",
+        components: [
+          {
+            component: "FilterBar",
+            controls: [
+              { column: "school_name", control_type: "multi_select", label: "School" },
+            ],
+          },
+          { component: "DataTable", columns: ["school_name"] },
+        ],
+      },
+    });
+    const base = [{ school_name: "Lincoln" }, { school_name: "Roosevelt" }];
+    const onApply = vi.fn();
+    const { rerender } = render(
+      <WorkspaceRenderer
+        turnId="turn_01"
+        uiPayload={filterPayload}
+        resultSummary={{
+          status: "ok",
+          query_id: "q_base",
+          row_count: 2,
+          columns: [{ name: "school_name", type: "VARCHAR", distinct_count: 2 }],
+          sample_rows: [["Lincoln"], ["Roosevelt"]],
+        }}
+        rows={base}
+        baseRows={base}
+        onApplyFilters={onApply}
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Lincoln" }));
+    expect(screen.getByRole("button", { name: "✓ Lincoln" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    rerender(
+      <WorkspaceRenderer
+        turnId="turn_01"
+        uiPayload={filterPayload}
+        resultSummary={{
+          status: "ok",
+          query_id: "q_filtered_uuid_2",
+          row_count: 1,
+          columns: [{ name: "school_name", type: "VARCHAR", distinct_count: 1 }],
+          sample_rows: [["Lincoln"]],
+        }}
+        rows={[{ school_name: "Lincoln" }]}
+        baseRows={base}
+        onApplyFilters={onApply}
+      />
+    );
+    expect(screen.getByRole("button", { name: "✓ Lincoln" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+  });
 });

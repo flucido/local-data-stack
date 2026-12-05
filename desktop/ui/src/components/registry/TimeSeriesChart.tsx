@@ -20,7 +20,8 @@ export const TimeSeriesChart: React.FC<ComponentProps> = ({ spec, rows }) => {
   const isRatioScale = useMemo(
     () =>
       detectColumnIsRatio(
-        rows.flatMap((r) => spec.y_columns.map((col) => r[col]))
+        rows.flatMap((r) => spec.y_columns.map((col) => r[col])),
+        spec.y_columns[0]
       ),
     [rows, spec.y_columns]
   );
@@ -119,14 +120,15 @@ export const TimeSeriesChart: React.FC<ComponentProps> = ({ spec, rows }) => {
     const computedMin = Math.min(0, ...allSeriesVals);
     const computedMax = Math.max(0, ...allSeriesVals);
 
-    const computedMaxTotal = Math.max(
-      1,
+    const rawMaxTotal = Math.max(
+      0,
       ...buckets.map((b) =>
         spec.chart_variant === "stacked_bar"
           ? b.absTotal
           : Math.max(0, ...b.seriesValues.map((s) => Math.abs(s.value)))
       )
     );
+    const computedMaxTotal = rawMaxTotal > 0 ? rawMaxTotal : 1;
 
     return {
       seriesNames: sOrder,

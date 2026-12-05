@@ -75,7 +75,7 @@ export function decodeArrowIPCStream(
   const rows: Record<string, unknown>[] = [];
 
   const numRows = table.numRows;
-  const colVectors = columns.map((name) => table.getChild(name));
+  const colVectors = fields.map((_, idx) => table.getChildAt(idx));
 
   for (let r = 0; r < numRows; r++) {
     const obj: Record<string, unknown> = {};
@@ -130,11 +130,19 @@ export async function fetchArrowDataset(
   fallbackRows?: Record<string, unknown>[],
   fallbackColumns?: string[]
 ): Promise<DecodedArrowDataset> {
+  const encodedId = encodeURIComponent(queryId);
   let response: Response | null = null;
   try {
-    response = await fetch(`arrow://${queryId}`);
+    response = await fetch(`arrow://${encodedId}`);
   } catch (err) {
-    if (fallbackRows === undefined) {
+    if (err instanceof TypeError) {
+      try {
+        response = await fetch(`http://arrow.localhost/${encodedId}`);
+      } catch {
+        // Fall through to original error / fallbackRows handling below
+      }
+    }
+    if (response === null && fallbackRows === undefined) {
       throw err instanceof Error
         ? err
         : new Error(`Failed to fetch dataset for ${queryId}`);

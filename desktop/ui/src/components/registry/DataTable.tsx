@@ -9,6 +9,7 @@ import {
   useReactTable,
 } from "@tanstack/react-table";
 import { DataTableProps } from "../../schemas/workspace-ui";
+import { isWryBridgeEnabled } from "../../lib/local-ai-provider";
 
 interface ComponentProps {
   spec: DataTableProps;
@@ -27,7 +28,7 @@ function escapeCsvCell(val: unknown): string {
     return `"${String(val)}"`;
   }
   let raw = String(val);
-  if (/^[\t\r=+\-@]/.test(raw)) {
+  if (/^[\t\r\n=+\-@|]/.test(raw)) {
     raw = `'${raw}`;
   }
   return `"${raw.replace(/"/g, '""')}"`;
@@ -115,13 +116,23 @@ export const DataTable: React.FC<ComponentProps> = ({ spec, rows }) => {
   const exportCsv = () => {
     const sortedRows = table.getSortedRowModel().rows.map((r) => r.original);
     const csv = buildCsvContent(spec.columns, sortedRows);
+    if (isWryBridgeEnabled() && window.sendRustRpc) {
+      void window.sendRustRpc({
+        cmd: "export_csv",
+        filename: "school_data_export.csv",
+        csv_content: csv,
+      });
+      return;
+    }
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
     a.download = "school_data_export.csv";
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
   };
 
   const visibleRows = table.getRowModel().rows;
