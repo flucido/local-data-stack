@@ -102,10 +102,13 @@ def _is_blocked_schema(schema_name: str) -> bool:
     return any(p.search(schema_name) for p in _BLOCKED_SCHEMA_PATTERNS)
 
 
-# Table-name patterns to hide (dlt bookkeeping + any PII lookup leakage).
+# Table-name patterns to hide (dlt bookkeeping + raw landing + PII lookup leakage).
 _BLOCKED_TABLE_PATTERNS = [
     re.compile(r"^_dlt"),
     re.compile(r"pii_lookup", re.IGNORECASE),
+    re.compile(r"^raw_", re.IGNORECASE),
+    re.compile(r"_raw$", re.IGNORECASE),
+    re.compile(r"^analytics_for_hex$", re.IGNORECASE),
 ]
 
 
@@ -177,6 +180,11 @@ FORBIDDEN_TOKENS = [
     "prepare",
     "checkpoint",
     "vacuum",
+    "pivot",
+    "unpivot",
+    "summarize",
+    "describe",
+    "show",
 ]
 
 # Table-valued file readers / external-access functions. These bypass the
@@ -259,9 +267,96 @@ _WILDCARD_SELECT_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
-_SINGLE_QUOTED_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
-_SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*[\s\S]*?\*/")
-_DOUBLE_QUOTED_IDENT_RE = re.compile(r'"((?:""|[^"])+)"')
+_ALL_PII_COLUMN_NAMES = frozenset(col.lower() for cols in PII_COLUMNS.values() for col in cols)
+
+
+def _normalize_sql_for_static_checks(sql: str) -> str:
+    """Single-pass SQL lexer normalization for static token/regex checks.
+
+    Handles line comments (`--`), nested block comments (`/* ... */`),
+    single-quoted literals (`'...'` with `''`), dollar-quoted literals
+    (`$$...$$` / `$tag$...$tag$`), and double-quoted identifiers (`"..."`
+    with `""`) in one left-to-right pass so comments containing apostrophes
+    (`-- '`) can never desynchronize quote parity.
+    """
+    out: list[str] = []
+    n = len(sql)
+    i = 0
+    while i < n:
+        ch = sql[i]
+        # 1. Single-line comment `-- ... \n`
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        # 2. Potentially nested block comment `/* ... */`
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+        # 3. Single-quoted string literal `'...'`
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append("''")
+            continue
+        # 4. Dollar-quoted string literal `$$...$$` or `$tag$...$tag$`
+        if ch == "$":
+            j = i + 1
+            if j < n and (sql[j] == "$" or sql[j].isalpha() or sql[j] == "_"):
+                while j < n and (sql[j].isalnum() or sql[j] == "_"):
+                    j += 1
+                if j < n and sql[j] == "$":
+                    tag = sql[i : j + 1]
+                    end_idx = sql.find(tag, j + 1)
+                    if end_idx != -1:
+                        i = end_idx + len(tag)
+                    else:
+                        i = n
+                    out.append("''")
+                    continue
+        # 5. Double-quoted identifier `"..."` -> unquoted identifier text
+        if ch == '"':
+            i += 1
+            ident_chars: list[str] = []
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        ident_chars.append('"')
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                ident_chars.append(sql[i])
+                i += 1
+            out.append("".join(ident_chars))
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out).lower()
+
+
 _FORBIDDEN_PII_TOKEN_RE = re.compile(
     r"\bstg_aeries__|\bstg_cde__schools\b|\braw_\w+\b|\w+_raw\b|\banalytics_for_hex\b"
     r"|\bfirst_name\b|\blast_name\b|\bdate_of_birth\b|\bstudent_id_raw\b"
@@ -371,22 +466,45 @@ def _validate_ast_node(node: object, allowed_schemas: set[str], cte_scope: set[s
 
         _collect_protected(node.get("from_table"))
         if protected_bindings:
-            for sel_item in node.get("select_list") or []:
-                if not isinstance(sel_item, dict):
-                    continue
-                if sel_item.get("type") == "STAR" or sel_item.get("class") == "STAR":
-                    rel = str(sel_item.get("relation_name") or "").strip().lower()
-                    if not rel or rel in protected_bindings:
-                        raise ValueError(
-                            "Wildcard SELECT * against protected table 'dim_students' is not allowed. "
-                            "Select only the specific non-PII columns you need."
-                        )
-                if sel_item.get("type") == "COLUMN_REF":
-                    col_names = [str(c).lower() for c in (sel_item.get("column_names") or [])]
+
+            def _check_protected_expr(expr_obj: object, *, inside_count: bool = False) -> None:
+                if isinstance(expr_obj, list):
+                    for item in expr_obj:
+                        _check_protected_expr(item, inside_count=inside_count)
+                    return
+                if not isinstance(expr_obj, dict):
+                    return
+                etype = expr_obj.get("type")
+                if etype == "SELECT_NODE":
+                    return
+                if etype == "STAR" or expr_obj.get("class") == "STAR":
+                    if not inside_count:
+                        rel = str(expr_obj.get("relation_name") or "").strip().lower()
+                        if not rel or rel in protected_bindings:
+                            raise ValueError(
+                                "Wildcard SELECT * against protected table 'dim_students' is not allowed. "
+                                "Select only the specific non-PII columns you need."
+                            )
+                if etype == "COLUMN_REF":
+                    col_names = [str(c).lower() for c in (expr_obj.get("column_names") or [])]
                     if len(col_names) == 1 and col_names[0] in protected_bindings:
                         raise ValueError(
                             "Whole-row struct selection against protected table 'dim_students' is not allowed."
                         )
+                    if col_names and col_names[-1] in _ALL_PII_COLUMN_NAMES:
+                        if len(col_names) == 1 or col_names[-2] in protected_bindings:
+                            raise ValueError(
+                                f"Forbidden PII identifier '{col_names[-1]}' against protected table 'dim_students' is not allowed."
+                            )
+                fn_name = str(expr_obj.get("function_name") or "").strip().lower()
+                child_in_count = inside_count or fn_name in ("count", "count_star")
+                for k, v in expr_obj.items():
+                    if k not in ("from_table", "cte_map"):
+                        _check_protected_expr(v, inside_count=child_in_count)
+
+            for k, v in node.items():
+                if k not in ("from_table", "cte_map"):
+                    _check_protected_expr(v)
 
     for key, val in node.items():
         if key != "cte_map":
@@ -498,7 +616,12 @@ def get_schema_info(
         if _is_blocked_table(table_name):
             continue
         key = f"{table_schema}.{table_name}"
-        if col_name.lower() in _get_pii_columns(key):
+        col_lower = col_name.lower()
+        if (
+            col_lower in _get_pii_columns(key)
+            or col_lower in {"student_key", "student_id_raw"}
+            or col_lower.endswith("_raw")
+        ):
             continue
         schema.setdefault(key, []).append((col_name, data_type, ""))
     return schema
@@ -583,14 +706,9 @@ def validate_sql(sql: str, conn: duckdb.DuckDBPyConnection | None = None) -> Non
     if not sql:
         raise ValueError("Empty SQL query — nothing to execute.")
 
-    # Strip string literals and comments FIRST so keywords inside string values
-    # (e.g., WHERE status = 'Updated') do not false-positive while DDL/DML and
-    # catalog-escape tokens in SQL code are always caught.
-    no_strings = _SINGLE_QUOTED_LITERAL_RE.sub("''", sql)
-    no_comments = _SQL_COMMENT_RE.sub(" ", no_strings)
-    normalized_lower = _DOUBLE_QUOTED_IDENT_RE.sub(
-        lambda m: m.group(1).replace('""', '"'), no_comments
-    ).lower()
+    # Strip comments, string/dollar literals, and unquote identifiers in a single
+    # left-to-right lexer pass so `-- '` comments never invert quote parity.
+    normalized_lower = _normalize_sql_for_static_checks(sql)
 
     # Forbidden tokens FIRST (DROP/INSERT/COPY don't need SELECT to be dangerous).
     for token in FORBIDDEN_TOKENS:
@@ -598,6 +716,9 @@ def validate_sql(sql: str, conn: duckdb.DuckDBPyConnection | None = None) -> Non
             raise ValueError(
                 f"Forbidden operation detected: '{token}'. Only SELECT queries are allowed."
             )
+
+    if ";" in normalized_lower.rstrip().rstrip(";"):
+        raise ValueError("Only a single SELECT statement is allowed.")
 
     if "select" not in normalized_lower:
         raise ValueError("Only SELECT queries are allowed. No SELECT found.")
@@ -645,7 +766,9 @@ def validate_sql(sql: str, conn: duckdb.DuckDBPyConnection | None = None) -> Non
 
     allowed = {s.lower() for s in get_exposed_schemas()}
     ast = _serialize_sql_ast(sql, conn=conn)
-    if ast is not None and not ast.get("error", False):
+    if ast is None:
+        raise ValueError("Unable to serialize SQL AST for read-only validation.")
+    if not ast.get("error", False):
         stmts = ast.get("statements") or []
         if len(stmts) != 1:
             raise ValueError("Only a single SELECT statement is allowed.")
@@ -658,15 +781,12 @@ def validate_sql(sql: str, conn: duckdb.DuckDBPyConnection | None = None) -> Non
             raise ValueError("Only a single read-only SELECT statement is allowed.")
         _validate_ast_node(stmt_node, allowed, {"_safe", "_base", "_desc"})
     else:
-        for qualifier in re.findall(
-            r"\b(?:from|join)\s+([a-z_][a-z0-9_]*)\s*\.\s*[a-z_][a-z0-9_]*",
-            normalized_lower,
-        ):
-            if qualifier not in allowed:
-                raise ValueError(
-                    f"Query references '{qualifier}', which is outside the exposed schemas "
-                    f"({', '.join(sorted(allowed))})."
-                )
+        err_type = str(ast.get("error_type") or "").strip().lower()
+        if err_type != "parser":
+            raise ValueError("Unsupported SQL construct in read-only warehouse query.")
+        if conn is None:
+            err_msg = str(ast.get("error_message") or "syntax error").strip()
+            raise ValueError(f"SQL validation failed: {err_msg}")
 
     pii_token_match = _FORBIDDEN_PII_TOKEN_RE.search(normalized_lower)
     if pii_token_match:

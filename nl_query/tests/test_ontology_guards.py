@@ -997,3 +997,89 @@ def test_hop2_empty_concept_allowlist_skips_metric_check():
     ok, errors = validate_hop2_genui({"archetype": "TimeSeriesChart"}, ctx)
     assert ok is True
     assert errors == []
+
+
+def test_wave1_blocks_pivot_columns_agg_window_tautology_and_empty_tables():
+    """Regression suite for Wave 1 (C2/L2): PIVOT/SUMMARIZE/UNPIVOT, COLUMNS(),
+    whole-row alias struct refs, STRING_AGG/MIN/window over restricted cols,
+    GREATEST(5, COUNT(*)) tautologies, and empty query_tables post-tool scope."""
+    for non_ro in (
+        "SELECT column_name FROM (SUMMARIZE main_staging.stg_finance)",
+        f"SELECT val FROM (UNPIVOT {FACT_TABLE} ON student_id_hash INTO NAME col VALUE val)",
+        f"SELECT * FROM (PIVOT {FACT_TABLE} ON school_code USING COUNT(*))",
+    ):
+        res = validate_hop1_sql(non_ro, COMPANION_CTX)
+        assert not res.is_valid, non_ro
+        assert "non_read_only_statement" in [v.kind for v in res.violations]
+
+    for col_star in (
+        f"SELECT COLUMNS('.*') FROM {FACT_TABLE} WHERE eligible_days >= 31 GROUP BY school_code {COMPANION_K_HAVING}",
+        f"SELECT to_json(COLUMNS('.*')) FROM {FACT_TABLE} WHERE eligible_days >= 31 GROUP BY school_code {COMPANION_K_HAVING}",
+    ):
+        res = validate_hop1_sql(col_star, COMPANION_CTX)
+        assert not res.is_valid, col_star
+        assert "wildcard_projection_blocked" in [v.kind for v in res.violations]
+
+    for leak_expr in (
+        "att",
+        "to_json(att)",
+        "STRING_AGG(student_id_hash, ',')",
+        "ARRAY_AGG(student_id_hash)",
+        "MIN(student_id_hash)",
+        "FIRST_VALUE(student_id_hash) OVER ()",
+    ):
+        res = validate_hop1_sql(
+            f"SELECT {leak_expr} AS leaked FROM {FACT_TABLE} AS att "
+            f"WHERE eligible_days >= 31 GROUP BY school_code {COMPANION_K_HAVING}",
+            COMPANION_CTX,
+        )
+        assert not res.is_valid, leak_expr
+        assert "restricted_column_projection" in [v.kind for v in res.violations], leak_expr
+
+    for tautology in (
+        "HAVING GREATEST(5, COUNT(DISTINCT student_id_hash)) >= 5",
+        "HAVING COALESCE(5, COUNT(*)) >= 5",
+    ):
+        res = validate_hop1_sql(
+            f"SELECT school_code, COUNT(DISTINCT student_id_hash) AS n FROM {FACT_TABLE} "
+            f"WHERE eligible_days >= 31 GROUP BY school_code {tautology}",
+            COMPANION_CTX,
+        )
+        assert not res.is_valid, tautology
+        assert "missing_k_anonymity_suppression" in [v.kind for v in res.violations]
+
+    # Empty query_tables=[] must degrade fail-closed (same as None), never disabling post-tool checks
+    post_res = validate_result_rows(
+        pd.DataFrame({"student_count": [2], "absence_rate": [145.0]}),
+        POST_CTX,
+        query_tables=[],
+    )
+    assert not post_res.is_valid
+    assert {v.kind for v in post_res.violations} == {"k_anonymity_breach", "rate_out_of_bounds"}
+
+    # Complex required_filters must not be satisfied by string literals or OR tautologies
+    complex_concept = _concept(
+        "metric.complex_filter",
+        "Complex Filter Metric",
+        "COUNT(*)",
+        [FACT_TABLE],
+        ["school_code IN ('S1', 'S2')"],
+        False,
+        "count",
+    )
+    complex_ctx = _packed([complex_concept], FACT_COLUMNS)
+    literal_bypass = validate_hop1_sql(
+        f"SELECT 'school_code IN (''S1'', ''S2'')' AS msg, COUNT(*) AS n FROM {FACT_TABLE}",
+        complex_ctx,
+    )
+    assert not literal_bypass.is_valid
+    or_bypass = validate_hop1_sql(
+        f"SELECT COUNT(*) AS n FROM {FACT_TABLE} WHERE school_code IN ('S1', 'S2') OR 1 = 1",
+        complex_ctx,
+    )
+    assert not or_bypass.is_valid
+    valid_complex = validate_hop1_sql(
+        f"SELECT COUNT(*) AS n FROM {FACT_TABLE} WHERE school_code IN ('S1', 'S2')",
+        complex_ctx,
+    )
+    assert valid_complex.is_valid
