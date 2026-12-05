@@ -5,6 +5,8 @@
 type: metrics_view
 title: "Chronic Absenteeism (CDE Dashboard)"
 model: cde_chronic_absenteeism
+description: "California School Dashboard Chronic Absenteeism indicator (TK–8) by school, district, county, and student group."
+ai_instructions: "Use this view for chronic absenteeism rate, chronically absent student count, eligible enrollment, and year-over-year change in chronic absence. Synonyms: chronic absence, absenteeism, truancy rate, missing 10% of days."
 
 dimensions:
   - name: cds_code
@@ -15,24 +17,27 @@ dimensions:
   - name: school_name
     label: "School Name"
     column: school_name
+    description: "Official California Department of Education school name"
 
   - name: district_name
     label: "District Name"
     column: district_name
+    description: "School district or Local Educational Agency (LEA) name"
 
   - name: county_name
     label: "County"
     column: county_name
+    description: "California county name"
 
   - name: aggregate_level
     label: "Aggregate Level"
     column: aggregate_level
-    description: "School or District"
+    description: "Reporting level: School, District (LEA), County, or State"
 
   - name: academic_year
     label: "Academic Year"
     column: academic_year
-    description: "Reporting year (e.g. 2025)"
+    description: "4-digit CDE Dashboard reporting year (e.g. '2025')"
 
   - name: student_group
     label: "Student Group"
@@ -42,42 +47,45 @@ dimensions:
   - name: student_group_type
     label: "Student Group Type"
     column: student_group_type
-    description: "all, race_ethnicity, program, or ela_additional"
+    description: "Subgroup category: all, race_ethnicity, program, or ela_additional"
 
   - name: performance_color
     label: "Performance Color"
     column: performance_color
-    description: "Red, Orange, Yellow, Green, Blue, or No Performance Color"
+    description: "Dashboard color tier: Red, Orange, Yellow, Green, Blue, or No Performance Color"
 
   - name: status_level
     label: "Status Level"
     column: status_level
-    description: "Very Low, Low, Medium, High, Very High, or No Data"
+    description: "Current-year status cut-score tier: Very Low, Low, Medium, High, Very High, or No Data"
 
   - name: change_level
     label: "Change Level"
     column: change_level
-    description: "Declined Significantly, Declined, Maintained, Increased, Increased Significantly, or No Data"
+    description: "Year-over-year change tier: Declined Significantly, Declined, Maintained, Increased, Increased Significantly, or No Data"
 
   - name: is_charter
     label: "Charter School"
     column: is_charter
+    description: "Boolean flag indicating whether the school is a charter school"
 
   - name: is_dass
     label: "DASS School"
     column: is_dass
+    description: "Boolean flag indicating Dashboard Alternative School Status (DASS)"
 
 measures:
   - name: status_value
     label: "Chronic Absence Rate (%)"
     expression: AVG(status_value)
     format_preset: humanize
-    description: "Current-year chronic absenteeism rate (lower is better)"
+    description: "Current-year chronic absenteeism rate in percent (lower is better)"
 
   - name: prior_status_value
     label: "Prior Year Rate (%)"
     expression: AVG(prior_status_value)
     format_preset: humanize
+    description: "Prior-year chronic absenteeism rate in percent"
 
   - name: change_value
     label: "Change (ppts)"
@@ -101,28 +109,34 @@ measures:
     label: "Schools / Entities"
     expression: COUNT(DISTINCT cds_code)
     format_preset: humanize
+    description: "Count of distinct schools or educational entities (CDS codes)"
 
   - name: red_count
     label: "Red Performance Count"
     expression: SUM(CASE WHEN performance_color = 'Red' THEN 1 ELSE 0 END)
     format_preset: humanize
+    description: "Count of rows in the Red (lowest) Dashboard performance tier"
 
   - name: orange_count
     label: "Orange Performance Count"
     expression: SUM(CASE WHEN performance_color = 'Orange' THEN 1 ELSE 0 END)
     format_preset: humanize
+    description: "Count of rows in the Orange Dashboard performance tier"
 
   - name: yellow_count
     label: "Yellow Performance Count"
     expression: SUM(CASE WHEN performance_color = 'Yellow' THEN 1 ELSE 0 END)
     format_preset: humanize
+    description: "Count of rows in the Yellow Dashboard performance tier"
 
   - name: green_count
     label: "Green Performance Count"
     expression: SUM(CASE WHEN performance_color = 'Green' THEN 1 ELSE 0 END)
     format_preset: humanize
+    description: "Count of rows in the Green Dashboard performance tier"
 
   - name: blue_count
     label: "Blue Performance Count"
     expression: SUM(CASE WHEN performance_color = 'Blue' THEN 1 ELSE 0 END)
     format_preset: humanize
+    description: "Count of rows in the Blue (highest) Dashboard performance tier"

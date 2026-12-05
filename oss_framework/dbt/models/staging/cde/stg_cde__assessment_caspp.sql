@@ -17,10 +17,10 @@
 
   Build cds_code from county/district/school codes via macro.
   Map student_group_id → reporting_category.
-  Source: cde_raw.cde_assessment_caspp
+  Source: cde_raw.cde_sbac_caaspp
 #}
 
-{% set cde_table = adapter.get_relation(database=target.database, schema='cde_raw', identifier='cde_assessment_caspp') %}
+{% set cde_table = adapter.get_relation(database=target.database, schema='cde_raw', identifier='cde_sbac_caaspp') %}
 
 {% if cde_table is none %}
 
@@ -69,7 +69,7 @@ WHERE 1 = 0
 {% else %}
 
 WITH source AS (
-    SELECT * FROM {{ source('cde_raw', 'cde_assessment_caspp') }}
+    SELECT * FROM {{ source('cde_raw', 'cde_sbac_caaspp') }}
 ),
 
 renamed AS (

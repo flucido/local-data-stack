@@ -67,7 +67,9 @@ export const KPIGrid: React.FC<ComponentProps> = ({ spec, rows }) => {
                     }`}
                   >
                     {isIncrease ? "+" : ""}
-                    {deltaVal.toFixed(1)}%
+                    {m.value_format === "percent"
+                      ? `${deltaVal.toFixed(1)}%`
+                      : formatMetricValue(deltaVal, m.value_format)}
                   </span>
                 ) : null}
               </div>

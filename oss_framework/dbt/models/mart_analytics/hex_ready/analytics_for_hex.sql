@@ -4,7 +4,7 @@
 
 {{ config(
     schema='features',
-    materialized='view',
+    materialized='table',
     tags=['features', 'hex', 'motherduck']
 ) }}
 

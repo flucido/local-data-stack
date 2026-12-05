@@ -198,7 +198,7 @@ export const PRESET_SCENARIOS: PresetScenario[] = [
       arguments: {
         explanation:
           "Aggregate average suspension rate and chronic absenteeism rate by reporting_category_label in 2023-24 from mart_cde_school_accountability.",
-        sql: "SELECT reporting_category_label, ROUND(AVG(su_suspension_rate_pct), 2) AS avg_suspension_rate, ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_chronic_absent_rate FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '2023-24' AND reporting_category IN ('RA','RB','RH','RW','SED','EL','TA') GROUP BY reporting_category_label ORDER BY avg_chronic_absent_rate DESC",
+        sql: "SELECT reporting_category_label, ROUND(AVG(su_suspension_rate_pct), 2) AS avg_suspension_rate, ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_chronic_absent_rate FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '2023-24' AND reporting_category IN ('RA','RB','RH','RW','SS','SE','TA') GROUP BY reporting_category_label ORDER BY avg_chronic_absent_rate DESC",
       },
     },
     hop2Call: {
@@ -431,7 +431,11 @@ export async function applyZeroLlmFilterBarMutation(
   currentState: TwoHopTurnState,
   baseSeedRows: Record<string, unknown>[],
   filters: FilterMutation[]
-): Promise<{ dataset: DecodedArrowDataset; filterLatencyMs: number }> {
+): Promise<{
+  dataset: DecodedArrowDataset;
+  resultSummary?: DuckDBResultSummary;
+  filterLatencyMs: number;
+}> {
   const start = performance.now();
   if (isWryBridgeAvailable() && window.sendRustRpc) {
     const resp = await window.sendRustRpc({
@@ -439,14 +443,21 @@ export async function applyZeroLlmFilterBarMutation(
       query_id_or_sql: currentState.resultSummary.query_id,
       filters,
     });
+    if (resp && resp.status === "error") {
+      throw new Error(
+        String(resp.message || resp.error_type || "Could not apply filters.")
+      );
+    }
     if (resp && resp.status === "ok" && resp.result_summary) {
       const summary = resp.result_summary as DuckDBResultSummary;
       const dataset = await fetchArrowDataset(summary.query_id);
       return {
         dataset,
+        resultSummary: summary,
         filterLatencyMs: Number((performance.now() - start).toFixed(2)),
       };
     }
+    throw new Error("Desktop host returned an invalid filter response.");
   }
 
   const filteredRows = applyClientFallbackFilters(baseSeedRows, filters);

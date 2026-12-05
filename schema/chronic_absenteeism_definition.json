@@ -40,7 +40,7 @@
             2
           ],
           "title": "Chronic Absence Rate (%)",
-          "query": "SELECT ROUND(AVG(CASE WHEN chronic_absence_flag = true THEN 100 ELSE 0 END), 1) as rate\n                            FROM main_analytics.v_chronic_absenteeism_risk",
+          "query": "SELECT ROUND(AVG(CASE WHEN chronic_absence_flag = 1 THEN 100 ELSE 0 END), 1) as rate\n                            FROM main_analytics.v_chronic_absenteeism_risk",
           "visualization_type": "gauge",
           "settings": {
             "min": 0,

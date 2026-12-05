@@ -33,14 +33,16 @@ log() {
     echo "[${timestamp}] [${level}] ${message}" | tee -a "$LOG_FILE"
 }
 
+LOCK_OWNED=0
+
 # Function: Cleanup on exit
 cleanup() {
     local exit_code=$?
     log "INFO" "Pipeline execution finished with exit code: ${exit_code}"
 
-    # Remove lock file
-    if [[ -f "$LOCK_FILE" ]]; then
-        rm -f "$LOCK_FILE"
+    # Only remove the lock if THIS process acquired it (PIPE-5)
+    if [[ "$LOCK_OWNED" -eq 1 && -d "$LOCK_FILE" ]]; then
+        rm -rf "$LOCK_FILE"
         log "INFO" "Released pipeline lock"
     fi
 
@@ -56,26 +58,31 @@ cleanup() {
     exit $exit_code
 }
 
-trap cleanup EXIT INT TERM
-
-# Function: Check for running pipeline
+# Function: Atomic lock acquisition (mkdir is atomic on POSIX filesystems)
 check_lock() {
-    if [[ -f "$LOCK_FILE" ]]; then
-        local pid
-        pid=$(cat "$LOCK_FILE")
+    if ! mkdir "$LOCK_FILE" 2>/dev/null; then
+        local pid=""
+        if [[ -f "${LOCK_FILE}/pid" ]]; then
+            pid=$(cat "${LOCK_FILE}/pid")
+        fi
 
-        if ps -p "$pid" > /dev/null 2>&1; then
+        if [[ -n "$pid" ]] && ps -p "$pid" > /dev/null 2>&1; then
             log "ERROR" "Pipeline already running (PID: ${pid})"
             log "ERROR" "If this is incorrect, remove ${LOCK_FILE}"
             exit 1
         else
-            log "WARN" "Stale lock file found (PID ${pid} not running), removing"
-            rm -f "$LOCK_FILE"
+            log "WARN" "Stale lock found (PID ${pid:-unknown} not running), removing"
+            rm -rf "$LOCK_FILE"
+            if ! mkdir "$LOCK_FILE" 2>/dev/null; then
+                log "ERROR" "Lost lock acquisition race to another pipeline instance"
+                exit 1
+            fi
         fi
     fi
 
-    # Create lock file with current PID
-    echo $$ > "$LOCK_FILE"
+    echo $$ > "${LOCK_FILE}/pid"
+    LOCK_OWNED=1
+    trap cleanup EXIT INT TERM
     log "INFO" "Acquired pipeline lock (PID: $$)"
 }
 
@@ -83,8 +90,14 @@ check_lock() {
 check_environment() {
     log "INFO" "Checking environment..."
 
-    # Check if .env file exists
-    if [[ ! -f "${PROJECT_ROOT}/.env" ]]; then
+    # Load .env if present so unattended cron jobs receive PII_SALT / PII_ENCRYPTION_KEY
+    if [[ -f "${PROJECT_ROOT}/.env" ]]; then
+        set -a
+        # shellcheck disable=SC1091
+        source "${PROJECT_ROOT}/.env"
+        set +a
+        log "INFO" "Loaded environment variables from ${PROJECT_ROOT}/.env"
+    else
         log "WARN" "No .env file found - pipeline will run in TEST MODE"
         log "WARN" "For production: cp .env.example .env and add credentials"
     fi

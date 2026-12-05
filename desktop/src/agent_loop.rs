@@ -1,6 +1,7 @@
 use crate::medallion::{DuckDBExecutionError, DuckDBResultSummary, MedallionEngine};
 use crate::schema_pruner::{
-    compile_hop1_gbnf, compile_hop2_gbnf, format_pruned_ddl, select_top_k_tables, SchemaCatalog,
+    compile_hop1_gbnf, compile_hop2_gbnf, format_pruned_ddl_ordered, select_top_k_tables_ordered,
+    SchemaCatalog,
 };
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -101,10 +102,10 @@ pub fn run_two_hop_agent_loop(
 ) -> Result<TwoHopExecutionTrace> {
     let start = Instant::now();
 
-    // Step 1: Top-K Schema Pruning (<800 tokens DDL)
-    let pruned_catalog = select_top_k_tables(question, catalog, top_k.max(1));
-    let pruned_tables: Vec<String> = pruned_catalog.keys().cloned().collect();
-    let pruned_ddl = format_pruned_ddl(&pruned_catalog);
+    // Step 1: Top-K Schema Pruning (<800 tokens DDL, preserving BM25 descending order)
+    let pruned_ordered = select_top_k_tables_ordered(question, catalog, top_k.max(1));
+    let pruned_tables: Vec<String> = pruned_ordered.iter().map(|(t, _)| t.clone()).collect();
+    let pruned_ddl = format_pruned_ddl_ordered(&pruned_ordered);
 
     // Step 2: Assemble KV-Cached ChatML Prefix
     let mut chatml_context = build_hop1_chatml_prefix(question, &pruned_ddl);
@@ -165,13 +166,24 @@ pub fn run_two_hop_agent_loop(
         .collect();
     let hop2_gbnf = compile_hop2_gbnf(&output_cols);
 
-    // Step 5: Sample Hop 2 (`render_workspace_ui`) reusing the active KV-cached conversation
-    let raw_hop2 = slm.generate_with_grammar(&chatml_context, &hop2_gbnf, GenerationHop::Hop2Ui)?;
-    let hop2_call: Value = serde_json::from_str(raw_hop2.trim())
-        .map_err(|e| anyhow!("Hop 2 output violated JSON grammar: {e}"))?;
-
-    // Verify Hop 2 column bindings against output_cols
-    validate_hop2_column_bindings(&hop2_call, &output_cols)?;
+    // Step 5: Sample Hop 2 (`render_workspace_ui`) reusing the active KV-cached conversation.
+    // If the model returns invalid JSON or hallucinates a column binding, fall back safely
+    // to deterministic UI synthesis over the actual DuckDB result summary.
+    let hop2_call: Value = match slm
+        .generate_with_grammar(&chatml_context, &hop2_gbnf, GenerationHop::Hop2Ui)
+        .and_then(|raw_hop2| {
+            let parsed: Value = serde_json::from_str(raw_hop2.trim())
+                .map_err(|e| anyhow!("Hop 2 output violated JSON grammar: {e}"))?;
+            validate_hop2_column_bindings(&parsed, &output_cols)?;
+            Ok(parsed)
+        }) {
+        Ok(valid) => valid,
+        Err(_) => {
+            let fallback = synthesize_hop2_from_chatml(&chatml_context);
+            validate_hop2_column_bindings(&fallback, &output_cols)?;
+            fallback
+        }
+    };
 
     let total_latency_ms = (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
@@ -254,6 +266,9 @@ pub fn validate_hop2_column_bindings(hop2_call: &Value, allowed_columns: &[Strin
                         check_col(vc, &ctx)?;
                     }
                 }
+                if let Some(sc) = comp.get("series_column").and_then(|v| v.as_str()) {
+                    check_col(sc, &ctx)?;
+                }
             }
             "BudgetVarianceChart" => {
                 for field in ["category_column", "actual_column", "budget_column", "variance_column"] {
@@ -267,6 +282,13 @@ pub fn validate_hop2_column_bindings(hop2_call: &Value, allowed_columns: &[Strin
                     for c in cols.iter().filter_map(|v| v.as_str()) {
                         check_col(c, &ctx)?;
                     }
+                }
+                if let Some(sort_col) = comp
+                    .get("default_sort")
+                    .and_then(|ds| ds.get("column"))
+                    .and_then(|v| v.as_str())
+                {
+                    check_col(sort_col, &ctx)?;
                 }
             }
             "FilterBar" => {
@@ -286,6 +308,17 @@ pub fn validate_hop2_column_bindings(hop2_call: &Value, allowed_columns: &[Strin
     Ok(())
 }
 
+/// Extract the content of the last `<|im_start|>user\n...<|im_end|>` block from a ChatML prompt,
+/// preventing system DDL table names from polluting keyword routing.
+pub fn extract_last_user_turn(chatml_prompt: &str) -> &str {
+    const USER_MARKER: &str = "<|im_start|>user\n";
+    if let Some(pos) = chatml_prompt.rfind(USER_MARKER) {
+        let after = &chatml_prompt[pos + USER_MARKER.len()..];
+        return after.split("<|im_end|>").next().unwrap_or(after).trim();
+    }
+    chatml_prompt.trim()
+}
+
 /// Deterministic Heuristic Two-Hop Backend used when no GGUF server is attached or during offline smoke tests.
 pub struct DeterministicTwoHopBackend;
 
@@ -300,7 +333,7 @@ impl SlmBackend for DeterministicTwoHopBackend {
         _gbnf_grammar: &str,
         hop: GenerationHop,
     ) -> Result<String> {
-        let lower = chatml_prompt.to_lowercase();
+        let lower = extract_last_user_turn(chatml_prompt).to_lowercase();
         match hop {
             GenerationHop::Hop1Sql { .. } => {
                 let (explanation, sql) = if lower.contains("subgroup") || lower.contains("accountability") {
@@ -376,7 +409,7 @@ impl LocalSlmBackend {
         gbnf_grammar: &str,
     ) -> Result<String> {
         let mut stream = TcpStream::connect_timeout(addr, Duration::from_millis(200))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
         let body_json = serde_json::to_vec(&json!({
@@ -393,9 +426,12 @@ impl LocalSlmBackend {
         } else {
             path
         };
+        let host_header = match addr.ip() {
+            std::net::IpAddr::V4(ip) => format!("{ip}:{}", addr.port()),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]:{}", addr.port()),
+        };
         let req_header = format!(
-            "POST {req_path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            addr.port(),
+            "POST {req_path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body_json.len()
         );
         let mut full_req = Vec::with_capacity(req_header.len() + body_json.len());
@@ -407,12 +443,24 @@ impl LocalSlmBackend {
         let mut resp_bytes = Vec::new();
         stream.read_to_end(&mut resp_bytes)?;
         let resp_str = String::from_utf8_lossy(&resp_bytes);
-        let (headers, body) = resp_str
+        let (headers, raw_body) = resp_str
             .split_once("\r\n\r\n")
             .ok_or_else(|| anyhow!("Invalid HTTP response from local SLM server"))?;
         if !headers.starts_with("HTTP/1.1 200") && !headers.starts_with("HTTP/1.0 200") {
             return Err(anyhow!("Local SLM server returned non-200 status"));
         }
+
+        let is_chunked = headers.lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+        });
+        let decoded_body: String;
+        let body = if is_chunked {
+            decoded_body = decode_http_chunked(raw_body)?;
+            decoded_body.as_str()
+        } else {
+            raw_body
+        };
 
         let parsed: Value = serde_json::from_str(body.trim())?;
         if let Some(content) = parsed.get("content").and_then(|v| v.as_str()) {
@@ -467,6 +515,31 @@ impl SlmBackend for LocalSlmBackend {
         }
         DeterministicTwoHopBackend.generate_with_grammar(chatml_prompt, gbnf_grammar, hop)
     }
+}
+
+fn decode_http_chunked(input: &str) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = input;
+    loop {
+        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
+            return Err(anyhow!("Malformed HTTP chunked response: missing size CRLF"));
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| anyhow!("Malformed HTTP chunk size: '{size_hex}'"))?;
+        if chunk_len == 0 {
+            break;
+        }
+        if after_size.len() < chunk_len {
+            return Err(anyhow!("Truncated HTTP chunked response"));
+        }
+        out.push_str(&after_size[..chunk_len]);
+        let remainder = &after_size[chunk_len..];
+        rest = remainder
+            .strip_prefix("\r\n")
+            .ok_or_else(|| anyhow!("Malformed HTTP chunk terminator"))?;
+    }
+    Ok(out)
 }
 
 fn parse_loopback_endpoint(raw: &str) -> Option<(SocketAddr, String)> {
@@ -580,6 +653,22 @@ pub fn synthesize_hop2_from_chatml(chatml_prompt: &str) -> Value {
                 }
             });
         }
+
+        if !col_names.is_empty() {
+            return json!({
+                "tool": "render_workspace_ui",
+                "arguments": {
+                    "title": "Analytical Result",
+                    "narrative_summary": format!("Showing {} ({} rows).", col_names.join(", "), summary.row_count),
+                    "components": [
+                        {
+                            "component": "DataTable",
+                            "columns": col_names
+                        }
+                    ]
+                }
+            });
+        }
     }
 
     json!({
@@ -587,7 +676,12 @@ pub fn synthesize_hop2_from_chatml(chatml_prompt: &str) -> Value {
         "arguments": {
             "title": "Analytical Result",
             "narrative_summary": "Query executed.",
-            "components": []
+            "components": [
+                {
+                    "component": "DataTable",
+                    "columns": []
+                }
+            ]
         }
     })
 }

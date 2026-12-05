@@ -39,23 +39,23 @@ class PipelineOrchestrator:
         self.prod_db_path = Path(
             db_path or os.getenv("DUCKDB_DATABASE_PATH") or default_db
         ).resolve()
-        # Blue/green building file must have a single-dot basename: dbt-duckdb
-        # derives the ref catalog name via os.path.splitext (strips only the final
-        # extension -> "analytics.duckdb" for "analytics.duckdb.building"), while
-        # DuckDB names the attached catalog by stripping from the first dot
-        # ("analytics"). Refs compiled against the splitext name do not bind and
-        # dbt dies with: Binder Error: Catalog "analytics.duckdb" does not exist!
-        # Sanitizing the stem guarantees exactly one dot in the building basename,
-        # so both derivations agree regardless of the prod filename.
-        building_stem = self.prod_db_path.stem.replace(".", "_")
-        self.building_db_path = self.prod_db_path.with_name(f"{building_stem}_building.duckdb")
+        # Stage the blue/green shadow build inside a sibling `.building/`
+        # directory keeping the EXACT same basename as `prod_db_path` (PIPE-1).
+        # DuckDB derives the catalog name from the filename stem; keeping
+        # `analytics.duckdb` identical during build and after `os.replace()`
+        # guarantees every dbt-compiled 3-part view reference binds cleanly
+        # after the atomic swap instead of dying with
+        # `Catalog "analytics_building" does not exist!`.
+        self.building_dir = self.prod_db_path.parent / ".building"
+        self.building_db_path = self.building_dir / self.prod_db_path.name
         self._active_db_path = self.prod_db_path
         # Resolve dbt: prefer DBT_COMMAND env var, then venv dbt, then system dbt
         venv_dbt = str(self.project_root / ".venv" / "bin" / "dbt")
         self.dbt_executable = (
             os.getenv("DBT_COMMAND")
+            or (venv_dbt if Path(venv_dbt).exists() else None)
             or shutil.which("dbt")
-            or (venv_dbt if Path(venv_dbt).exists() else "dbt")
+            or "dbt"
         )
         self.python_executable = sys.executable
         self.start_time = datetime.now()
@@ -171,7 +171,8 @@ class PipelineOrchestrator:
 
         if excel_pipeline.exists():
             success = success and self.run_command(
-                f"{self.python_executable} {excel_pipeline}", "Excel imports ingestion (dlt)"
+                f"{self.python_executable} {excel_pipeline} duckdb",
+                "Excel imports ingestion (dlt)",
             )
         else:
             self.log(f"Skipping: {excel_pipeline} not found", "WARNING")
@@ -303,11 +304,24 @@ class PipelineOrchestrator:
         self.log("╚═══════════════════════════════════════════════════╝")
 
         self.prod_db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.building_dir.mkdir(parents=True, exist_ok=True)
         for stale in (self.building_db_path, Path(f"{self.building_db_path}.wal")):
             if stale.exists():
                 stale.unlink()
         if self.prod_db_path.exists():
             shutil.copy2(self.prod_db_path, self.building_db_path)
+            # Drop legacy orphaned student-grain table if moved out of main_analytics (SEC-5)
+            try:
+                import duckdb
+
+                cleanup_con = duckdb.connect(str(self.building_db_path))
+                try:
+                    cleanup_con.execute("DROP TABLE IF EXISTS main_analytics.analytics_for_hex")
+                    cleanup_con.execute("DROP VIEW IF EXISTS main_analytics.analytics_for_hex")
+                finally:
+                    cleanup_con.close()
+            except Exception as exc:
+                self.log(f"Skipping pre-build orphan cleanup: {exc}", "WARNING")
 
         prev_env_db = os.environ.get("DUCKDB_DATABASE_PATH")
         self._active_db_path = self.building_db_path

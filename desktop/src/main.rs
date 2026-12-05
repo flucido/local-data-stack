@@ -30,10 +30,14 @@ fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     let repo_root = resolve_repo_root();
     let bronze_path = repo_root.join("data").join("bronze_k12.db");
-    let edu_warehouse = repo_root
-        .join("oss_framework")
-        .join("data")
-        .join("analytics.duckdb");
+    let edu_warehouse = env::var("LFED_WAREHOUSE_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            repo_root
+                .join("oss_framework")
+                .join("data")
+                .join("analytics.duckdb")
+        });
 
     let mut catalog = load_unified_schema(&repo_root);
     let engine = Arc::new(MedallionEngine::new(
@@ -107,17 +111,19 @@ fn main() -> Result<()> {
               const requestId = cmdObj.request_id || ('req_' + Math.random().toString(36).slice(2));
               const msg = Object.assign({}, cmdObj, { request_id: requestId });
               return new Promise((resolve, reject) => {
+                if (!(window.ipc && window.ipc.postMessage)) {
+                  reject(new Error('Desktop IPC bridge is not available.'));
+                  return;
+                }
                 const timer = setTimeout(() => {
                   delete window.__ipcCallbacks[requestId];
-                  reject(new Error('Desktop query timed out after 30 seconds.'));
-                }, 30000);
+                  reject(new Error('Desktop query timed out after 90 seconds.'));
+                }, 90000);
                 window.__ipcCallbacks[requestId] = function(payload) {
                   clearTimeout(timer);
                   resolve(payload);
                 };
-                if (window.ipc && window.ipc.postMessage) {
-                  window.ipc.postMessage(JSON.stringify(msg));
-                }
+                window.ipc.postMessage(JSON.stringify(msg));
               });
             };
             "#,

@@ -26,11 +26,14 @@ const JOIN_KEYS: &[&str] = &[
     "cds_code",
     "school_id",
     "academic_year",
+    "school_year",
     "county_code",
     "district_code",
     "school_code",
     "reporting_category",
     "primary_race",
+    "course_id",
+    "teacher_id_hash",
 ];
 
 fn domain_synonyms(token: &str) -> &'static [&'static str] {
@@ -43,50 +46,76 @@ fn domain_synonyms(token: &str) -> &'static [&'static str] {
             "ca_chronic_absent_rate_pct",
             "v_chronic_absenteeism_risk",
         ],
-        "absenteeism" => &[
+        "absenteeism" | "chronic" => &[
             "chronic",
             "attendance",
             "mart_cde_school_accountability",
-            "stg_cde__chronic_absenteeism",
+            "ca_chronic_absent_rate_pct",
             "v_chronic_absenteeism_risk",
+            "chronic_absence_flag",
         ],
         "attendance" => &[
             "fact_attendance",
             "attendance_rate",
             "days_enrolled",
             "days_absent",
-            "unexcused_absences",
+            "days_present",
+            "days_unexcused",
+            "days_tardy",
         ],
-        "suspend" | "suspension" => &[
+        "truancy" | "tardy" => &[
+            "fact_attendance",
+            "days_truancy",
+            "days_unexcused",
+            "days_tardy",
+        ],
+        "suspend" | "suspension" | "suspensions" => &[
             "discipline",
             "fact_discipline",
             "incident_type",
             "suspension_days",
             "su_suspension_rate_pct",
-            "stg_cde__suspension",
+            "su_total_suspensions",
             "mart_cde_school_accountability",
         ],
-        "expel" | "expulsion" => &[
-            "stg_cde__expulsion",
-            "exp_total_expulsions",
+        "discipline" | "incident" | "incidents" => &[
+            "fact_discipline",
+            "incident_type",
+            "severity",
+            "suspension_days",
+            "serious_incident_flag",
+            "avg_discipline_incidents",
+        ],
+        "expel" | "expulsion" | "expulsions" => &[
+            "ex_total_expulsions",
+            "ex_expulsion_rate_pct",
             "mart_cde_school_accountability",
         ],
-        "restraint" | "seclusion" => &[
-            "stg_cde__restraint_seclusion",
-            "mechanical_restraint_count",
-            "physical_restraint_count",
-            "seclusion_count",
+        "restraint" | "restraints" | "seclusion" => &[
+            "rs_mechanical_restraints",
+            "rs_physical_restraints",
+            "rs_seclusion",
+            "mart_cde_school_accountability",
         ],
-        "meal" | "lunch" | "poverty" | "frpm" => &[
+        "meal" | "lunch" | "poverty" | "frpm" | "disadvantaged" => &[
             "frpm",
             "free_reduced_lunch_flag",
+            "sed_status",
             "frpm_free_pct_k12",
-            "stg_cde__frpm",
+            "mart_cde_school_accountability",
+            "reporting_category",
+            "se",
         ],
-        "homeless" | "dwelling" => &[
+        "homeless" | "dwelling" | "shelter" => &[
             "homeless_flag",
-            "stg_cde__homeless_enrollment",
-            "homeless_student_enrollment",
+            "hs_homeless_count",
+            "hs_shelters_pct",
+            "mart_cde_school_accountability",
+        ],
+        "foster" => &[
+            "foster_care_flag",
+            "reporting_category",
+            "mart_cde_school_accountability",
         ],
         "hispanic" | "race" | "ethnicity" | "equity" => &[
             "reporting_category",
@@ -96,12 +125,27 @@ fn domain_synonyms(token: &str) -> &'static [&'static str] {
             "v_equity_outcomes_by_demographics",
             "rh",
         ],
-        "english" | "learner" | "ell" => &[
+        "english" | "learner" | "ell" | "elpac" | "elpi" | "reclassified" => &[
             "ell_status",
             "home_language",
             "reporting_category",
             "el",
             "dim_student_demographics",
+            "mart_cde_school_accountability",
+        ],
+        "sped" | "disability" | "disabilities" | "iep" => &[
+            "sped_status",
+            "special_education_flag",
+            "dim_students",
+            "dim_student_demographics",
+            "reporting_category",
+            "sd",
+        ],
+        "wellbeing" | "risk" => &[
+            "v_wellbeing_risk_profiles",
+            "v_chronic_absenteeism_risk",
+            "risk_level",
+            "risk_score",
         ],
         "gpa" | "grade" | "course" => &[
             "fact_academic_records",
@@ -112,17 +156,12 @@ fn domain_synonyms(token: &str) -> &'static [&'static str] {
             "school_summary",
             "equity_by_race",
         ],
-        "caspp" | "assessment" | "math" | "ela" | "proficiency" => &[
-            "stg_cde__assessment_caspp",
-            "pct_met_and_above",
-            "pct_exceeded",
-            "test_id",
-            "mean_scale_score",
-        ],
-        "staff" | "teacher" => &[
-            "stg_cde__staff_demo",
-            "school_name",
-            "district_name",
+        "caspp" | "caaspp" | "sbac" | "assessment" | "math" | "ela" | "proficiency" => &[
+            "mart_cde_school_accountability",
+            "sbac_pct_standard_met_above",
+            "sbac_mean_scale_score",
+            "ela_dfs",
+            "math_dfs",
         ],
         "school" | "district" | "county" => &[
             "dim_schools",
@@ -301,18 +340,30 @@ pub fn score_tables_bm25(question: &str, catalog: &SchemaCatalog) -> Vec<(String
     final_scores
 }
 
-pub fn select_top_k_tables(question: &str, catalog: &SchemaCatalog, k: usize) -> SchemaCatalog {
+pub fn select_top_k_tables_ordered(
+    question: &str,
+    catalog: &SchemaCatalog,
+    k: usize,
+) -> Vec<(String, Vec<TableColumn>)> {
     let ranked = score_tables_bm25(question, catalog);
-    let mut pruned = SchemaCatalog::new();
+    let mut ordered = Vec::new();
     for (t_name, _) in ranked.into_iter().take(k.max(1)) {
         if let Some(cols) = catalog.get(&t_name) {
-            pruned.insert(t_name, cols.clone());
+            ordered.push((t_name, cols.clone()));
         }
+    }
+    ordered
+}
+
+pub fn select_top_k_tables(question: &str, catalog: &SchemaCatalog, k: usize) -> SchemaCatalog {
+    let mut pruned = SchemaCatalog::new();
+    for (t_name, cols) in select_top_k_tables_ordered(question, catalog, k) {
+        pruned.insert(t_name, cols);
     }
     pruned
 }
 
-pub fn format_pruned_ddl(pruned: &SchemaCatalog) -> String {
+pub fn format_pruned_ddl_ordered(pruned: &[(String, Vec<TableColumn>)]) -> String {
     let mut lines = vec!["AVAILABLE WAREHOUSE TABLES (TOP-K PRUNED):".to_string()];
     for (idx, (t_name, cols)) in pruned.iter().enumerate() {
         let col_strs: Vec<String> = cols
@@ -323,7 +374,7 @@ pub fn format_pruned_ddl(pruned: &SchemaCatalog) -> String {
                     let samples: Vec<String> = c
                         .sample_values
                         .iter()
-                        .take(8)
+                        .take(4)
                         .map(|s| format!("'{s}'"))
                         .collect();
                     base.push_str(&format!(" [e.g. {}]", samples.join(", ")));
@@ -336,18 +387,27 @@ pub fn format_pruned_ddl(pruned: &SchemaCatalog) -> String {
     lines.join("\n")
 }
 
+pub fn format_pruned_ddl(pruned: &SchemaCatalog) -> String {
+    let ordered: Vec<(String, Vec<TableColumn>)> = pruned
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    format_pruned_ddl_ordered(&ordered)
+}
+
 pub fn compile_hop1_gbnf() -> String {
     r#"# Hop 1 GBNF Grammar: execute_duckdb_query
 # Enforces valid JSON tool call and read-only SELECT / WITH prefix
 
 root ::= ws "{" ws "\"tool\"" ws ":" ws "\"execute_duckdb_query\"" ws "," ws "\"arguments\"" ws ":" ws arguments ws "}" ws
 
-arguments ::= "{" ws "\"explanation\"" ws ":" ws string ws "," ws "\"sql\"" ws ":" ws sql-string ws "}"
+arguments ::= "{" ws "\"explanation\"" ws ":" ws nonempty-string ws "," ws "\"sql\"" ws ":" ws sql-string ws "}"
 
-sql-string ::= "\"" sql-prefix sql-char* "\""
+sql-string ::= "\"" sql-prefix sql-char+ "\""
 sql-prefix ::= ("SELECT" | "select" | "WITH" | "with") " "
 sql-char ::= [^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4})
 
+nonempty-string ::= "\"" char+ "\""
 string ::= "\"" char* "\""
 char ::= [^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4})
 
@@ -381,14 +441,14 @@ pub fn compile_hop2_gbnf(columns: &[String]) -> String {
 
 root ::= ws "{{" ws "\"tool\"" ws ":" ws "\"render_workspace_ui\"" ws "," ws "\"arguments\"" ws ":" ws arguments ws "}}" ws
 
-arguments ::= "{{" ws "\"title\"" ws ":" ws string ws "," ws "\"narrative_summary\"" ws ":" ws string ws "," ws "\"components\"" ws ":" ws component-list ws "}}"
+arguments ::= "{{" ws "\"title\"" ws ":" ws nonempty-string ws "," ws "\"narrative_summary\"" ws ":" ws nonempty-string ws "," ws "\"components\"" ws ":" ws component-list ws "}}"
 
 component-list ::= "[" ws component (ws "," ws component){{0,3}} ws "]"
 
 component ::= kpi-grid | time-series-chart | category-bar-chart | budget-variance-chart | data-table | filter-bar
 
 kpi-grid ::= "{{" ws "\"component\"" ws ":" ws "\"KPIGrid\"" ws "," ws "\"metrics\"" ws ":" ws "[" ws kpi-metric (ws "," ws kpi-metric){{0,3}} ws "]" ws "}}"
-kpi-metric ::= "{{" ws "\"label\"" ws ":" ws string ws "," ws "\"value_column\"" ws ":" ws column-name ws "," ws "\"value_format\"" ws ":" ws value-format (ws "," ws "\"delta_column\"" ws ":" ws column-name)? ws "}}"
+kpi-metric ::= "{{" ws "\"label\"" ws ":" ws nonempty-string ws "," ws "\"value_column\"" ws ":" ws column-name ws "," ws "\"value_format\"" ws ":" ws value-format (ws "," ws "\"delta_column\"" ws ":" ws column-name)? ws "}}"
 
 time-series-chart ::= "{{" ws "\"component\"" ws ":" ws "\"TimeSeriesChart\"" ws "," ws "\"chart_variant\"" ws ":" ws ts-variant ws "," ws "\"x_column\"" ws ":" ws column-name ws "," ws "\"y_columns\"" ws ":" ws col-list-1-3 (ws "," ws "\"series_column\"" ws ":" ws column-name)? ws "," ws "\"value_format\"" ws ":" ws value-format ws "}}"
 ts-variant ::= "\"line\"" | "\"area\"" | "\"stacked_bar\"" | "\"bar\""
@@ -402,7 +462,7 @@ data-table ::= "{{" ws "\"component\"" ws ":" ws "\"DataTable\"" ws "," ws "\"co
 sort-spec ::= "{{" ws "\"column\"" ws ":" ws column-name ws "," ws "\"direction\"" ws ":" ws ("\"asc\"" | "\"desc\"") ws "}}"
 
 filter-bar ::= "{{" ws "\"component\"" ws ":" ws "\"FilterBar\"" ws "," ws "\"controls\"" ws ":" ws "[" ws filter-control (ws "," ws filter-control){{0,3}} ws "]" ws "}}"
-filter-control ::= "{{" ws "\"column\"" ws ":" ws column-name ws "," ws "\"control_type\"" ws ":" ws control-type ws "," ws "\"label\"" ws ":" ws string ws "}}"
+filter-control ::= "{{" ws "\"column\"" ws ":" ws column-name ws "," ws "\"control_type\"" ws ":" ws control-type ws "," ws "\"label\"" ws ":" ws nonempty-string ws "}}"
 control-type ::= "\"date_range\"" | "\"multi_select\"" | "\"single_select\"" | "\"numeric_range\"" | "\"search\""
 
 value-format ::= "\"currency\"" | "\"percent\"" | "\"integer\"" | "\"decimal\"" | "\"raw\""
@@ -412,6 +472,7 @@ col-list-any ::= "[" ws column-name (ws "," ws column-name)* ws "]"
 
 column-name ::= {col_rule}
 
+nonempty-string ::= "\"" char+ "\""
 string ::= "\"" char* "\""
 char ::= [^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{{4}})
 
