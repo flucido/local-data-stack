@@ -40,22 +40,19 @@ dependencies = [
     "pyarrow>=12.0.0",
     "numpy>=1.24.0",
     "openpyxl>=3.1.0",
-    "deltalake>=0.10.0",
 
     # Resilience & Observability
     "tenacity>=8.2.0",
     "structlog>=23.0.0",
 
-    # Note: no sqlalchemy/psycopg2/flask/fastapi/passlib here. All were declared
-    # but never imported by this package. sqlalchemy is used only by the example
-    # SIS package template's setup notebook, which ships its own
-    # requirements.txt.
+    # Note: no sqlalchemy/psycopg2/flask/fastapi/passlib/deltalake/pydantic/tqdm
+    # here. All were declared but never imported by this package. sqlalchemy and
+    # tqdm are used only by the example SIS package template's setup notebook,
+    # which ships its own requirements.txt.
 
     # Utilities
     "python-dotenv>=1.2.2",
-    "pydantic>=2.0.0",
     "requests>=2.33.0",
-    "tqdm>=4.65.0",
 
     # NL query layer (ontology guardrails): DuckDB-dialect SQL AST
     # parsing for the pre-tool guard (nl_query/ontology_guards.py).
