@@ -44,7 +44,8 @@ _PLACEHOLDER_SALTS = {
 
 def _validate_salt(salt: str) -> str:
     if (
-        len(salt) < 16
+        not isinstance(salt, str)
+        or len(salt) < 16
         or salt.lower() in _PLACEHOLDER_SALTS
         or salt.lower().startswith("replace_with_")
     ):

@@ -12,6 +12,7 @@ No cloud dependencies. All processing happens locally with DuckDB.
 """
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -129,7 +130,7 @@ class PipelineOrchestrator:
 
     def dbt_command(self, args: str) -> str:
         """Build a dbt command using the current environment."""
-        return f"{self.dbt_executable} {args} --project-dir . --profiles-dir ."
+        return f"{shlex.quote(self.dbt_executable)} {args} --project-dir . --profiles-dir ."
 
     def stage1_ingestion(self) -> bool:
         """
@@ -163,7 +164,7 @@ class PipelineOrchestrator:
             # rebuild). The duckdb destination merges on primary keys and
             # refresh="drop_sources" makes Stage 1 a deterministic full reload.
             success = success and self.run_command(
-                f"{self.python_executable} {aeries_pipeline} duckdb --refresh",
+                f"{shlex.quote(self.python_executable)} {shlex.quote(str(aeries_pipeline))} duckdb --refresh",
                 "Aeries API ingestion (dlt)",
             )
         else:
@@ -171,7 +172,7 @@ class PipelineOrchestrator:
 
         if excel_pipeline.exists():
             success = success and self.run_command(
-                f"{self.python_executable} {excel_pipeline} duckdb",
+                f"{shlex.quote(self.python_executable)} {shlex.quote(str(excel_pipeline))} duckdb",
                 "Excel imports ingestion (dlt)",
             )
         else:
@@ -179,7 +180,7 @@ class PipelineOrchestrator:
 
         if cde_pipeline.exists():
             success = success and self.run_command(
-                f"{self.python_executable} {cde_pipeline}",
+                f"{shlex.quote(self.python_executable)} {shlex.quote(str(cde_pipeline))}",
                 "CDE public data ingestion (dlt)",
             )
         else:
@@ -272,7 +273,7 @@ class PipelineOrchestrator:
             return False
 
         return self.run_command(
-            f"{self.python_executable} {export_script}",
+            f"{shlex.quote(self.python_executable)} {shlex.quote(str(export_script))}",
             "Export analytics views to Parquet for Rill dashboards",
         )
 
@@ -309,6 +310,18 @@ class PipelineOrchestrator:
             if stale.exists():
                 stale.unlink()
         if self.prod_db_path.exists():
+            # Best-effort checkpoint on prod before copying so .wal changes are flushed
+            try:
+                import duckdb
+
+                pre_con = duckdb.connect(str(self.prod_db_path))
+                try:
+                    pre_con.execute("CHECKPOINT")
+                finally:
+                    pre_con.close()
+            except Exception as exc:
+                self.log(f"Skipping pre-copy prod checkpoint: {exc}", "WARNING")
+
             shutil.copy2(self.prod_db_path, self.building_db_path)
             # Drop legacy orphaned student-grain table if moved out of main_analytics (SEC-5)
             try:
@@ -359,12 +372,23 @@ class PipelineOrchestrator:
                 self.log("Pipeline failed at Stage 4 (Export)", "ERROR")
                 return False
 
-            # Atomic Blue/Green DuckDB swap
+            # Atomic Blue/Green DuckDB swap: flush building WAL into main file and
+            # remove any stale prod .wal BEFORE os.replace so readers never replay an old WAL.
             if self.building_db_path.exists():
-                os.replace(self.building_db_path, self.prod_db_path)
+                try:
+                    import duckdb
+
+                    ckpt_con = duckdb.connect(str(self.building_db_path))
+                    try:
+                        ckpt_con.execute("FORCE CHECKPOINT")
+                    finally:
+                        ckpt_con.close()
+                except Exception as exc:
+                    self.log(f"Skipping pre-swap building checkpoint: {exc}", "WARNING")
                 wal_prod = Path(f"{self.prod_db_path}.wal")
                 if wal_prod.exists():
                     wal_prod.unlink()
+                os.replace(self.building_db_path, self.prod_db_path)
 
             elapsed = datetime.now() - self.start_time
             self.log("╔═══════════════════════════════════════════════════╗")

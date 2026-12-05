@@ -149,6 +149,7 @@ DELETE FROM aeries_stage1.raw_attendance WHERE student_id = '<raw_student_id>';
 DELETE FROM aeries_stage1.raw_academic_records WHERE student_id = '<raw_student_id>';
 DELETE FROM aeries_stage1.raw_discipline WHERE student_id = '<raw_student_id>';
 DELETE FROM aeries_stage1.raw_enrollment WHERE student_id = '<raw_student_id>';
+DROP SCHEMA IF EXISTS aeries_stage1_staging CASCADE;
 DELETE FROM main_privacy_sensitive.priv_pii_lookup_table WHERE student_id_hash = '<hmac_hash>';
 ```
 

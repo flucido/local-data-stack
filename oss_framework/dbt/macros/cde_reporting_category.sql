@@ -124,10 +124,71 @@
 #}
 
 {% macro cde_reporting_category_flags(column_name='reporting_category') %}
-        CASE WHEN {{ column_name }} LIKE 'R%' THEN TRUE ELSE FALSE END as is_race_ethnicity_subgroup,
+        CASE WHEN {{ column_name }} IN ('RA', 'RB', 'RD', 'RF', 'RH', 'RI', 'RP', 'RT', 'RW', 'AA', 'AI', 'AS', 'FI', 'HI', 'PI', 'WH', 'MR') THEN TRUE ELSE FALSE END as is_race_ethnicity_subgroup,
         CASE WHEN {{ column_name }} IN ('GM', 'GF', 'GX', 'GZ') THEN TRUE ELSE FALSE END as is_gender_subgroup,
-        CASE WHEN {{ column_name }} IN ('SE', 'SD', 'SS', 'SM', 'SF', 'SH') THEN TRUE ELSE FALSE END as is_atrisk_subgroup,
+        CASE WHEN {{ column_name }} IN ('SE', 'SD', 'SS', 'SM', 'SF', 'SH', 'EL', 'SED', 'SWD', 'FOS', 'HOM', 'LTEL') THEN TRUE ELSE FALSE END as is_atrisk_subgroup,
         CASE WHEN {{ column_name }} LIKE 'GR%' THEN TRUE ELSE FALSE END as is_grade_level_subgroup
+{% endmacro %}
+
+{% macro cde_normalize_academic_year(column_name='academic_year') %}
+    CASE
+        WHEN LENGTH(TRIM(CAST({{ column_name }} AS VARCHAR))) = 4
+             AND TRY_CAST(TRIM(CAST({{ column_name }} AS VARCHAR)) AS INTEGER) IS NOT NULL
+        THEN CAST(TRY_CAST(TRIM(CAST({{ column_name }} AS VARCHAR)) AS INTEGER) - 1 AS VARCHAR)
+             || '-' || RIGHT(TRIM(CAST({{ column_name }} AS VARCHAR)), 2)
+        ELSE TRIM(CAST({{ column_name }} AS VARCHAR))
+    END
+{% endmacro %}
+
+{% macro cde_dashboard_to_style_a_category(column_name='reporting_category') %}
+    CASE UPPER(TRIM(CAST({{ column_name }} AS VARCHAR)))
+        WHEN 'ALL' THEN 'TA'
+        WHEN 'AA'  THEN 'RB'
+        WHEN 'AI'  THEN 'RI'
+        WHEN 'AS'  THEN 'RA'
+        WHEN 'FI'  THEN 'RF'
+        WHEN 'HI'  THEN 'RH'
+        WHEN 'PI'  THEN 'RP'
+        WHEN 'WH'  THEN 'RW'
+        WHEN 'MR'  THEN 'RT'
+        WHEN 'EL'  THEN 'SE'
+        WHEN 'SED' THEN 'SS'
+        WHEN 'SWD' THEN 'SD'
+        WHEN 'FOS' THEN 'SF'
+        WHEN 'HOM' THEN 'SH'
+        ELSE TRIM(CAST({{ column_name }} AS VARCHAR))
+    END
+{% endmacro %}
+
+{% macro cde_caaspp_to_style_a_category(column_name='reporting_category') %}
+    CASE TRIM(CAST({{ column_name }} AS VARCHAR))
+        WHEN '1'   THEN 'TA'
+        WHEN '3'   THEN 'GM'
+        WHEN '4'   THEN 'GF'
+        WHEN '28'  THEN 'SM'
+        WHEN '31'  THEN 'SS'
+        WHEN '74'  THEN 'RB'
+        WHEN '75'  THEN 'RI'
+        WHEN '76'  THEN 'RA'
+        WHEN '77'  THEN 'RF'
+        WHEN '78'  THEN 'RH'
+        WHEN '79'  THEN 'RP'
+        WHEN '80'  THEN 'RW'
+        WHEN '128' THEN 'SD'
+        WHEN '144' THEN 'RT'
+        WHEN '160' THEN 'SE'
+        WHEN '200' THEN 'RB'
+        WHEN '201' THEN 'RI'
+        WHEN '202' THEN 'RA'
+        WHEN '203' THEN 'RF'
+        WHEN '204' THEN 'RH'
+        WHEN '205' THEN 'RP'
+        WHEN '206' THEN 'RW'
+        WHEN '207' THEN 'RT'
+        WHEN '240' THEN 'SF'
+        WHEN '241' THEN 'SH'
+        ELSE NULL
+    END
 {% endmacro %}
 
 

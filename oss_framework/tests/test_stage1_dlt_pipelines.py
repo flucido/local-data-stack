@@ -97,6 +97,7 @@ def excel_pipeline_run(isolated_stage1):
     return run_excel_imports_pipeline(destination_type="filesystem")
 
 
+@pytest.mark.usefixtures("aeries_pipeline_run")
 class TestAeriesPipeline:
     """Tests for Aeries SIS dlt pipeline"""
 
@@ -305,6 +306,7 @@ class TestDuckDbDestinationFullReload:
         assert (rows, distinct, loads) == (7, 7, 1)
 
 
+@pytest.mark.usefixtures("excel_pipeline_run")
 class TestExcelImportsPipeline:
     """Tests for Excel imports dlt pipeline"""
 
@@ -343,7 +345,7 @@ class TestExcelImportsPipeline:
 class TestIntegration:
     """Integration tests for complete Stage 1 pipeline"""
 
-    def test_orchestrator_runs_successfully(self):
+    def test_orchestrator_runs_successfully(self, isolated_stage1):
         """Test that orchestrator can run both pipelines"""
         from run_stage1_ingestion import run_stage1_ingestion
 
@@ -355,6 +357,7 @@ class TestIntegration:
         except Exception as e:
             pytest.fail(f"Orchestrator raised exception: {e}")
 
+    @pytest.mark.usefixtures("aeries_pipeline_run", "excel_pipeline_run")
     def test_stage1_directory_structure(self, stage1_path):
         """Verify complete Stage 1 directory structure"""
         assert stage1_path.exists(), "Stage 1 directory missing"
@@ -427,10 +430,10 @@ class TestStage1ToStage2Contract:
                 selector in stage3_src
             ), f"Stage 3 selectors do not cover models/{folder} (expected '{selector}')"
 
-    def test_run_pipeline_returns_false_when_dbt_tests_fail_by_default(self, monkeypatch):
+    def test_run_pipeline_returns_false_when_dbt_tests_fail_by_default(self, tmp_path, monkeypatch):
         from scripts.run_pipeline import PipelineOrchestrator
 
-        orch = PipelineOrchestrator()
+        orch = PipelineOrchestrator(db_path=tmp_path / "analytics.duckdb")
         monkeypatch.setattr(orch, "stage1_ingestion", lambda: True)
         monkeypatch.setattr(orch, "stage2_refinement", lambda: True)
         monkeypatch.setattr(orch, "stage3_analytics", lambda: True)

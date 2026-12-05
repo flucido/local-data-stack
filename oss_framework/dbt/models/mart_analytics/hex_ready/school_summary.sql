@@ -16,17 +16,57 @@ SELECT
     COUNT(DISTINCT h.student_id_hash) AS total_students,
     COUNT(DISTINCT h.student_id_hash) AS student_count,
 
-    -- Demographics
-    ROUND(100.0 * SUM(CASE WHEN h.special_education_flag THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_special_ed,
-    ROUND(100.0 * SUM(CASE WHEN h.free_reduced_lunch_flag THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_frl,
-    ROUND(100.0 * SUM(CASE WHEN h.ell_status THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_ell,
+    -- Demographics (two-sided k >= 5 small-cell and complement suppression)
+    CASE
+        WHEN SUM(CASE WHEN h.special_education_flag THEN 1 ELSE 0 END) BETWEEN 1 AND 4
+          OR (COUNT(*) - SUM(CASE WHEN h.special_education_flag THEN 1 ELSE 0 END)) BETWEEN 1 AND 4
+            THEN NULL
+        ELSE ROUND(100.0 * SUM(CASE WHEN h.special_education_flag THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+    END AS pct_special_ed,
+    CASE
+        WHEN SUM(CASE WHEN h.free_reduced_lunch_flag THEN 1 ELSE 0 END) BETWEEN 1 AND 4
+          OR (COUNT(*) - SUM(CASE WHEN h.free_reduced_lunch_flag THEN 1 ELSE 0 END)) BETWEEN 1 AND 4
+            THEN NULL
+        ELSE ROUND(100.0 * SUM(CASE WHEN h.free_reduced_lunch_flag THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+    END AS pct_frl,
+    CASE
+        WHEN SUM(CASE WHEN h.ell_status THEN 1 ELSE 0 END) BETWEEN 1 AND 4
+          OR (COUNT(*) - SUM(CASE WHEN h.ell_status THEN 1 ELSE 0 END)) BETWEEN 1 AND 4
+            THEN NULL
+        ELSE ROUND(100.0 * SUM(CASE WHEN h.ell_status THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+    END AS pct_ell,
 
-    -- Race breakdown
-    ROUND(100.0 * SUM(CASE WHEN h.primary_race = 'White' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_white,
-    ROUND(100.0 * SUM(CASE WHEN h.primary_race = 'Hispanic/Latino' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_hispanic,
-    ROUND(100.0 * SUM(CASE WHEN h.primary_race = 'Asian' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_asian,
-    ROUND(100.0 * SUM(CASE WHEN h.primary_race = 'Black/African American' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_black,
-    ROUND(100.0 * SUM(CASE WHEN h.is_multi_racial THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_multi_racial,
+    -- Race breakdown (two-sided k >= 5 small-cell and complement suppression)
+    CASE
+        WHEN SUM(CASE WHEN h.primary_race = 'White' THEN 1 ELSE 0 END) BETWEEN 1 AND 4
+          OR (COUNT(*) - SUM(CASE WHEN h.primary_race = 'White' THEN 1 ELSE 0 END)) BETWEEN 1 AND 4
+            THEN NULL
+        ELSE ROUND(100.0 * SUM(CASE WHEN h.primary_race = 'White' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+    END AS pct_white,
+    CASE
+        WHEN SUM(CASE WHEN h.primary_race = 'Hispanic/Latino' THEN 1 ELSE 0 END) BETWEEN 1 AND 4
+          OR (COUNT(*) - SUM(CASE WHEN h.primary_race = 'Hispanic/Latino' THEN 1 ELSE 0 END)) BETWEEN 1 AND 4
+            THEN NULL
+        ELSE ROUND(100.0 * SUM(CASE WHEN h.primary_race = 'Hispanic/Latino' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+    END AS pct_hispanic,
+    CASE
+        WHEN SUM(CASE WHEN h.primary_race = 'Asian' THEN 1 ELSE 0 END) BETWEEN 1 AND 4
+          OR (COUNT(*) - SUM(CASE WHEN h.primary_race = 'Asian' THEN 1 ELSE 0 END)) BETWEEN 1 AND 4
+            THEN NULL
+        ELSE ROUND(100.0 * SUM(CASE WHEN h.primary_race = 'Asian' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+    END AS pct_asian,
+    CASE
+        WHEN SUM(CASE WHEN h.primary_race = 'Black/African American' THEN 1 ELSE 0 END) BETWEEN 1 AND 4
+          OR (COUNT(*) - SUM(CASE WHEN h.primary_race = 'Black/African American' THEN 1 ELSE 0 END)) BETWEEN 1 AND 4
+            THEN NULL
+        ELSE ROUND(100.0 * SUM(CASE WHEN h.primary_race = 'Black/African American' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+    END AS pct_black,
+    CASE
+        WHEN SUM(CASE WHEN h.is_multi_racial THEN 1 ELSE 0 END) BETWEEN 1 AND 4
+          OR (COUNT(*) - SUM(CASE WHEN h.is_multi_racial THEN 1 ELSE 0 END)) BETWEEN 1 AND 4
+            THEN NULL
+        ELSE ROUND(100.0 * SUM(CASE WHEN h.is_multi_racial THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+    END AS pct_multi_racial,
 
     -- Grade levels
     ROUND(AVG(h.grade_level), 1) AS avg_grade_level,
@@ -38,8 +78,13 @@ SELECT
     SUM(h.discipline_incident_count) AS total_incidents,
     ROUND(AVG(h.gpa_unweighted), 2) AS avg_gpa,
 
-    -- Risk
-    ROUND(100.0 * SUM(CASE WHEN h.risk_level = 'High Risk' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_high_risk,
+    -- Risk (two-sided k >= 5 small-cell and complement suppression)
+    CASE
+        WHEN SUM(CASE WHEN h.risk_level = 'High Risk' THEN 1 ELSE 0 END) BETWEEN 1 AND 4
+          OR (COUNT(*) - SUM(CASE WHEN h.risk_level = 'High Risk' THEN 1 ELSE 0 END)) BETWEEN 1 AND 4
+            THEN NULL
+        ELSE ROUND(100.0 * SUM(CASE WHEN h.risk_level = 'High Risk' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+    END AS pct_high_risk,
 
     CURRENT_TIMESTAMP AS _loaded_at
 

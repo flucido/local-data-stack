@@ -20,6 +20,9 @@
     tags=['rill_export', 'cde_dashboard']
 ) }}
 
+{% set src_rel = adapter.get_relation(database=target.database, schema='cde_raw', identifier='cde_ela_dashboard') %}
+{% set src_cols = (adapter.get_columns_in_relation(src_rel) | map(attribute='name') | map('lower') | list) if (execute and src_rel is not none) else [] %}
+
 SELECT
     cds                                                                              AS cds_code,
     schoolname                                                                       AS school_name,
@@ -53,10 +56,22 @@ SELECT
     {{ cde_dashboard_color_name('color') }}                                         AS performance_color,
     box                                                                              AS five_by_five_box,
 
-    -- Participation rate (current + prior)
-    TRY_CAST(currprate_enrolled AS INTEGER)                                          AS curr_prate_enrolled,
-    TRY_CAST(currprate_tested AS INTEGER)                                            AS curr_prate_tested,
-    TRY_CAST(currprate AS DOUBLE)                                                    AS curr_participation_rate,
+    -- Participation rate (current + prior; COALESCE across 2022 prate* and 2023+ currprate* columns)
+    COALESCE(
+        {% if 'currprate_enrolled' in src_cols or not src_cols %}TRY_CAST(currprate_enrolled AS INTEGER),{% endif %}
+        {% if 'prate_enrolled' in src_cols %}TRY_CAST(prate_enrolled AS INTEGER),{% endif %}
+        CAST(NULL AS INTEGER)
+    )                                                                                AS curr_prate_enrolled,
+    COALESCE(
+        {% if 'currprate_tested' in src_cols or not src_cols %}TRY_CAST(currprate_tested AS INTEGER),{% endif %}
+        {% if 'prate_tested' in src_cols %}TRY_CAST(prate_tested AS INTEGER),{% endif %}
+        CAST(NULL AS INTEGER)
+    )                                                                                AS curr_prate_tested,
+    COALESCE(
+        {% if 'currprate' in src_cols or not src_cols %}TRY_CAST(currprate AS DOUBLE),{% endif %}
+        {% if 'prate' in src_cols %}TRY_CAST(prate AS DOUBLE),{% endif %}
+        CAST(NULL AS DOUBLE)
+    )                                                                                AS curr_participation_rate,
     TRY_CAST(priorprate_enrolled AS INTEGER)                                         AS prior_prate_enrolled,
     TRY_CAST(priorprate_tested AS INTEGER)                                           AS prior_prate_tested,
     TRY_CAST(priorprate AS DOUBLE)                                                   AS prior_participation_rate,

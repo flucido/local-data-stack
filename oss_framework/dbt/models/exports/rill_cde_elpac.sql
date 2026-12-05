@@ -19,6 +19,9 @@
     tags=['rill_export', 'cde_dashboard']
 ) }}
 
+{% set src_rel = adapter.get_relation(database=target.database, schema='cde_raw', identifier='cde_elpac_dashboard') %}
+{% set src_cols = (adapter.get_columns_in_relation(src_rel) | map(attribute='name') | map('lower') | list) if (execute and src_rel is not none) else [] %}
+
 SELECT
     cds                                                                              AS cds_code,
     schoolname                                                                       AS school_name,
@@ -26,9 +29,9 @@ SELECT
     countyname                                                                       AS county_name,
     rtype                                                                            AS aggregate_level_code,
     {{ cde_aggregate_level_label('rtype') }}                                         AS aggregate_level,
-    studentgroup                                                                     AS student_group_code,
-    {{ cde_dashboard_student_group_label('studentgroup') }}                         AS student_group,
-    {{ cde_dashboard_student_group_type('studentgroup') }}                          AS student_group_type,
+    COALESCE(NULLIF(TRIM(CAST(studentgroup AS VARCHAR)), ''), 'EL')                  AS student_group_code,
+    {{ cde_dashboard_student_group_label("COALESCE(NULLIF(TRIM(CAST(studentgroup AS VARCHAR)), ''), 'EL')") }} AS student_group,
+    {{ cde_dashboard_student_group_type("COALESCE(NULLIF(TRIM(CAST(studentgroup AS VARCHAR)), ''), 'EL')") }}  AS student_group_type,
     reportingyear                                                                    AS academic_year,
 
     -- Status (current year) — ELPI status rate (%)
@@ -38,10 +41,18 @@ SELECT
     statuslevel                                                                      AS status_level_code,
     {{ cde_dashboard_status_level_name('statuslevel') }}                            AS status_level,
 
-    -- ELPI progress components (current year)
+    -- ELPI progress components (current year; COALESCE across 2022 and 2023+ column names)
     TRY_CAST(currprogressed AS INTEGER)                                              AS curr_progressed,
-    TRY_CAST(currmaintain_pl4 AS INTEGER)                                           AS curr_maintain_pl4,
-    TRY_CAST(currmaintain_oth AS INTEGER)                                            AS curr_maintain_other,
+    COALESCE(
+        {% if 'currmaintain_pl4' in src_cols or not src_cols %}TRY_CAST(currmaintain_pl4 AS INTEGER),{% endif %}
+        {% if 'currmaintainpl4' in src_cols %}TRY_CAST(currmaintainpl4 AS INTEGER),{% endif %}
+        CAST(NULL AS INTEGER)
+    )                                                                                AS curr_maintain_pl4,
+    COALESCE(
+        {% if 'currmaintain_oth' in src_cols or not src_cols %}TRY_CAST(currmaintain_oth AS INTEGER),{% endif %}
+        {% if 'currmaintainoth' in src_cols %}TRY_CAST(currmaintainoth AS INTEGER),{% endif %}
+        CAST(NULL AS INTEGER)
+    )                                                                                AS curr_maintain_other,
     TRY_CAST(currdeclined AS INTEGER)                                                AS curr_declined,
     TRY_CAST(curr95 AS INTEGER)                                                      AS curr_95pct_adjustment,
 

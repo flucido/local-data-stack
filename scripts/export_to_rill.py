@@ -187,6 +187,14 @@ def export_view_to_parquet(
     except Exception as e:
         logger.error(f"Failed to export {view_name}: {e}")
         return {"status": "error", "error": str(e)}
+    finally:
+        if tmp_path.exists():
+            import shutil
+
+            if tmp_path.is_dir():
+                shutil.rmtree(tmp_path, ignore_errors=True)
+            else:
+                tmp_path.unlink(missing_ok=True)
 
 
 def export_all_views(dry_run: bool = False, filter_view: str | None = None) -> dict[str, Any]:

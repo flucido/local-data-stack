@@ -41,8 +41,8 @@ cleanup() {
     log "INFO" "Pipeline execution finished with exit code: ${exit_code}"
 
     # Only remove the lock if THIS process acquired it (PIPE-5)
-    if [[ "$LOCK_OWNED" -eq 1 && -d "$LOCK_FILE" ]]; then
-        rm -rf "$LOCK_FILE"
+    if [[ "$LOCK_OWNED" -eq 1 && -L "$LOCK_FILE" ]]; then
+        rm -f "$LOCK_FILE"
         log "INFO" "Released pipeline lock"
     fi
 
@@ -58,31 +58,45 @@ cleanup() {
     exit $exit_code
 }
 
-# Function: Atomic lock acquisition (mkdir is atomic on POSIX filesystems)
+# Function: Atomic lock acquisition (ln -s embeds PID atomically on POSIX filesystems)
 check_lock() {
-    if ! mkdir "$LOCK_FILE" 2>/dev/null; then
-        local pid=""
+    # Legacy directory-style lock cleanup if left over from older versions
+    if [[ -d "$LOCK_FILE" && ! -L "$LOCK_FILE" ]]; then
+        local legacy_pid=""
         if [[ -f "${LOCK_FILE}/pid" ]]; then
-            pid=$(cat "${LOCK_FILE}/pid")
+            legacy_pid=$(cat "${LOCK_FILE}/pid")
+        fi
+        if [[ -n "$legacy_pid" ]] && ps -p "$legacy_pid" > /dev/null 2>&1; then
+            log "ERROR" "Pipeline already running (PID: ${legacy_pid})"
+            exit 1
+        fi
+        rm -rf "$LOCK_FILE"
+    fi
+
+    if ! ln -s "$$" "$LOCK_FILE" 2>/dev/null; then
+        local pid=""
+        if [[ -L "$LOCK_FILE" ]]; then
+            pid=$(readlink "$LOCK_FILE" 2>/dev/null || true)
         fi
 
-        if [[ -n "$pid" ]] && ps -p "$pid" > /dev/null 2>&1; then
+        if [[ "$pid" =~ ^[0-9]+$ ]] && ps -p "$pid" > /dev/null 2>&1; then
             log "ERROR" "Pipeline already running (PID: ${pid})"
             log "ERROR" "If this is incorrect, remove ${LOCK_FILE}"
             exit 1
         else
             log "WARN" "Stale lock found (PID ${pid:-unknown} not running), removing"
-            rm -rf "$LOCK_FILE"
-            if ! mkdir "$LOCK_FILE" 2>/dev/null; then
+            rm -f "$LOCK_FILE"
+            if ! ln -s "$$" "$LOCK_FILE" 2>/dev/null; then
                 log "ERROR" "Lost lock acquisition race to another pipeline instance"
                 exit 1
             fi
         fi
     fi
 
-    echo $$ > "${LOCK_FILE}/pid"
     LOCK_OWNED=1
-    trap cleanup EXIT INT TERM
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     log "INFO" "Acquired pipeline lock (PID: $$)"
 }
 
@@ -133,11 +147,17 @@ run_with_timeout() {
         gtimeout "${seconds}s" "$@"
     else
         python3 -c '
-import subprocess, sys
+import os, signal, subprocess, sys
+os.setsid()
 try:
     res = subprocess.run(sys.argv[2:], timeout=int(sys.argv[1]), check=False)
     sys.exit(res.returncode)
 except subprocess.TimeoutExpired:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        os.killpg(os.getpgrp(), signal.SIGTERM)
+    except OSError:
+        pass
     sys.exit(124)
 ' "$seconds" "$@"
     fi
