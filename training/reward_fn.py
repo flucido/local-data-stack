@@ -62,15 +62,14 @@ def get_reward_conn() -> duckdb.DuckDBPyConnection:
     """Lazy-initialize a sandboxed, seeded in-memory DuckDB connection for GRPO reward evaluation."""
     global _REWARD_CONN
     if _REWARD_CONN is None:
-        _REWARD_CONN = duckdb.connect(":memory:")
-        seed_all_warehouses(_REWARD_CONN)
+        conn = duckdb.connect(":memory:")
+        seed_all_warehouses(conn)
         # Sandbox the reward connection so GRPO rollouts cannot read local files
         # or modify DuckDB configuration (ML-5).
-        try:
-            _REWARD_CONN.execute("SET enable_external_access = false")
-            _REWARD_CONN.execute("SET lock_configuration = true")
-        except duckdb.Error:
-            pass
+        from data_engine import _apply_sandbox_settings
+
+        _apply_sandbox_settings(conn)
+        _REWARD_CONN = conn
     return _REWARD_CONN
 
 
@@ -117,7 +116,12 @@ class GuardRewardContext:
     guard_rejection_in_prompt: bool
 
 
-def _apply_guard_terms(base: float, pred_sql: str, guard_ctx: GuardRewardContext) -> float:
+def _apply_guard_terms(
+    base: float,
+    pred_sql: str,
+    guard_ctx: GuardRewardContext,
+    pred_df: Any | None = None,
+) -> float:
     """Shape one hop-1 score with the guard terms.
 
     Additive around the execution core — whatever it scored — with one
@@ -127,9 +131,10 @@ def _apply_guard_terms(base: float, pred_sql: str, guard_ctx: GuardRewardContext
     execution-match must not rescue it).
 
     The guard is the runtime's own entry function run on the completion's
-    extracted SQL — detection is never reimplemented here. Lazy import
-    so the module's import-time dependencies stay today's until a caller
-    actually wires guard terms in.
+    extracted SQL (plus post-tool row validation when executed rows exist) —
+    detection is never reimplemented here. Lazy import so the module's
+    import-time dependencies stay today's until a caller actually wires
+    guard terms in.
     """
     if guard_ctx.packed is None or guard_ctx.stratum != _GUARD_STRATUM_MATCHED:
         # Fallback-stratum rollouts skip guard terms entirely (Review
@@ -138,11 +143,19 @@ def _apply_guard_terms(base: float, pred_sql: str, guard_ctx: GuardRewardContext
         # to validate against either.
         return base
 
-    from ontology_guards import referenced_tables, validate_hop1_sql
+    from ontology_guards import referenced_tables, validate_hop1_sql, validate_result_rows
 
     guard = validate_hop1_sql(pred_sql, guard_ctx.packed)
+    post_valid = True
+    if guard.is_valid and pred_df is not None:
+        post = validate_result_rows(
+            pred_df,
+            guard_ctx.packed,
+            query_tables=referenced_tables(pred_sql),
+        )
+        post_valid = post.is_valid
 
-    if guard.is_valid:
+    if guard.is_valid and post_valid:
         # Close SELECT 1 reward hack (ML-5): a trivial table-free query must
         # never earn guard-clean or guard-repair bonuses.
         if not referenced_tables(pred_sql):
@@ -173,6 +186,45 @@ def _clean_completion(text: str) -> str:
     return cleaned
 
 
+def _query_with_interrupt(
+    conn: duckdb.DuckDBPyConnection,
+    sql: str,
+    timeout_sec: float = 5.0,
+) -> tuple[list[tuple[Any, ...]], list[str]]:
+    """Execute read-only SQL with a watchdog interrupt without closing the connection."""
+    import threading
+
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        try:
+            conn.interrupt()
+        except Exception:
+            pass
+
+    timer = threading.Timer(timeout_sec, _on_timeout)
+    timer.daemon = True
+    timer.start()
+    try:
+        cur = conn.execute(sql)
+        cols = [d[0] for d in (cur.description or [])]
+        rows = cur.fetchall()
+    except Exception as exc:
+        if timed_out.is_set():
+            from data_engine import QueryTimeoutError
+
+            raise QueryTimeoutError(f"Query timed out after {timeout_sec}s.") from exc
+        raise
+    finally:
+        timer.cancel()
+    if timed_out.is_set():
+        from data_engine import QueryTimeoutError
+
+        raise QueryTimeoutError(f"Query timed out after {timeout_sec}s.")
+    return rows, cols
+
+
 def score_hop1_completion(
     completion: str,
     gold_sql: str | None = None,
@@ -196,11 +248,18 @@ def score_hop1_completion(
     pred_sql = payload["arguments"]["sql"].strip().rstrip(";")
 
     db = conn or get_reward_conn()
+    pred_df: Any | None = None
     try:
         from data_engine import validate_sql
 
-        validate_sql(pred_sql)
-        pred_rows = db.execute(f"SELECT * FROM (\n{pred_sql}\n) AS _pred LIMIT 500").fetchall()
+        validate_sql(pred_sql, conn=db)
+        pred_rows, pred_cols = _query_with_interrupt(
+            db, f"SELECT * FROM (\n{pred_sql}\n) AS _pred LIMIT 500", timeout_sec=5.0
+        )
+        if guard_ctx is not None:
+            import pandas as pd
+
+            pred_df = pd.DataFrame.from_records(pred_rows, columns=pred_cols)
     except Exception:
         # The execution core's flat failure. pred_sql stays alive so the
         # guard terms can still shape this completion — the guard verdict
@@ -217,9 +276,9 @@ def score_hop1_completion(
         if gold_sql:
             try:
                 gold_clean = gold_sql.strip().rstrip(";")
-                gold_rows = db.execute(
-                    f"SELECT * FROM (\n{gold_clean}\n) AS _gold LIMIT 500"
-                ).fetchall()
+                gold_rows, _ = _query_with_interrupt(
+                    db, f"SELECT * FROM (\n{gold_clean}\n) AS _gold LIMIT 500", timeout_sec=5.0
+                )
                 # Multiset, not set: duplicate rows and row counts are part of the
                 # result. Collapsing to a set let a lost GROUP BY or a fan-out join
                 # collect the full execution-match reward.
@@ -229,7 +288,7 @@ def score_hop1_completion(
                 pass
 
     if guard_ctx is not None:
-        reward = _apply_guard_terms(reward, pred_sql, guard_ctx)
+        reward = _apply_guard_terms(reward, pred_sql, guard_ctx, pred_df=pred_df)
 
     return round(reward, 4)
 
@@ -242,7 +301,19 @@ def score_hop2_completion(
 ) -> float:
     """Compute verifiable reward for a Hop 2 `render_workspace_ui` completion."""
     cleaned = _clean_completion(completion)
-    is_valid, _ = validate_hop2_call(cleaned, valid_columns=output_columns)
+    hop2_summary = (
+        {
+            "row_count": row_count,
+            "columns": [{"name": c, "type": column_types.get(c, "")} for c in output_columns],
+        }
+        if column_types is not None
+        else None
+    )
+    is_valid, _ = validate_hop2_call(
+        cleaned,
+        valid_columns=output_columns,
+        result_summary=hop2_summary,
+    )
     if not is_valid:
         return -1.0
 

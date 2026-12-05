@@ -38,7 +38,9 @@ export const FilterBar: React.FC<ComponentProps> = ({
       const vals = baseRows
         .map((r) => r[ctrl.column])
         .filter((v) => v !== null && v !== undefined && v !== "");
-      const distinct = Array.from(new Set(vals.map((v) => String(v)))).sort();
+      const distinct = Array.from(new Set(vals.map((v) => String(v)))).sort(
+        (a, b) => a.localeCompare(b, undefined, { numeric: true })
+      );
       const nums = vals.map(Number).filter((n) => Number.isFinite(n));
       meta[ctrl.column] = {
         distinct,
@@ -296,11 +298,17 @@ export const FilterBar: React.FC<ComponentProps> = ({
               span <= 10 ||
               !Number.isInteger(meta.minNum) ||
               !Number.isInteger(meta.maxNum);
-            const step = isDecimal ? 0.05 : 1;
+            const step = span <= 1 && isDecimal ? 0.01 : isDecimal ? 0.05 : 1;
+            const sliderMin = isDecimal
+              ? Number((Math.floor(meta.minNum / step) * step).toFixed(4))
+              : meta.minNum;
+            const sliderMax = isDecimal
+              ? Number((Math.ceil(meta.maxNum / step) * step).toFixed(4))
+              : meta.maxNum;
             const currentMin =
-              current?.min !== undefined ? Number(current.min) : meta.minNum;
+              current?.min !== undefined ? Number(current.min) : sliderMin;
             const currentMax =
-              current?.max !== undefined ? Number(current.max) : meta.maxNum;
+              current?.max !== undefined ? Number(current.max) : sliderMax;
             const fmt = (n: number) => (isDecimal ? n.toFixed(2) : n.toFixed(0));
 
             return (
@@ -312,8 +320,8 @@ export const FilterBar: React.FC<ComponentProps> = ({
                   <input
                     type="range"
                     aria-label={`${ctrl.label} Minimum`}
-                    min={meta.minNum}
-                    max={meta.maxNum}
+                    min={sliderMin}
+                    max={sliderMax}
                     step={step}
                     value={currentMin}
                     onChange={(e) => {
@@ -334,8 +342,8 @@ export const FilterBar: React.FC<ComponentProps> = ({
                   <input
                     type="range"
                     aria-label={`${ctrl.label} Maximum`}
-                    min={meta.minNum}
-                    max={meta.maxNum}
+                    min={sliderMin}
+                    max={sliderMax}
                     step={step}
                     value={currentMax}
                     onChange={(e) => {

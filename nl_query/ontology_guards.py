@@ -210,6 +210,23 @@ def validate_hop1_sql(
         )
         return GuardResult(is_valid=False, violations=violations)
 
+    _disallowed_query_nodes = tuple(
+        cls
+        for name in ("Pivot", "Unpivot", "Summarize", "Describe", "Show", "Command")
+        if (cls := getattr(exp, name, None)) is not None
+    )
+    if _disallowed_query_nodes:
+        bad_node = statement.find(*_disallowed_query_nodes)
+        if bad_node is not None:
+            violations.append(
+                GuardViolation(
+                    kind="non_read_only_statement",
+                    message=f"Disallowed query construct: {type(bad_node).__name__}",
+                    repair_hint="Use standard SELECT queries against listed warehouse tables only.",
+                )
+            )
+            return GuardResult(is_valid=False, violations=violations)
+
     # Active subgraph: the packed columns' tables plus the fallback-mode
     # extras; restricted-column map keyed by bare name (AND across
     # same-named columns) exactly like the Rust.
@@ -239,6 +256,16 @@ def validate_hop1_sql(
     for select in all_selects:
         _check_tables(select, allowed_tables, cte_names, violations)
         _check_projections(select, col_select_ok, violations)
+
+    # Catch any exp.Table nested outside standard Select FROM/JOIN slots.
+    existing_unauth_msgs = {v.message for v in violations if v.kind == "unauthorized_table"}
+    for tbl in statement.find_all(exp.Table):
+        extra_v: list[GuardViolation] = []
+        _validate_table_factor(tbl, allowed_tables, cte_names, extra_v)
+        for v in extra_v:
+            if v.message not in existing_unauth_msgs:
+                existing_unauth_msgs.add(v.message)
+                violations.append(v)
 
     # Identify CTEs actually reachable from the outer query body so unused
     # decoy CTEs cannot satisfy required_filters or k-anonymity demands.
@@ -463,13 +490,37 @@ def _table_func_name(func: exp.Expression) -> str:
     return type(func).__name__.lower()
 
 
+def _select_relation_bindings(select: exp.Select, col_select_ok: dict[str, bool]) -> set[str]:
+    """Aliases and bare table names bound in `select`'s own FROM/JOIN scope
+    (excluding names that are known selectable columns when not used as an alias)."""
+    bindings: set[str] = set()
+    explicit_aliases: set[str] = set()
+    factors: list[exp.Expression] = []
+    from_clause = select.args.get("from_")
+    if isinstance(from_clause, exp.From) and from_clause.this is not None:
+        factors.append(from_clause.this)
+    for join in select.args.get("joins") or []:
+        if join.this is not None:
+            factors.append(join.this)
+    for factor in factors:
+        alias = str(factor.alias or "").strip().lower()
+        if alias:
+            explicit_aliases.add(alias)
+        if isinstance(factor, exp.Table) and isinstance(factor.this, exp.Identifier):
+            tname = factor.name.lower()
+            if tname and tname not in col_select_ok:
+                bindings.add(tname)
+    return bindings | explicit_aliases
+
+
 def _check_projections(
     select: exp.Select,
     col_select_ok: dict[str, bool],
     violations: list[GuardViolation],
 ) -> None:
-    """SELECT * (and alias.*) is blocked; direct columns hit the
-    bare-name restricted check (Rust check_projections)."""
+    """SELECT * (and alias.* / COLUMNS(...)) is blocked; direct or struct-wrapped
+    restricted columns hit the bare-name restricted check (Rust check_projections)."""
+    relation_bindings = _select_relation_bindings(select, col_select_ok)
     for item in select.expressions:
         expr = item.this if isinstance(item, exp.Alias) else item
         if _is_wildcard_projection(expr):
@@ -481,37 +532,89 @@ def _check_projections(
                 )
             )
         else:
-            _check_direct_column_projection(expr, col_select_ok, violations)
+            _check_direct_column_projection(expr, col_select_ok, relation_bindings, violations)
 
 
 def _is_wildcard_projection(expr: exp.Expression) -> bool:
-    """A bare Star or a Column whose sole part is a Star (alias.*)."""
+    """A bare Star, alias.*, or DuckDB COLUMNS(...) dynamic projection."""
     if isinstance(expr, exp.Star):
         return True
-    return isinstance(expr, exp.Column) and isinstance(expr.this, exp.Star)
+    if isinstance(expr, exp.Column) and isinstance(expr.this, exp.Star):
+        return True
+    cols_cls = getattr(exp, "Columns", None)
+    if cols_cls is not None and (isinstance(expr, cols_cls) or expr.find(cols_cls) is not None):
+        return True
+    return False
+
+
+_SAFE_CARDINALITY_AGGS: tuple[type[exp.Expression], ...] = tuple(
+    cls
+    for name in ("Count", "ApproxDistinct", "Sum", "Avg")
+    if (cls := getattr(exp, name, None)) is not None
+)
 
 
 def _check_direct_column_projection(
     expr: exp.Expression,
     col_select_ok: dict[str, bool],
+    relation_bindings: set[str],
     violations: list[GuardViolation],
 ) -> None:
-    """Block a restricted/hashed column projected directly or wrapped in
-    non-aggregate expressions (COALESCE, UPPER, CAST, concatenation, CASE).
+    """Block a restricted/hashed column projected directly, via whole-row table
+    struct reference (`SELECT stu`, `to_json(stu)`), via window functions, via
+    value-returning aggregates (`STRING_AGG`, `ARRAY_AGG`, `MIN`, `MAX`, `ANY_VALUE`),
+    or wrapped in non-aggregate expressions (COALESCE, UPPER, CAST, CASE).
 
-    References enclosed inside an aggregate function (COUNT, SUM, AVG, ...)
-    are permitted; inner subqueries are checked separately when their Select
-    nodes are walked.
+    Only true numeric/cardinality aggregates (`COUNT`, `APPROX_COUNT_DISTINCT`,
+    `SUM`, `AVG`) outside `OVER (...)` windows are exempted.
     """
     seen: set[str] = set()
+    wildcard_flagged = False
 
-    def _walk(node: exp.Expression | None) -> None:
-        if node is None or isinstance(node, exp.AggFunc | exp.Subquery | exp.Select):
+    def _walk(node: exp.Expression | None, *, in_window: bool = False) -> None:
+        nonlocal wildcard_flagged
+        if node is None or isinstance(node, exp.Subquery | exp.Select):
+            return
+        if isinstance(node, exp.Window):
+            for child in node.iter_expressions():
+                _walk(child, in_window=True)
+            return
+        if not in_window and isinstance(node, _SAFE_CARDINALITY_AGGS):
+            return
+        if isinstance(node, exp.Star):
+            if not wildcard_flagged:
+                wildcard_flagged = True
+                violations.append(
+                    GuardViolation(
+                        kind="wildcard_projection_blocked",
+                        message="Wildcard expression is blocked to prevent leaking non-selectable columns.",
+                        repair_hint="Explicitly list only permitted columns in the SELECT clause.",
+                    )
+                )
             return
         if isinstance(node, exp.Column):
             if isinstance(node.this, exp.Star):
+                if not wildcard_flagged:
+                    wildcard_flagged = True
+                    violations.append(
+                        GuardViolation(
+                            kind="wildcard_projection_blocked",
+                            message="SELECT * is blocked to prevent leaking non-selectable columns.",
+                            repair_hint="Explicitly list only permitted columns in the SELECT clause.",
+                        )
+                    )
                 return
             name = node.name.lower()
+            if not node.table and name in relation_bindings and f"__rel__:{name}" not in seen:
+                seen.add(f"__rel__:{name}")
+                violations.append(
+                    GuardViolation(
+                        kind="restricted_column_projection",
+                        message=f"Whole-row projection of table/alias `{name}` is blocked.",
+                        repair_hint="Explicitly list only permitted columns in the SELECT clause.",
+                    )
+                )
+                return
             if col_select_ok.get(name) is False and name not in seen:
                 seen.add(name)
                 if node.table:
@@ -532,7 +635,7 @@ def _check_direct_column_projection(
                 )
             return
         for child in node.iter_expressions():
-            _walk(child)
+            _walk(child, in_window=in_window)
 
     _walk(expr)
 
@@ -569,11 +672,16 @@ def _check_required_filters(
     canonical_preds = {
         norm for pred in conjunctive_preds if (norm := _canonical_predicate(pred)) is not None
     }
-    stripped_sql = _normalize_whitespace(_SQL_COMMENT_RE.sub(" ", sql))
+    rendered_conjuncts: set[str] = set()
+    for pred in conjunctive_preds:
+        unwrapped = pred
+        while isinstance(unwrapped, exp.Paren):
+            unwrapped = unwrapped.this
+        rendered_conjuncts.add(_normalize_whitespace(unwrapped.sql(dialect="duckdb")))
 
     for concept in concepts:
         for required_filter in concept["required_filters"]:
-            if not _required_filter_satisfied(required_filter, canonical_preds, stripped_sql):
+            if not _required_filter_satisfied(required_filter, canonical_preds, rendered_conjuncts):
                 violations.append(
                     GuardViolation(
                         kind="missing_required_filter",
@@ -670,7 +778,7 @@ def _is_int_str(text: str) -> bool:
 def _required_filter_satisfied(
     required_filter: str,
     canonical_preds: set[tuple[str, str, str]],
-    stripped_sql: str,
+    rendered_conjuncts: set[str],
 ) -> bool:
     try:
         parsed = sqlglot.parse_one(required_filter, dialect="duckdb")
@@ -687,8 +795,17 @@ def _required_filter_satisfied(
         if op == "=" and val in ("0", "false"):
             return (col, "=", "0") in canonical_preds or (col, "=", "false") in canonical_preds
         return False
-    # Complex filter fallback (e.g., IN (...) or IS NOT NULL): comment-stripped match.
-    return _normalize_whitespace(required_filter) in stripped_sql
+    # Complex filter fallback (e.g., IN (...) or IS NOT NULL): must match an actual
+    # conjunctive WHERE/INNER-JOIN predicate, never a string literal or OR branch.
+    if parsed is not None:
+        unwrapped = parsed
+        while isinstance(unwrapped, exp.Paren):
+            unwrapped = unwrapped.this
+        norm_parsed = _normalize_whitespace(unwrapped.sql(dialect="duckdb"))
+        if norm_parsed in rendered_conjuncts:
+            return True
+    norm_raw = _normalize_whitespace(required_filter)
+    return norm_raw in rendered_conjuncts
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -829,13 +946,20 @@ def _expr_enforces_k_min(expr: exp.Expression | None, k_min: int) -> bool:
     return False
 
 
+_SAFE_COUNT_WRAPPERS: tuple[type[exp.Expression], ...] = tuple(
+    cls for name in ("Min", "Max", "Least") if (cls := getattr(exp, name, None)) is not None
+)
+
+
 def _is_count_fn(expr: exp.Expression | None) -> bool:
-    """Rust is_count_fn parity: COUNT(...), or any function whose
-    positional arguments include one (MAX(COUNT(x)) counts)."""
-    if isinstance(expr, exp.Count):
+    """COUNT(...), APPROX_COUNT_DISTINCT(...), or MIN/MAX/LEAST over count
+    expressions (rejects tautological wrappers like GREATEST(5, COUNT(*)) or
+    COALESCE(5, COUNT(*)))."""
+    if isinstance(expr, exp.Count | exp.ApproxDistinct):
         return True
-    if isinstance(expr, exp.Func):
-        return any(_is_count_fn(arg) for arg in _positional_args(expr))
+    if isinstance(expr, _SAFE_COUNT_WRAPPERS):
+        args = _positional_args(expr)
+        return bool(args) and all(_is_count_fn(arg) for arg in args)
     return False
 
 
@@ -1119,7 +1243,7 @@ def _scoped_concepts_for_rows(ctx: PackedContext, query_tables: list[str] | None
     tables exactly the way the pre-tool allowlist resolves bare table
     references.
     """
-    if query_tables is None:
+    if not query_tables:
         return list(ctx.matched_concepts)
     concept_tables = _concept_tables(ctx.matched_concepts)
     tables: set[str] = set()

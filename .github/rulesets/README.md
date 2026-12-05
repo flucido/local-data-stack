@@ -27,10 +27,12 @@ These rulesets enforce strict branch protection to ensure all code changes are r
 | — Last push approval | The most recent push must be approved (prevents sneaking in changes after approval) |
 | — Resolve conversations | All review conversations must be resolved before merging |
 | **Required status checks** | All CI checks must pass before merging: |
-| — `contract-tests` | Dashboard contract tests must pass |
-| — `test (3.9)` | Python 3.9 test suite must pass |
-| — `test (3.10)` | Python 3.10 test suite must pass |
-| — `test (3.11)` | Python 3.11 test suite must pass |
+| — `secrets-scan` | Repository secret and credential scan must pass |
+| — `python-lint-and-test (3.12)` | Python 3.12 lint, contract, and unit test suite must pass |
+| — `python-lint-and-test (3.13)` | Python 3.13 lint, contract, and unit test suite must pass |
+| — `desktop-ui-test` | Desktop React/TypeScript UI tests and build must pass |
+| — `desktop-rust-test` | Desktop Rust Clippy and test suite must pass |
+| — `dbt-smoke-test` | End-to-end dbt warehouse smoke build and data tests must pass |
 | — Strict policy | Branch must be up-to-date with `main` before merging |
 | **Linear history** | Only squash or rebase merges allowed (no merge commits) |
 

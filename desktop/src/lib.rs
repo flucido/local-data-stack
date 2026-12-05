@@ -62,8 +62,11 @@ mod tests {
             Err(err) => assert!(
                 err.message.to_lowercase().contains("permission")
                     || err.message.to_lowercase().contains("external access")
-                    || err.message.to_lowercase().contains("disabled by configuration"),
-                "expected a permission failure from the DuckDB sandbox, got: {} ({})",
+                    || err.message.to_lowercase().contains("disabled by configuration")
+                    || err.message.to_lowercase().contains("table-valued function")
+                    || err.message.to_lowercase().contains("table function")
+                    || err.message.to_lowercase().contains("forbidden"),
+                "expected a sandbox or AST rejection, got: {} ({})",
                 err.error_type,
                 err.message
             ),
@@ -338,6 +341,10 @@ mod tests {
     fn test_rust_top_k_schema_pruner_and_gbnf_compiler() {
         let catalog = load_unified_schema(&repo_root());
         assert_eq!(catalog.len(), 12);
+        assert!(
+            !catalog.keys().any(|k| k.starts_with("main_staging.")),
+            "main_staging tables must not be exposed in training_schema.json"
+        );
 
         let edu_q = "What is the average attendance rate for English Learners in 2023-2024?";
         let pruned_edu = select_top_k_tables(edu_q, &catalog, 5);
@@ -652,6 +659,260 @@ mod tests {
             "Expected live academic_year sample values in pruned DDL, got:\n{ddl}"
         );
 
+        let _ = std::fs::remove_file(&bronze_path);
+    }
+
+    #[test]
+    fn test_sec1_blocks_duckdb_catalog_and_dynamic_table_functions() {
+        let bronze_path = temp_bronze_db();
+        let engine = MedallionEngine::new(&bronze_path, None).unwrap();
+
+        let malicious = [
+            "SELECT * FROM query_table('main_privacy_sensitive.priv_pii_lookup_table')",
+            "SELECT * FROM duckdb_tables()",
+            "SELECT * FROM pragma_database_list()",
+            "SELECT current_setting('enable_external_access')",
+            "SELECT getenv('PII_SALT')",
+            "SELECT student_key FROM main_core.dim_students",
+            "SELECT student_id FROM main_core.dim_students",
+            "-- '\nSELECT first_name FROM main_core.dim_students -- '",
+            "/* outer /* inner */ ' */ SELECT first_name FROM main_core.dim_students /* ' */",
+            "SELECT * FROM (PIVOT -- '\nduckdb_tables() ON schema_name USING first(sql) -- '\n)",
+            "SELECT to_json(s) FROM main_core.dim_students s",
+            "SELECT CAST(s AS VARCHAR) FROM main_core.dim_students s",
+        ];
+        for sql in malicious {
+            let res = engine.execute_and_cache_arrow(sql, None);
+            assert!(
+                res.is_err(),
+                "Expected engine to reject malicious SQL: {sql}"
+            );
+        }
+
+        // Benign apostrophe in SQL comment must succeed
+        let benign = "-- Show each school's student count\nSELECT academic_year, COUNT(*) AS cnt FROM main_core.dim_students WHERE academic_year = '2024-2025' GROUP BY 1";
+        assert!(
+            engine.execute_and_cache_arrow(benign, None).is_ok(),
+            "Expected benign comment with apostrophe to pass validation"
+        );
+
+        let _ = std::fs::remove_file(&bronze_path);
+    }
+
+    #[test]
+    fn test_desk3_rejects_bronze_writes_when_external_warehouse_attached() {
+        let bronze_path = temp_bronze_db();
+        let src_edu = std::env::temp_dir().join(format!(
+            "edu_ro_guard_{}.duckdb",
+            Uuid::new_v4().simple()
+        ));
+        {
+            let c = duckdb::Connection::open(&src_edu).unwrap();
+            c.execute_batch(
+                "CREATE SCHEMA main_analytics; CREATE TABLE main_analytics.school_summary (academic_year VARCHAR, school_name VARCHAR, total_students BIGINT, avg_gpa DOUBLE, avg_attendance_rate DOUBLE); INSERT INTO main_analytics.school_summary VALUES ('2024-2025', 'Warehouse High', 100, 3.5, 95.0);",
+            )
+            .unwrap();
+        }
+        let engine = MedallionEngine::new(&bronze_path, Some(&src_edu)).unwrap();
+
+        let ingest_err = engine.ingest_bronze_attendance(&BronzeAttendanceInput {
+            student_id_hash: "stu_blocked".to_string(),
+            school_id: "1".to_string(),
+            academic_year: "2024-2025".to_string(),
+            days_enrolled: 180,
+            days_present: 170,
+            days_absent: 10,
+            unexcused_absences: 1,
+            attendance_rate: 0.94,
+        });
+        assert!(ingest_err.is_err());
+
+        // Override must update in-place without clobbering the 1-row attached warehouse with synthetic Bronze rows
+        engine.set_school_name_override("1", "Updated Warehouse High").unwrap();
+        let after = engine
+            .execute_and_cache_arrow(
+                "SELECT academic_year, school_name FROM main_analytics.school_summary",
+                None,
+            )
+            .unwrap();
+        assert_eq!(after.summary.row_count, 1);
+
+        drop(engine);
+        let _ = std::fs::remove_file(&src_edu);
+        let _ = std::fs::remove_file(&bronze_path);
+    }
+
+    #[test]
+    fn test_desk4_filter_bar_works_on_dim_students_cte() {
+        let bronze_path = temp_bronze_db();
+        let engine = MedallionEngine::new(&bronze_path, None).unwrap();
+
+        let base_sql = "SELECT grade_level, COUNT(DISTINCT student_id_hash) AS student_count FROM main_core.dim_students GROUP BY 1 ORDER BY 1";
+        let initial = engine
+            .execute_and_cache_arrow(base_sql, Some("q_dim_students".to_string()))
+            .unwrap();
+        assert!(initial.summary.row_count >= 1);
+
+        let filters = vec![FilterSpec {
+            column: "grade_level".to_string(),
+            control_type: "single_select".to_string(),
+            min: None,
+            max: None,
+            values: None,
+            value: Some(json!("10")),
+            query: None,
+        }];
+        let filtered = engine.apply_query_filters("q_dim_students", &filters);
+        assert!(
+            filtered.is_ok(),
+            "apply_query_filters must not reject safe CTE wrapping dim_students: {:?}",
+            filtered.err()
+        );
+
+        let _ = std::fs::remove_file(&bronze_path);
+    }
+
+    #[test]
+    fn test_desk5_demo_mode_routes_on_user_turn_not_system_ddl() {
+        use super::agent_loop::{
+            build_hop1_chatml_prefix, DeterministicTwoHopBackend, GenerationHop, SlmBackend,
+        };
+
+        let ddl_with_keywords = "AVAILABLE WAREHOUSE TABLES (TOP-K PRUNED):\n\
+            1. main_analytics.mart_cde_school_accountability: academic_year (VARCHAR)\n\
+            2. main_analytics.equity_by_race: primary_race (VARCHAR)\n\
+            3. main_analytics.school_summary: school_name (VARCHAR)";
+
+        let prompt = build_hop1_chatml_prefix(
+            "Show enrollment trends across academic years",
+            ddl_with_keywords,
+        );
+        let raw = DeterministicTwoHopBackend
+            .generate_with_grammar(&prompt, "", GenerationHop::Hop1Sql { retry_attempt: 0 })
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let sql = parsed["arguments"]["sql"].as_str().unwrap();
+        assert!(
+            sql.contains("school_summary"),
+            "Expected default school_summary route, not DDL keyword hijack; got SQL: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_desk7_hop2_fallback_and_extended_binding_validation() {
+        use super::agent_loop::{synthesize_hop2_from_chatml, validate_hop2_column_bindings};
+
+        // 1-column multi-row summary must synthesize a valid DataTable (never empty components)
+        let summary_json = json!({
+            "status": "ok",
+            "query_id": "q_one_col",
+            "row_count": 3,
+            "columns": [{"name": "school_name", "type": "VARCHAR", "distinct_count": 3, "null_count": 0}],
+            "sample_rows": [["Lincoln"], ["Roosevelt"], ["Washington"]]
+        });
+        let chatml = format!("<|im_start|>tool\n{summary_json}<|im_end|>\n<|im_start|>assistant\n");
+        let ui = synthesize_hop2_from_chatml(&chatml);
+        assert!(
+            validate_hop2_column_bindings(&ui, &["school_name".to_string()]).is_ok(),
+            "1-col synthesize_hop2_from_chatml must satisfy validate_hop2_column_bindings: {ui}"
+        );
+
+        // CategoryBarChart.series_column must be validated
+        let bad_series = json!({
+            "tool": "render_workspace_ui",
+            "arguments": {
+                "title": "Test",
+                "narrative_summary": "Summary",
+                "components": [{
+                    "component": "CategoryBarChart",
+                    "chart_variant": "grouped",
+                    "category_column": "school_name",
+                    "value_columns": ["total_students"],
+                    "series_column": "hallucinated_col",
+                    "value_format": "integer"
+                }]
+            }
+        });
+        assert!(validate_hop2_column_bindings(
+            &bad_series,
+            &["school_name".to_string(), "total_students".to_string()]
+        )
+        .is_err());
+
+        // DataTable.default_sort.column must be validated
+        let bad_sort = json!({
+            "tool": "render_workspace_ui",
+            "arguments": {
+                "title": "Test",
+                "narrative_summary": "Summary",
+                "components": [{
+                    "component": "DataTable",
+                    "columns": ["school_name"],
+                    "default_sort": { "column": "hallucinated_sort", "direction": "desc" }
+                }]
+            }
+        });
+        assert!(validate_hop2_column_bindings(&bad_sort, &["school_name".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_m1_chunked_slm_response_and_m2_headers_and_ci_escaping() {
+        use super::agent_loop::{GenerationHop, LocalSlmBackend, SlmBackend};
+        use super::ipc::build_webview_html_from_dist;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Chunked HTTP response from llama-server
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let part1: &[u8] = b"{\"content\":\"{\\\"tool\\\":\\\"execute_duckdb_query\\\",\\\"arguments\\\":{\\\"explanation\\\":\\\"Chunked \xE2";
+                let part2: &[u8] = b"\x80\x94 UTF8\\\",\\\"sql\\\":\\\"SELECT 1 AS n\\\"}}\"}";
+                let mut raw_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                    part1.len()
+                )
+                .into_bytes();
+                raw_resp.extend_from_slice(part1);
+                raw_resp.extend_from_slice(format!("\r\n{:x}\r\n", part2.len()).as_bytes());
+                raw_resp.extend_from_slice(part2);
+                raw_resp.extend_from_slice(b"\r\n0\r\n\r\n");
+                let _ = stream.write_all(&raw_resp);
+            }
+        });
+        let live = LocalSlmBackend::new(Some(format!("http://127.0.0.1:{}", addr.port())));
+        let out = live
+            .generate_with_grammar("p", "g", GenerationHop::Hop1Sql { retry_attempt: 0 })
+            .unwrap();
+        server.join().unwrap();
+        assert!(out.contains("Chunked"));
+        assert_eq!(live.active_mode(), "local_slm");
+
+        // Case-insensitive </SCRIPT> and </STYLE> escaping + X-Content-Type-Options: nosniff
+        let tmp_dist = std::env::temp_dir().join(format!("ui_ci_{}", Uuid::new_v4().simple()));
+        let assets = tmp_dist.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("app.js"), "const s = '</SCRIPT><script>x()</script>';").unwrap();
+        std::fs::write(assets.join("app.css"), "/* </STYLE> */ body {}").unwrap();
+        let html = build_webview_html_from_dist(&tmp_dist);
+        assert!(!html.contains("</SCRIPT>"));
+        assert!(!html.contains("</STYLE>"));
+        let _ = std::fs::remove_dir_all(&tmp_dist);
+
+        let bronze_path = temp_bronze_db();
+        let engine = Arc::new(MedallionEngine::new(&bronze_path, None).unwrap());
+        let req = Request::builder()
+            .uri("arrow://q_missing")
+            .body(Vec::new())
+            .unwrap();
+        let resp = handle_arrow_protocol_request(req, &engine);
+        assert_eq!(
+            resp.headers().get("X-Content-Type-Options").unwrap(),
+            "nosniff"
+        );
         let _ = std::fs::remove_file(&bronze_path);
     }
 }

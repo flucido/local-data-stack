@@ -20,6 +20,7 @@ const MemoDataTable = React.memo(DataTable);
 const MemoFilterBar = React.memo(FilterBar);
 
 interface WorkspaceRendererProps {
+  turnId?: string;
   uiPayload: unknown;
   resultSummary?: DuckDBResultSummary;
   explanation?: string;
@@ -31,6 +32,7 @@ interface WorkspaceRendererProps {
 }
 
 const WorkspaceRendererInner: React.FC<WorkspaceRendererProps> = ({
+  turnId,
   uiPayload,
   resultSummary,
   explanation,
@@ -69,7 +71,8 @@ const WorkspaceRendererInner: React.FC<WorkspaceRendererProps> = ({
   }
 
   const { title, narrative_summary, components } = parsed.data.arguments;
-  const turnSignature = `${title}-${resultSummary?.query_id ?? baseRows.length}`;
+  const turnSignature =
+    turnId ?? `${title}-${resultSummary?.query_id ?? baseRows.length}`;
 
   return (
     <div className="workspace-container" data-testid="workspace-renderer">

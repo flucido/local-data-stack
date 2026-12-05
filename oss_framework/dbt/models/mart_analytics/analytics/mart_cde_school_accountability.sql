@@ -83,19 +83,31 @@ grain AS (
     WHERE aggregate_level = 'S' AND cds_code IS NOT NULL
 
     UNION
-    SELECT DISTINCT cds_code, academic_year, reporting_category
+    SELECT DISTINCT
+        cds_code,
+        {{ cde_normalize_academic_year('academic_year') }} AS academic_year,
+        {{ cde_dashboard_to_style_a_category('reporting_category') }} AS reporting_category
     FROM {{ ref('stg_cde__assessment_ela') }}
-    WHERE cds_code IS NOT NULL
+    WHERE aggregate_level = 'S' AND cds_code IS NOT NULL AND reporting_category IS NOT NULL
 
     UNION
-    SELECT DISTINCT cds_code, academic_year, reporting_category
+    SELECT DISTINCT
+        cds_code,
+        {{ cde_normalize_academic_year('academic_year') }} AS academic_year,
+        {{ cde_dashboard_to_style_a_category('reporting_category') }} AS reporting_category
     FROM {{ ref('stg_cde__assessment_elpac') }}
-    WHERE cds_code IS NOT NULL
+    WHERE aggregate_level = 'S' AND cds_code IS NOT NULL AND reporting_category IS NOT NULL
 
     UNION
-    SELECT DISTINCT cds_code, academic_year, reporting_category
+    SELECT DISTINCT
+        cds_code,
+        {{ cde_normalize_academic_year('academic_year') }} AS academic_year,
+        {{ cde_caaspp_to_style_a_category('reporting_category') }} AS reporting_category
     FROM {{ ref('stg_cde__assessment_caspp') }}
-    WHERE cds_code IS NOT NULL
+    WHERE school_code IS NOT NULL
+      AND school_code != '0000000'
+      AND cds_code IS NOT NULL
+      AND {{ cde_caaspp_to_style_a_category('reporting_category') }} IS NOT NULL
 
     UNION
     SELECT DISTINCT cds_code, academic_year, reporting_category
@@ -186,31 +198,63 @@ frpm AS (
 
 -- ── ELA Assessment ─────────────────────────────────────────────────────
 ela AS (
-    SELECT cds_code, academic_year, reporting_category,
-           curr_denom AS ela_currdenom,
-           curr_status AS ela_currstatus,
-           status_level AS ela_status
+    SELECT
+        cds_code,
+        {{ cde_normalize_academic_year('academic_year') }} AS academic_year,
+        {{ cde_dashboard_to_style_a_category('reporting_category') }} AS reporting_category,
+        curr_denom AS ela_currdenom,
+        curr_status AS ela_currstatus,
+        status_level AS ela_status
     FROM {{ ref('stg_cde__assessment_ela') }}
+    WHERE aggregate_level = 'S' AND cds_code IS NOT NULL AND reporting_category IS NOT NULL
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY cds_code, {{ cde_normalize_academic_year('academic_year') }}, {{ cde_dashboard_to_style_a_category('reporting_category') }}
+        ORDER BY curr_denom DESC NULLS LAST
+    ) = 1
 ),
 
 -- ── ELPAC Assessment ───────────────────────────────────────────────────
 elpac AS (
-    SELECT cds_code, academic_year, reporting_category,
-           pct_curr_progressed AS elpac_progressed_pct,
-           pct_curr_maintain_pl4 AS elpac_maintained_pl4_pct,
-           pct_curr_declined AS elpac_declined_pct
+    SELECT
+        cds_code,
+        {{ cde_normalize_academic_year('academic_year') }} AS academic_year,
+        {{ cde_dashboard_to_style_a_category('reporting_category') }} AS reporting_category,
+        pct_curr_progressed AS elpac_progressed_pct,
+        pct_curr_maintain_pl4 AS elpac_maintained_pl4_pct,
+        pct_curr_declined AS elpac_declined_pct
     FROM {{ ref('stg_cde__assessment_elpac') }}
+    WHERE aggregate_level = 'S' AND cds_code IS NOT NULL AND reporting_category IS NOT NULL
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY cds_code, {{ cde_normalize_academic_year('academic_year') }}, {{ cde_dashboard_to_style_a_category('reporting_category') }}
+        ORDER BY curr_denom DESC NULLS LAST
+    ) = 1
 ),
 
--- ── SBAC/CAASPP (already summarized to OBT grain in staging) ───────────
+-- ── SBAC/CAASPP (ELA test_id='1' + Math test_id='2', mapped to OBT grain) ──
 sbac AS (
-    SELECT cds_code, academic_year, reporting_category,
-           mean_scale_score AS sbac_mean_scale_score,
-           pct_standard_exceeded AS sbac_pct_standard_exceeded,
-           pct_standard_met_and_above AS sbac_pct_standard_met_above,
-           pct_standard_not_met AS sbac_pct_standard_not_met,
-           students_tested AS sbac_students_tested
+    SELECT
+        cds_code,
+        {{ cde_normalize_academic_year('academic_year') }} AS academic_year,
+        {{ cde_caaspp_to_style_a_category('reporting_category') }} AS reporting_category,
+        MAX(CASE WHEN COALESCE(test_id, '1') = '1' THEN mean_scale_score END) AS sbac_mean_scale_score,
+        MAX(CASE WHEN COALESCE(test_id, '1') = '1' THEN pct_standard_exceeded END) AS sbac_pct_standard_exceeded,
+        MAX(CASE WHEN COALESCE(test_id, '1') = '1' THEN pct_standard_met_and_above END) AS sbac_pct_standard_met_above,
+        MAX(CASE WHEN COALESCE(test_id, '1') = '1' THEN pct_standard_not_met END) AS sbac_pct_standard_not_met,
+        MAX(CASE WHEN COALESCE(test_id, '1') = '1' THEN students_tested END) AS sbac_students_tested,
+        MAX(CASE WHEN test_id = '2' THEN mean_scale_score END) AS sbac_math_mean_scale_score,
+        MAX(CASE WHEN test_id = '2' THEN pct_standard_exceeded END) AS sbac_math_pct_standard_exceeded,
+        MAX(CASE WHEN test_id = '2' THEN pct_standard_met_and_above END) AS sbac_math_pct_standard_met_above,
+        MAX(CASE WHEN test_id = '2' THEN pct_standard_not_met END) AS sbac_math_pct_standard_not_met,
+        MAX(CASE WHEN test_id = '2' THEN students_tested END) AS sbac_math_students_tested
     FROM {{ ref('stg_cde__assessment_caspp') }}
+    WHERE school_code IS NOT NULL
+      AND school_code != '0000000'
+      AND cds_code IS NOT NULL
+      AND {{ cde_caaspp_to_style_a_category('reporting_category') }} IS NOT NULL
+    GROUP BY
+        cds_code,
+        {{ cde_normalize_academic_year('academic_year') }},
+        {{ cde_caaspp_to_style_a_category('reporting_category') }}
 ),
 
 -- ── Restraint & Seclusion ──────────────────────────────────────────────
@@ -297,12 +341,17 @@ joined AS (
         elpac.elpac_maintained_pl4_pct,
         elpac.elpac_declined_pct,
 
-        -- SBAC/CAASPP
+        -- SBAC/CAASPP (ELA + Math)
         sbac.sbac_mean_scale_score,
         sbac.sbac_pct_standard_exceeded,
         sbac.sbac_pct_standard_met_above,
         sbac.sbac_pct_standard_not_met,
         sbac.sbac_students_tested,
+        sbac.sbac_math_mean_scale_score,
+        sbac.sbac_math_pct_standard_exceeded,
+        sbac.sbac_math_pct_standard_met_above,
+        sbac.sbac_math_pct_standard_not_met,
+        sbac.sbac_math_students_tested,
 
         -- Restraint & seclusion
         rs.rs_mechanical_restraints,

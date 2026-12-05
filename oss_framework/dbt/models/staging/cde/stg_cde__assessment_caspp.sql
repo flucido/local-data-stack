@@ -17,10 +17,10 @@
 
   Build cds_code from county/district/school codes via macro.
   Map student_group_id → reporting_category.
-  Source: cde_raw.cde_assessment_caspp
+  Source: cde_raw.cde_sbac_caaspp
 #}
 
-{% set cde_table = adapter.get_relation(database=target.database, schema='cde_raw', identifier='cde_assessment_caspp') %}
+{% set cde_table = adapter.get_relation(database=target.database, schema='cde_raw', identifier='cde_sbac_caaspp') %}
 
 {% if cde_table is none %}
 
@@ -31,8 +31,9 @@ SELECT
     CAST(NULL AS VARCHAR) as school_code,
     CAST(NULL AS VARCHAR) as reporting_category,
     CAST(NULL AS VARCHAR) as reporting_category_label,
-    CAST(NULL AS VARCHAR) as academic_year,
+    CAST(NULL AS VARCHAR) as test_year,
     CAST(NULL AS VARCHAR) as test_type,
+    CAST(NULL AS VARCHAR) as test_id,
     CAST(NULL AS INTEGER) as total_tested_at_reporting_level,
     CAST(NULL AS INTEGER) as total_tested_with_scores_at_reporting_level,
     CAST(NULL AS INTEGER) as students_enrolled,
@@ -56,20 +57,22 @@ SELECT
     CAST(NULL AS DOUBLE) as area_4_pct_above_standard,
     CAST(NULL AS DOUBLE) as area_4_pct_near_standard,
     CAST(NULL AS DOUBLE) as area_4_pct_below_standard,
-    CAST(NULL AS VARCHAR) as aggregate_level_label,
+    CAST(NULL AS TIMESTAMP) as dlt_loaded_at,
+    CAST(NULL AS VARCHAR) as source_filename,
+    CAST(NULL AS VARCHAR) as academic_year,
     CAST(NULL AS BOOLEAN) as is_race_ethnicity_subgroup,
     CAST(NULL AS BOOLEAN) as is_gender_subgroup,
     CAST(NULL AS BOOLEAN) as is_atrisk_subgroup,
     CAST(NULL AS BOOLEAN) as is_grade_level_subgroup,
-    CAST(NULL AS TIMESTAMP) as dlt_loaded_at,
-    CAST(NULL AS VARCHAR) as source_filename,
     CURRENT_TIMESTAMP as dbt_loaded_at
 WHERE 1 = 0
 
 {% else %}
 
+{% set src_cols = (adapter.get_columns_in_relation(cde_table) | map(attribute='name') | map('lower') | list) if execute else [] %}
+
 WITH source AS (
-    SELECT * FROM {{ source('cde_raw', 'cde_assessment_caspp') }}
+    SELECT * FROM {{ source('cde_raw', 'cde_sbac_caaspp') }}
 ),
 
 renamed AS (
@@ -87,6 +90,7 @@ renamed AS (
         -- Time & test identifiers
         test_year,
         test_type,
+        {% if 'test_id' in src_cols or not src_cols %}CAST(test_id AS VARCHAR){% else %}CAST(NULL AS VARCHAR){% endif %} as test_id,
 
         -- Grade (kept from source — the source has a grade dimension;
         -- we carry it through to the summarization step where it is aggregated out)
@@ -107,23 +111,23 @@ renamed AS (
         TRY_CAST(percentage_standard_nearly_met AS DOUBLE) as pct_standard_nearly_met,
         TRY_CAST(percentage_standard_not_met AS DOUBLE) as pct_standard_not_met,
 
-        -- Area-level percentages (AVG across grades)
-        TRY_CAST(area_1_percentage_above_standard AS DOUBLE) as area_1_pct_above_standard,
-        TRY_CAST(area_1_percentage_near_standard AS DOUBLE) as area_1_pct_near_standard,
-        TRY_CAST(area_1_percentage_below_standard AS DOUBLE) as area_1_pct_below_standard,
-        TRY_CAST(area_2_percentage_above_standard AS DOUBLE) as area_2_pct_above_standard,
-        TRY_CAST(area_2_percentage_near_standard AS DOUBLE) as area_2_pct_near_standard,
-        TRY_CAST(area_2_percentage_below_standard AS DOUBLE) as area_2_pct_below_standard,
-        TRY_CAST(area_3_percentage_above_standard AS DOUBLE) as area_3_pct_above_standard,
-        TRY_CAST(area_3_percentage_near_standard AS DOUBLE) as area_3_pct_near_standard,
-        TRY_CAST(area_3_percentage_below_standard AS DOUBLE) as area_3_pct_below_standard,
-        TRY_CAST(area_4_percentage_above_standard AS DOUBLE) as area_4_pct_above_standard,
-        TRY_CAST(area_4_percentage_near_standard AS DOUBLE) as area_4_pct_near_standard,
-        TRY_CAST(area_4_percentage_below_standard AS DOUBLE) as area_4_pct_below_standard,
+        -- Area-level percentages (optional across CAASPP file variants)
+        {% if 'area_1_percentage_above_standard' in src_cols %}TRY_CAST(area_1_percentage_above_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_1_pct_above_standard,
+        {% if 'area_1_percentage_near_standard' in src_cols %}TRY_CAST(area_1_percentage_near_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_1_pct_near_standard,
+        {% if 'area_1_percentage_below_standard' in src_cols %}TRY_CAST(area_1_percentage_below_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_1_pct_below_standard,
+        {% if 'area_2_percentage_above_standard' in src_cols %}TRY_CAST(area_2_percentage_above_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_2_pct_above_standard,
+        {% if 'area_2_percentage_near_standard' in src_cols %}TRY_CAST(area_2_percentage_near_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_2_pct_near_standard,
+        {% if 'area_2_percentage_below_standard' in src_cols %}TRY_CAST(area_2_percentage_below_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_2_pct_below_standard,
+        {% if 'area_3_percentage_above_standard' in src_cols %}TRY_CAST(area_3_percentage_above_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_3_pct_above_standard,
+        {% if 'area_3_percentage_near_standard' in src_cols %}TRY_CAST(area_3_percentage_near_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_3_pct_near_standard,
+        {% if 'area_3_percentage_below_standard' in src_cols %}TRY_CAST(area_3_percentage_below_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_3_pct_below_standard,
+        {% if 'area_4_percentage_above_standard' in src_cols %}TRY_CAST(area_4_percentage_above_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_4_pct_above_standard,
+        {% if 'area_4_percentage_near_standard' in src_cols %}TRY_CAST(area_4_percentage_near_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_4_pct_near_standard,
+        {% if 'area_4_percentage_below_standard' in src_cols %}TRY_CAST(area_4_percentage_below_standard AS DOUBLE){% else %}CAST(NULL AS DOUBLE){% endif %} as area_4_pct_below_standard,
 
         -- Metadata
-        _loaded_at as dlt_loaded_at,
-        _source_file as source_filename
+        {% if '_loaded_at' in src_cols %}TRY_CAST(_loaded_at AS TIMESTAMP){% else %}CAST(NULL AS TIMESTAMP){% endif %} as dlt_loaded_at,
+        {% if '_source_file' in src_cols %}CAST(_source_file AS VARCHAR){% else %}CAST(NULL AS VARCHAR){% endif %} as source_filename
 
     FROM source
 ),
@@ -140,10 +144,11 @@ summarized AS (
         reporting_category_label,
         test_year,
         test_type,
+        test_id,
 
-        -- Student counts: SUM across grades
-        SUM(total_tested_at_reporting_level) as total_tested_at_reporting_level,
-        SUM(total_tested_with_scores_at_reporting_level) as total_tested_with_scores_at_reporting_level,
+        -- Student counts: exclude grade = '13' ("All Grades" rollup) so per-grade rows are never 2x double-counted
+        MAX(total_tested_at_reporting_level) as total_tested_at_reporting_level,
+        MAX(total_tested_with_scores_at_reporting_level) as total_tested_with_scores_at_reporting_level,
         SUM(students_enrolled) as students_enrolled,
         SUM(students_tested) as students_tested,
         SUM(students_with_scores) as students_with_scores,
@@ -199,6 +204,7 @@ summarized AS (
         MIN(source_filename) as source_filename
 
     FROM renamed
+    WHERE grade != '13'
     GROUP BY
         cds_code,
         county_code,
@@ -207,7 +213,8 @@ summarized AS (
         reporting_category,
         reporting_category_label,
         test_year,
-        test_type
+        test_type,
+        test_id
 ),
 
 final AS (

@@ -178,6 +178,10 @@ BASE_MODEL_4BIT = os.environ.get("LFED_BASE_MODEL", BASE_MODEL_4BIT)
 DEFAULT_MAX_TOKENS = 256
 DEFAULT_TEMPERATURE = 0.0
 STOP_SEQUENCES = ["\n\n", "Question:", "User:", "<|im_end|>", "<|im_start|>"]
+# Two-hop tool calls emit structured JSON that may contain pretty-printed
+# blank lines or narrative strings mentioning "User:" / "Question:"; stop
+# strictly on ChatML turn boundaries so valid JSON is never truncated mid-object.
+TWO_HOP_STOP_SEQUENCES = ["<|im_end|>", "<|im_start|>"]
 
 # Thread-safe model cache and inference mutex
 _lock = threading.Lock()
@@ -273,10 +277,22 @@ class TransformersLLM:
         self.model = model
 
     def _gen_kwargs(self, max_tokens: int, temperature: float) -> dict:
-        kwargs = {
+        eos_ids: list[int] = []
+        base_eos = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(base_eos, int) and base_eos >= 0:
+            eos_ids.append(base_eos)
+        try:
+            im_end_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
+            if isinstance(im_end_id, int) and im_end_id >= 0 and im_end_id not in eos_ids:
+                eos_ids.append(im_end_id)
+        except Exception:
+            pass
+        kwargs: dict = {
             "max_new_tokens": max_tokens,
             "pad_token_id": self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
         }
+        if eos_ids:
+            kwargs["eos_token_id"] = eos_ids if len(eos_ids) > 1 else eos_ids[0]
         if temperature and temperature > 0:
             kwargs.update(do_sample=True, temperature=temperature)
         else:
@@ -303,8 +319,20 @@ class TransformersLLM:
                     **inputs, **self._gen_kwargs(max_tokens, temperature)
                 )
             new_ids = output_ids[0][inputs["input_ids"].shape[1] :]
-            text = self.tokenizer.decode(new_ids, skip_special_tokens=True)
-        text, _ = _truncate_on_stop(text, stop)
+            raw_text = self.tokenizer.decode(new_ids, skip_special_tokens=False)
+            if isinstance(raw_text, str):
+                truncated, hit = _truncate_on_stop(raw_text, stop)
+                if hit:
+                    text = truncated
+                    for sp in getattr(self.tokenizer, "all_special_tokens", None) or ():
+                        if isinstance(sp, str) and sp:
+                            text = text.replace(sp, "")
+                else:
+                    text = self.tokenizer.decode(new_ids, skip_special_tokens=True)
+                    text, _ = _truncate_on_stop(text, stop)
+            else:
+                text = self.tokenizer.decode(new_ids, skip_special_tokens=True)
+                text, _ = _truncate_on_stop(text, stop)
         return {"choices": [{"text": text}]}
 
     def _stream(
@@ -365,14 +393,76 @@ class LlamaCppLLM:
         if not is_mac:
             n_gpu_layers = 0  # CPU-only on non-Mac without CUDA
 
-        print(f"   n_gpu_layers={n_gpu_layers} ({'Metal' if is_mac else 'CPU'})")
-        self.llm = Llama(
-            model_path=model_path,
-            n_ctx=8192,
-            n_gpu_layers=n_gpu_layers,
-            n_threads=max(1, os.cpu_count() // 2) if not is_mac else 2,
-            verbose=False,
-        )
+        # Default to n_ctx=4096 on macOS so 14B Q4_K_M + KV cache stay well
+        # under the 16 GB Metal wired memory ceiling (override via LFED_N_CTX).
+        default_ctx = 4096 if is_mac else 8192
+        try:
+            n_ctx = int(os.environ.get("LFED_N_CTX", str(default_ctx)))
+        except ValueError:
+            n_ctx = default_ctx
+
+        print(f"   n_gpu_layers={n_gpu_layers} n_ctx={n_ctx} ({'Metal' if is_mac else 'CPU'})")
+        self._llama_cls = Llama
+        self._llama_kwargs: dict = {
+            "model_path": model_path,
+            "n_ctx": n_ctx,
+            "n_gpu_layers": n_gpu_layers,
+            "n_threads": max(1, (os.cpu_count() or 2) // 2) if not is_mac else 2,
+            "flash_attn": True,
+            "verbose": False,
+        }
+        self._last_prompt = ""
+        self.llm = self._build_llama()
+
+    def _build_llama(self):
+        try:
+            return self._llama_cls(**self._llama_kwargs)
+        except TypeError:
+            # Older llama_cpp builds without flash_attn support
+            fallback_kwargs = {k: v for k, v in self._llama_kwargs.items() if k != "flash_attn"}
+            self._llama_kwargs = fallback_kwargs
+            return self._llama_cls(**fallback_kwargs)
+
+    def _clear_kv_cache(self) -> None:
+        """Reset token cursor and explicitly clear llama.cpp KV memory.
+
+        llama_cpp.Llama.reset() only calls llama_memory_clear() for recurrent/hybrid
+        architectures, leaving Transformer KV caches populated across independent
+        prompts and poisoned after a decode error.
+        """
+        try:
+            self.llm.reset()
+        except Exception:
+            pass
+        ctx = getattr(self.llm, "_ctx", None)
+        if ctx is not None and hasattr(ctx, "kv_cache_clear"):
+            try:
+                ctx.kv_cache_clear()
+            except Exception:
+                pass
+
+    def _recover_after_decode_error(self, exc: Exception) -> None:
+        self._last_prompt = ""
+        self._clear_kv_cache()
+        if "-3" in str(exc):
+            close_fn = getattr(self.llm, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            self.llm = self._build_llama()
+
+    @staticmethod
+    def _compile_grammar(grammar: str | None) -> dict:
+        if not grammar:
+            return {}
+        try:
+            from llama_cpp import LlamaGrammar
+
+            return {"grammar": LlamaGrammar.from_string(grammar)}
+        except Exception:
+            return {}
 
     def __call__(
         self,
@@ -387,24 +477,37 @@ class LlamaCppLLM:
         if stream:
             return self._stream(prompt, max_tokens, stop, temperature)
 
-        extra_kwargs: dict = {}
-        if grammar:
-            try:
-                from llama_cpp import LlamaGrammar
-
-                extra_kwargs["grammar"] = LlamaGrammar.from_string(grammar)
-            except Exception:
-                pass
-
         with _infer_lock:
-            response = self.llm(
-                prompt,
-                max_tokens=max_tokens,
-                stop=stop or [],
-                temperature=temperature,
-                echo=echo,
-                **extra_kwargs,
-            )
+            # Keep KV-cache prefix reuse inside a multi-turn 2-hop loop, but
+            # clear KV memory whenever starting a new independent prompt.
+            if not self._last_prompt or not prompt.startswith(self._last_prompt):
+                self._clear_kv_cache()
+
+            extra_kwargs = self._compile_grammar(grammar)
+            try:
+                response = self.llm(
+                    prompt,
+                    max_tokens=max_tokens,
+                    stop=stop or [],
+                    temperature=temperature,
+                    echo=echo,
+                    **extra_kwargs,
+                )
+            except RuntimeError as exc:
+                if "llama_decode" not in str(exc):
+                    self._last_prompt = ""
+                    raise
+                self._recover_after_decode_error(exc)
+                retry_kwargs = self._compile_grammar(grammar)
+                response = self.llm(
+                    prompt,
+                    max_tokens=max_tokens,
+                    stop=stop or [],
+                    temperature=temperature,
+                    echo=echo,
+                    **retry_kwargs,
+                )
+            self._last_prompt = prompt
         text = response["choices"][0]["text"]
         text, _ = _truncate_on_stop(text, stop)
         return {"choices": [{"text": text}]}
@@ -917,7 +1020,7 @@ def generate_two_hop_turn(
             return llm(
                 prompt_text,
                 max_tokens=max_tokens,
-                stop=STOP_SEQUENCES,
+                stop=TWO_HOP_STOP_SEQUENCES,
                 temperature=0.0,
                 echo=False,
                 grammar=gbnf_text,
@@ -926,7 +1029,7 @@ def generate_two_hop_turn(
             return llm(
                 prompt_text,
                 max_tokens=max_tokens,
-                stop=STOP_SEQUENCES,
+                stop=TWO_HOP_STOP_SEQUENCES,
                 temperature=0.0,
                 echo=False,
             )

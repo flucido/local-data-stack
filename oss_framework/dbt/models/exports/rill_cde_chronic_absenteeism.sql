@@ -13,7 +13,7 @@
     - Automatic Orange assigned when data quality issues (certify/dataerror flags)
 #}
 {{ config(
-    materialized='view',
+    materialized='table',
     schema='analytics',
     tags=['rill_export', 'cde_dashboard']
 ) }}

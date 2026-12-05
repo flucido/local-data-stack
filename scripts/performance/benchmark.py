@@ -84,8 +84,8 @@ class PerformanceBenchmark:
             "chronic_risk_dashboard": """
                 SELECT *
                 FROM main_scoring.score_chronic_absence_risk
-                WHERE risk_score > 50
-                ORDER BY risk_score DESC
+                WHERE chronic_absence_risk_score > 50
+                ORDER BY chronic_absence_risk_score DESC
                 LIMIT 100
             """,
             "wellbeing_profile": """
@@ -165,9 +165,9 @@ class PerformanceBenchmark:
         # Get table row counts
         tables_info = con.execute(
             """
-            SELECT table_schema, table_name, estimated_size as row_count
+            SELECT schema_name, table_name, estimated_size as row_count
             FROM duckdb_tables()
-            WHERE table_schema LIKE 'main_%'
+            WHERE schema_name LIKE 'main_%'
             ORDER BY estimated_size DESC
         """
         ).fetchall()

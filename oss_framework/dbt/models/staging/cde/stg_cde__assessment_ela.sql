@@ -7,10 +7,10 @@
   Staging model for CDE ELA Assessment Dashboard data.
   Source style: Style B — lowercase columns, pre-concatenated 14-char 'cds' code.
   Grain: school × year × student_group.
-  Source: cde_raw.cde_assessment_ela
+  Source: cde_raw.cde_ela_dashboard
 #}
 
-{% set cde_table = adapter.get_relation(database=target.database, schema='cde_raw', identifier='cde_assessment_ela') %}
+{% set cde_table = adapter.get_relation(database=target.database, schema='cde_raw', identifier='cde_ela_dashboard') %}
 
 {% if cde_table is none %}
 
@@ -42,9 +42,10 @@ SELECT
 WHERE 1 = 0
 
 {% else %}
+{% set src_cols = (adapter.get_columns_in_relation(cde_table) | map(attribute='name') | map('lower') | list) if execute else [] %}
 
 WITH source AS (
-    SELECT * FROM {{ source('cde_raw', 'cde_assessment_ela') }}
+    SELECT * FROM {{ source('cde_raw', 'cde_ela_dashboard') }}
 ),
 
 renamed AS (
@@ -71,10 +72,10 @@ renamed AS (
         statuslevel as status_level,
         reportingyear as academic_year,
 
-        -- Data quality flags
+        -- Data quality flags (pipeline maps '*' -> NULL on load)
         CASE
-            WHEN currdenom = '*' THEN TRUE
-            WHEN currstatus = '*' THEN TRUE
+            WHEN currdenom = '*' OR currstatus = '*' THEN TRUE
+            WHEN TRY_CAST(currdenom AS INTEGER) BETWEEN 1 AND 10 AND TRY_CAST(currstatus AS DOUBLE) IS NULL THEN TRUE
             ELSE FALSE
         END as is_suppressed,
 
@@ -85,7 +86,7 @@ renamed AS (
 
         -- Metadata
         _loaded_at as dlt_loaded_at,
-        _source_file as source_filename
+        {% if '_source_file' in src_cols %}_source_file{% else %}CAST(NULL AS VARCHAR){% endif %} as source_filename
 
     FROM source
 ),

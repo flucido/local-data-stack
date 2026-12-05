@@ -24,12 +24,19 @@ import json
 import os
 import platform
 import re
+import threading
 import time
 from collections import Counter
 from pathlib import Path
 
 import duckdb
-from data_engine import extract_sql, validate_sql
+from data_engine import (
+    MAX_RESULT_ROWS,
+    QueryTimeoutError,
+    _apply_sandbox_settings,
+    extract_sql,
+    validate_sql,
+)
 from model_inference import generate_sql
 from ontology_pack import OntologyPack
 
@@ -118,6 +125,39 @@ def exact_match(gold_sql: str, pred_sql: str) -> bool:
     return normalize(gold_sql) == normalize(pred_sql)
 
 
+def _query_rows_with_timeout(
+    conn: duckdb.DuckDBPyConnection,
+    sql: str,
+    timeout_sec: int,
+) -> list[tuple]:
+    """Execute read-only SQL bounded by MAX_RESULT_ROWS and a watchdog interrupt."""
+    clean_sql = sql.strip().rstrip(";")
+    bounded_sql = f"SELECT * FROM (\n{clean_sql}\n) AS _eval_q LIMIT {MAX_RESULT_ROWS}"
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        try:
+            conn.interrupt()
+        except Exception:
+            pass
+
+    timer = threading.Timer(timeout_sec, _on_timeout)
+    timer.daemon = True
+    timer.start()
+    try:
+        rows = conn.execute(bounded_sql).fetchall()
+    except Exception as exc:
+        if timed_out.is_set():
+            raise QueryTimeoutError(f"Query timed out after {timeout_sec}s.") from exc
+        raise
+    finally:
+        timer.cancel()
+    if timed_out.is_set():
+        raise QueryTimeoutError(f"Query timed out after {timeout_sec}s.")
+    return rows
+
+
 def run_eval(
     adapter_repo: str,
     test_set_path: str,
@@ -146,172 +186,188 @@ def run_eval(
     items = load_test_set(test_set_path)
     result = EvalResult(total=len(items))
 
-    os.environ["LFED_ADAPTER_REPO"] = adapter_repo
-
-    # Force model reload with the specified adapter
     import model_inference
 
-    model_inference._llm = None
+    prev_adapter_env = os.environ.get("LFED_ADAPTER_REPO")
+    prev_llm = model_inference._llm
+    conn: duckdb.DuckDBPyConnection | None = None
+    traces_file = None
 
-    conn = duckdb.connect(warehouse_path, read_only=True)
     try:
-        from data_engine import _apply_sandbox_settings
+        os.environ["LFED_ADAPTER_REPO"] = adapter_repo
+        # Force model reload with the specified adapter
+        model_inference._llm = None
 
+        conn = duckdb.connect(warehouse_path, read_only=True)
         _apply_sandbox_settings(conn)
-    except Exception:
-        pass
-    device = _detect_device()
-    run_meta = {
-        "adapter": adapter_repo,
-        "warehouse": warehouse_path,
-        "device": device,
-        "platform": platform.platform(),
-        "max_tokens": max_tokens,
-        "timeout_sec": timeout_sec,
-        "started_at": _dt.datetime.now(_dt.UTC).isoformat(),
-        "test_set": str(test_set_path),
-        "n_items": len(items),
-    }
-    print(f"📊 Eval run: device={device} items={len(items)} adapter={adapter_repo}")
 
-    traces_file = open(traces_path, "w") if traces_path else None
-    if traces_file:
-        traces_file.write(json.dumps({"type": "run_meta", **run_meta}) + "\n")
-
-    for item in items:
-        qid = item["id"]
-        question = item["question"]
-        gold_sql = item["gold_sql"]
-
-        entry = {
-            "id": qid,
-            "question": question,
-            "path": item.get("path", ""),
-            "difficulty": item.get("difficulty", ""),
-            "label": item.get("label", ""),
+        device = _detect_device()
+        run_meta = {
+            "adapter": adapter_repo,
+            "warehouse": warehouse_path,
             "device": device,
-            "timestamp": _dt.datetime.now(_dt.UTC).isoformat(),
+            "platform": platform.platform(),
+            "max_tokens": max_tokens,
+            "timeout_sec": timeout_sec,
+            "started_at": _dt.datetime.now(_dt.UTC).isoformat(),
+            "test_set": str(test_set_path),
+            "n_items": len(items),
+            "gguf_path": os.environ.get("LFED_GGUF_PATH"),
         }
+        model_label = os.environ.get("LFED_GGUF_PATH") or adapter_repo
+        print(f"📊 Eval run: device={device} items={len(items)} model={model_label}")
 
-        t0 = time.time()
-        try:
-            if two_hop:
-                from model_inference import generate_two_hop_turn
+        traces_file = open(traces_path, "w") if traces_path else None
+        if traces_file:
+            traces_file.write(json.dumps({"type": "run_meta", **run_meta}) + "\n")
 
-                turn = generate_two_hop_turn(
-                    question,
-                    conn=conn,
-                    k_tables=prune_k,
-                    max_retries=max_retries,
-                    max_tokens=max_tokens,
-                    ontology_pack=ontology_pack,
-                )
-                pred_sql = turn["pred_sql"]
-                raw_output = turn["raw_hop1"]
-                retries_used = int(turn["retries_used"])
-                entry["pred_sql"] = pred_sql
-                entry["raw_output"] = raw_output
-                entry["pruned_tables"] = turn["pruned_tables"]
-                entry["retries_used"] = retries_used
-                entry["hop2_valid"] = bool(turn["hop2_valid"])
-                entry["hop2_model_valid"] = bool(turn.get("hop2_model_valid", turn["hop2_valid"]))
-                entry["hop2_source"] = turn.get("hop2_source", "model")
-                entry["hop2_call"] = turn["hop2_call"]
-                # Ontology treatment arm only: copy the new turn keys into
-                # the trace (flag-off turns carry none of them).
-                for key in (
-                    "matched_concepts",
-                    "ontology_fallback",
-                    "ontology_tokens",
-                    "guard_rejections",
-                    "post_tool_violations",
-                    "provenance",
-                    "hop2_ontology_valid",
-                ):
-                    if key in turn:
-                        entry[key] = turn[key]
-                entry["generation_sec"] = round(time.time() - t0, 2)
-                if turn["hop2_valid"]:
-                    result.hop2_ui_valid_hits += 1
-            else:
-                raw_output, prompt = generate_sql(question, max_tokens=max_tokens)
-                pred_sql = extract_sql(raw_output)
-                retries_used = 0
-                entry["pred_sql"] = pred_sql
-                entry["raw_output"] = raw_output
-                entry["prompt_len"] = len(prompt)
-                entry["generation_sec"] = round(time.time() - t0, 2)
+        for item in items:
+            qid = item["id"]
+            question = item["question"]
+            gold_sql = item["gold_sql"]
 
-            # Execute gold
-            gold_rows = conn.execute(gold_sql).fetchall()
-            entry["gold_row_count"] = len(gold_rows)
+            entry = {
+                "id": qid,
+                "question": question,
+                "path": item.get("path", ""),
+                "difficulty": item.get("difficulty", ""),
+                "label": item.get("label", ""),
+                "device": device,
+                "timestamp": _dt.datetime.now(_dt.UTC).isoformat(),
+            }
 
-            # Validate and execute pred
-            validate_sql(pred_sql, conn=conn)
-            pred_rows = conn.execute(pred_sql).fetchall()
-            entry["pred_row_count"] = len(pred_rows)
+            t0 = time.time()
+            try:
+                if two_hop:
+                    from model_inference import generate_two_hop_turn
 
-            if execution_match(gold_rows, pred_rows):
-                result.execution_hits += 1
-                if retries_used == 0:
-                    result.first_pass_hits += 1
+                    turn = generate_two_hop_turn(
+                        question,
+                        conn=conn,
+                        k_tables=prune_k,
+                        max_retries=max_retries,
+                        max_tokens=max_tokens,
+                        ontology_pack=ontology_pack,
+                    )
+                    pred_sql = turn["pred_sql"]
+                    raw_output = turn["raw_hop1"]
+                    retries_used = int(turn["retries_used"])
+                    entry["pred_sql"] = pred_sql
+                    entry["raw_output"] = raw_output
+                    entry["pruned_tables"] = turn["pruned_tables"]
+                    entry["retries_used"] = retries_used
+                    entry["hop2_valid"] = bool(turn["hop2_valid"])
+                    entry["hop2_model_valid"] = bool(
+                        turn.get("hop2_model_valid", turn["hop2_valid"])
+                    )
+                    entry["hop2_source"] = turn.get("hop2_source", "model")
+                    entry["hop2_call"] = turn["hop2_call"]
+                    # Ontology treatment arm only: copy the new turn keys into
+                    # the trace (flag-off turns carry none of them).
+                    for key in (
+                        "matched_concepts",
+                        "ontology_fallback",
+                        "ontology_tokens",
+                        "guard_rejections",
+                        "post_tool_violations",
+                        "provenance",
+                        "hop2_ontology_valid",
+                    ):
+                        if key in turn:
+                            entry[key] = turn[key]
+                    entry["generation_sec"] = round(time.time() - t0, 2)
+                    if turn["hop2_valid"]:
+                        result.hop2_ui_valid_hits += 1
                 else:
-                    result.self_healed_hits += 1
-                entry["execution_match"] = True
-            else:
+                    raw_output, prompt = generate_sql(question, max_tokens=max_tokens)
+                    pred_sql = extract_sql(raw_output)
+                    retries_used = 0
+                    entry["pred_sql"] = pred_sql
+                    entry["raw_output"] = raw_output
+                    entry["prompt_len"] = len(prompt)
+                    entry["generation_sec"] = round(time.time() - t0, 2)
+
+                # Execute gold
+                gold_rows = _query_rows_with_timeout(conn, gold_sql, timeout_sec=timeout_sec)
+                entry["gold_row_count"] = len(gold_rows)
+
+                # Validate and execute pred
+                validate_sql(pred_sql, conn=conn)
+                pred_rows = _query_rows_with_timeout(conn, pred_sql, timeout_sec=timeout_sec)
+                entry["pred_row_count"] = len(pred_rows)
+
+                if execution_match(gold_rows, pred_rows):
+                    result.execution_hits += 1
+                    if retries_used == 0:
+                        result.first_pass_hits += 1
+                    else:
+                        result.self_healed_hits += 1
+                    entry["execution_match"] = True
+                else:
+                    entry["execution_match"] = False
+                    entry["gold_rows_sample"] = str(gold_rows[:3])
+                    entry["pred_rows_sample"] = str(pred_rows[:3])
+
+                if exact_match(gold_sql, pred_sql):
+                    result.exact_hits += 1
+                    entry["exact_match"] = True
+                else:
+                    entry["exact_match"] = False
+
+            except Exception as e:
+                result.errors += 1
+                if isinstance(e, QueryTimeoutError):
+                    result.timeouts += 1
+                entry["error"] = str(e)[:300]
                 entry["execution_match"] = False
-                entry["gold_rows_sample"] = str(gold_rows[:3])
-                entry["pred_rows_sample"] = str(pred_rows[:3])
-
-            if exact_match(gold_sql, pred_sql):
-                result.exact_hits += 1
-                entry["exact_match"] = True
-            else:
                 entry["exact_match"] = False
+                entry["generation_sec"] = round(time.time() - t0, 2)
+                # A guard-exhausted turn stashes its accumulated rejection
+                # record on the raised exception (model_inference.
+                # OntologyGuardExhausted carries guard_channel + the list):
+                # keep it in the trace entry so the final rejection class
+                # stays observable even though the turn never returned.
+                guard_channel = getattr(e, "guard_channel", None)
+                if guard_channel is not None:
+                    entry[guard_channel] = list(getattr(e, "guard_rejections", []))
 
-        except Exception as e:
-            result.errors += 1
-            entry["error"] = str(e)[:300]
-            entry["execution_match"] = False
-            entry["exact_match"] = False
-            entry["generation_sec"] = round(time.time() - t0, 2)
-            # A guard-exhausted turn stashes its accumulated rejection
-            # record on the raised exception (model_inference.
-            # OntologyGuardExhausted carries guard_channel + the list):
-            # keep it in the trace entry so the final rejection class
-            # stays observable even though the turn never returned.
-            guard_channel = getattr(e, "guard_channel", None)
-            if guard_channel is not None:
-                entry[guard_channel] = list(getattr(e, "guard_rejections", []))
+            entry["latency_sec"] = round(time.time() - t0, 2)
+            result.per_question.append(entry)
 
-        entry["latency_sec"] = round(time.time() - t0, 2)
-        result.per_question.append(entry)
+            if traces_file:
+                traces_file.write(json.dumps(entry) + "\n")
+                traces_file.flush()
+
+            status = "HIT" if entry.get("execution_match") else "MISS"
+            print(
+                f"  {qid}: {status} ({entry['latency_sec']}s) "
+                f"[{item.get('path', '')}] {item.get('label', '')}"
+            )
 
         if traces_file:
-            traces_file.write(json.dumps(entry) + "\n")
-            traces_file.flush()
-
-        status = "HIT" if entry.get("execution_match") else "MISS"
-        print(
-            f"  {qid}: {status} ({entry['latency_sec']}s) "
-            f"[{item.get('path', '')}] {item.get('label', '')}"
-        )
-
-    conn.close()
-    if traces_file:
-        summary = {
-            "type": "run_summary",
-            "total": result.total,
-            "execution_hits": result.execution_hits,
-            "execution_accuracy": round(result.execution_accuracy, 4),
-            "exact_hits": result.exact_hits,
-            "exact_accuracy": round(result.exact_accuracy, 4),
-            "errors": result.errors,
-            "finished_at": _dt.datetime.now(_dt.UTC).isoformat(),
-        }
-        traces_file.write(json.dumps(summary) + "\n")
-        traces_file.close()
-        print(f"📝 Traces written to {traces_path}")
+            summary = {
+                "type": "run_summary",
+                "total": result.total,
+                "execution_hits": result.execution_hits,
+                "execution_accuracy": round(result.execution_accuracy, 4),
+                "exact_hits": result.exact_hits,
+                "exact_accuracy": round(result.exact_accuracy, 4),
+                "errors": result.errors,
+                "timeouts": result.timeouts,
+                "finished_at": _dt.datetime.now(_dt.UTC).isoformat(),
+            }
+            traces_file.write(json.dumps(summary) + "\n")
+            print(f"📝 Traces written to {traces_path}")
+    finally:
+        if traces_file is not None:
+            traces_file.close()
+        if conn is not None:
+            conn.close()
+        if prev_adapter_env is None:
+            os.environ.pop("LFED_ADAPTER_REPO", None)
+        else:
+            os.environ["LFED_ADAPTER_REPO"] = prev_adapter_env
+        model_inference._llm = prev_llm
 
     print(f"\n{'=' * 60}")
     print(
@@ -372,11 +428,15 @@ def main():
     parser.add_argument("--max-retries", type=int, default=2, help="Max self-healing SQL retries")
     args = parser.parse_args()
 
-    adapter = args.adapter or str(
-        Path(__file__).resolve().parent.parent / "models" / "lora-warehouse-r64"
-    )
-    if not Path(adapter).exists():
-        adapter = "KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora-warehouse-r64"
+    if args.adapter is not None:
+        adapter = args.adapter
+    else:
+        local_adapter = Path(__file__).resolve().parent.parent / "models" / "lora-warehouse-r64"
+        adapter = (
+            str(local_adapter)
+            if local_adapter.exists()
+            else "KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora-warehouse-r64"
+        )
 
     traces = args.traces
     if traces is None:

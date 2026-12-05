@@ -381,7 +381,11 @@ class CDEDataLoader:
                 return
             out = stage_dir / "zip_member.parquet"
             lf.sink_parquet(out)
-            yield from pl.scan_parquet(out).collect(engine="streaming").to_dicts()
+            import pyarrow.parquet as pq
+
+            with pq.ParquetFile(out) as pf:
+                for batch in pf.iter_batches(batch_size=10_000):
+                    yield from batch.to_pylist()
 
     # -- file discovery ---------------------------------------------------
 
@@ -466,7 +470,11 @@ class CDEDataLoader:
             out = target_dir / f"{domain_key}.parquet"
             unioned.sink_parquet(out)
             logger.info("  staged %s to %s", domain_key, out)
-            yield from pl.scan_parquet(out).collect(engine="streaming").to_dicts()
+            import pyarrow.parquet as pq
+
+            with pq.ParquetFile(out) as pf:
+                for batch in pf.iter_batches(batch_size=10_000):
+                    yield from batch.to_pylist()
 
     # -- per-domain public loaders ---------------------------------------
 
@@ -679,7 +687,7 @@ def run_cde_pipeline(
         logger.info("Loading ALL available CDE domains (multi-year)")
 
     if destination_type == "duckdb":
-        db_path = os.getenv("DUCKDB_DATABASE_PATH", "data/analytics.duckdb")
+        db_path = os.getenv("DUCKDB_DATABASE_PATH", "oss_framework/data/analytics.duckdb")
         db_path = os.path.abspath(db_path)
         pipeline = dlt.pipeline(
             pipeline_name="cde_to_duckdb",

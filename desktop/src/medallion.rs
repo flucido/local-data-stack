@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use uuid::Uuid;
 
@@ -21,8 +22,34 @@ const MAX_CACHE_ENTRIES: usize = 64;
 const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 const FORBIDDEN_TOKENS: &[&str] = &[
-    "drop", "delete", "insert", "update", "alter", "truncate", "create", "attach", "detach",
+    "drop",
+    "delete",
+    "insert",
+    "update",
+    "alter",
+    "truncate",
+    "create",
+    "attach",
+    "detach",
     "pragma",
+    "copy",
+    "export",
+    "import",
+    "call",
+    "set",
+    "reset",
+    "load",
+    "install",
+    "use",
+    "execute",
+    "prepare",
+    "checkpoint",
+    "vacuum",
+    "pivot",
+    "unpivot",
+    "summarize",
+    "describe",
+    "show",
 ];
 
 const FORBIDDEN_FUNCTIONS: &[&str] = &[
@@ -48,7 +75,15 @@ const FORBIDDEN_FUNCTIONS: &[&str] = &[
     "glob",
     "iceberg_scan",
     "delta_scan",
+    "query",
+    "query_table",
+    "getenv",
+    "current_setting",
+    "set_config",
+    "http_get",
 ];
+
+const ALLOWED_TABLE_FUNCTIONS: &[&str] = &["unnest"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ColumnSummary {
@@ -183,12 +218,21 @@ impl ArrowCache {
         }
         None
     }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.entries.clear();
+            guard.lru_order.clear();
+            guard.total_bytes = 0;
+        }
+    }
 }
 
 pub struct MedallionEngine {
     bronze_path: PathBuf,
     duck_conn: Mutex<DuckConnection>,
     edu_snapshot_path: Mutex<Option<PathBuf>>,
+    warehouse_attached: AtomicBool,
     pub arrow_cache: ArrowCache,
 }
 
@@ -217,6 +261,7 @@ impl MedallionEngine {
             bronze_path,
             duck_conn: Mutex::new(duck_conn),
             edu_snapshot_path: Mutex::new(None),
+            warehouse_attached: AtomicBool::new(false),
             arrow_cache: ArrowCache::new(),
         };
 
@@ -224,6 +269,8 @@ impl MedallionEngine {
         if let Some(edu_path) = edu_warehouse_path {
             if edu_path.exists() {
                 engine.attach_education_warehouse(edu_path)?;
+                engine.warehouse_attached.store(true, Ordering::SeqCst);
+                engine.apply_persisted_school_overrides()?;
             }
         }
         // Must come after the ATTACH above: attaching reads the warehouse file
@@ -329,7 +376,7 @@ impl MedallionEngine {
                 reporting_category_label TEXT NOT NULL,
                 ca_chronic_absent_rate_pct REAL NOT NULL,
                 su_suspension_rate_pct REAL NOT NULL,
-                exp_total_expulsions INTEGER NOT NULL,
+                ex_total_expulsions INTEGER NOT NULL,
                 PRIMARY KEY (academic_year, cds_code, reporting_category)
             );
             "#,
@@ -398,9 +445,9 @@ impl MedallionEngine {
 
                 INSERT INTO bronze_cde_accountability VALUES
                     ('2023-24', '19647330000001', 'Lincoln High School', 'RB', 'Black / African American', 28.4, 6.8, 2),
-                    ('2023-24', '19647330000001', 'Lincoln High School', 'SED', 'Socioeconomically Disadvantaged', 24.1, 4.9, 3),
+                    ('2023-24', '19647330000001', 'Lincoln High School', 'SS', 'Socioeconomically Disadvantaged', 24.1, 4.9, 3),
                     ('2023-24', '19647330000001', 'Lincoln High School', 'RH', 'Hispanic / Latino', 22.6, 4.2, 2),
-                    ('2023-24', '19647330000001', 'Lincoln High School', 'EL', 'English Learners', 21.8, 3.7, 1),
+                    ('2023-24', '19647330000001', 'Lincoln High School', 'SE', 'English Learners', 21.8, 3.7, 1),
                     ('2023-24', '19647330000001', 'Lincoln High School', 'TA', 'All Students', 18.5, 3.4, 4),
                     ('2023-24', '19647330000001', 'Lincoln High School', 'RW', 'White', 14.2, 2.8, 1),
                     ('2023-24', '19647330000001', 'Lincoln High School', 'RA', 'Asian', 8.6, 1.1, 0);
@@ -411,6 +458,11 @@ impl MedallionEngine {
     }
 
     pub fn ingest_bronze_attendance(&self, input: &BronzeAttendanceInput) -> Result<()> {
+        if self.warehouse_attached.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "Cannot ingest synthetic Bronze rows while an external education warehouse is attached (DESK-3)."
+            ));
+        }
         let sqlite = SqliteConnection::open(&self.bronze_path)?;
         sqlite.execute(
             r#"
@@ -429,7 +481,57 @@ impl MedallionEngine {
                 input.attendance_rate,
             ],
         )?;
+        self.arrow_cache.clear();
         self.sync_bronze_to_silver_and_gold()
+    }
+
+    fn update_school_name_in_duck(
+        duck: &DuckConnection,
+        schema: &str,
+        table: &str,
+        school_id: &str,
+        override_name: &str,
+    ) -> Result<()> {
+        let has_cols: i64 = duck.query_row(
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_catalog = 'memory' AND table_schema = ? AND table_name = ? AND column_name IN ('school_id', 'school_name')",
+            duckdb::params![schema, table],
+            |r| r.get(0),
+        )?;
+        if has_cols == 2 {
+            duck.execute(
+                &format!("UPDATE {schema}.{table} SET school_name = ? WHERE school_id = ?"),
+                duckdb::params![override_name, school_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_persisted_school_overrides(&self) -> Result<()> {
+        let sqlite = SqliteConnection::open(&self.bronze_path)?;
+        let mut stmt = sqlite.prepare(
+            "SELECT school_id, override_school_name FROM bronze_school_name_overrides",
+        )?;
+        let overrides: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if overrides.is_empty() {
+            return Ok(());
+        }
+        let duck = self
+            .duck_conn
+            .lock()
+            .map_err(|_| anyhow!("DuckDB mutex poisoned"))?;
+        for (sid, name) in overrides {
+            Self::update_school_name_in_duck(&duck, "main_core", "dim_schools", &sid, &name)?;
+            Self::update_school_name_in_duck(
+                &duck,
+                "main_analytics",
+                "school_summary",
+                &sid,
+                &name,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn set_school_name_override(&self, school_id: &str, override_school_name: &str) -> Result<()> {
@@ -441,6 +543,30 @@ impl MedallionEngine {
             "#,
             params![school_id, override_school_name],
         )?;
+        self.arrow_cache.clear();
+        if self.warehouse_attached.load(Ordering::SeqCst) {
+            // Apply school name override in-place on dim_schools & school_summary
+            // without wiping the attached warehouse tables (DESK-3).
+            let duck = self
+                .duck_conn
+                .lock()
+                .map_err(|_| anyhow!("DuckDB mutex poisoned"))?;
+            Self::update_school_name_in_duck(
+                &duck,
+                "main_core",
+                "dim_schools",
+                school_id,
+                override_school_name,
+            )?;
+            Self::update_school_name_in_duck(
+                &duck,
+                "main_analytics",
+                "school_summary",
+                school_id,
+                override_school_name,
+            )?;
+            return Ok(());
+        }
         self.sync_bronze_to_silver_and_gold()
     }
 
@@ -521,7 +647,7 @@ impl MedallionEngine {
                 reporting_category_label VARCHAR,
                 ca_chronic_absent_rate_pct DOUBLE,
                 su_suspension_rate_pct DOUBLE,
-                exp_total_expulsions BIGINT
+                ex_total_expulsions BIGINT
             );
             "#,
         )?;
@@ -689,7 +815,7 @@ impl MedallionEngine {
                 let mut stmt = sqlite.prepare(
                     r#"
                     SELECT academic_year, cds_code, school_name, reporting_category,
-                           reporting_category_label, ca_chronic_absent_rate_pct, su_suspension_rate_pct, exp_total_expulsions
+                           reporting_category_label, ca_chronic_absent_rate_pct, su_suspension_rate_pct, ex_total_expulsions
                     FROM bronze_cde_accountability
                     "#,
                 )?;
@@ -738,11 +864,22 @@ impl MedallionEngine {
             "lfed_edu_snapshot_{}.duckdb",
             Uuid::new_v4().simple()
         ));
+        if let Ok(mut guard) = self.edu_snapshot_path.lock() {
+            *guard = Some(snapshot_path.clone());
+        }
         copy_file_restricted_0600(edu_path, &snapshot_path)?;
         let src_wal = PathBuf::from(format!("{}.wal", edu_path.display()));
         let dst_wal = PathBuf::from(format!("{}.wal", snapshot_path.display()));
         if src_wal.exists() {
-            let _ = copy_file_restricted_0600(&src_wal, &dst_wal);
+            if let Err(err) = copy_file_restricted_0600(&src_wal, &dst_wal) {
+                let is_not_found = err
+                    .downcast_ref::<std::io::Error>()
+                    .map(|ioe| ioe.kind() == std::io::ErrorKind::NotFound)
+                    .unwrap_or(false);
+                if !is_not_found {
+                    return Err(err);
+                }
+            }
         }
 
         let duck = self
@@ -777,7 +914,9 @@ impl MedallionEngine {
                 "first_name",
                 "last_name",
                 "date_of_birth",
+                "student_id",
                 "student_id_raw",
+                "student_key",
                 "ssn",
                 "email",
                 "phone",
@@ -883,6 +1022,9 @@ impl MedallionEngine {
         let _ = duck.execute("DETACH IF EXISTS \"edu_wh\"", []);
         let _ = std::fs::remove_file(&snapshot_path);
         let _ = std::fs::remove_file(&dst_wal);
+        if let Ok(mut guard) = self.edu_snapshot_path.lock() {
+            *guard = None;
+        }
 
         import_res
     }
@@ -946,18 +1088,116 @@ fn copy_file_restricted_0600(src: &Path, dst: &Path) -> Result<()> {
         opts.mode(0o600);
     }
     let mut writer = opts.open(dst)?;
-    std::io::copy(&mut reader, &mut writer)?;
+    if let Err(err) = std::io::copy(&mut reader, &mut writer) {
+        drop(writer);
+        let _ = std::fs::remove_file(dst);
+        return Err(err.into());
+    }
     Ok(())
 }
 
 struct CompiledSqlValidators {
     forbidden_tokens: Vec<(&'static str, Regex)>,
     forbidden_functions: Vec<(&'static str, Regex)>,
-    single_quoted_re: Regex,
-    comment_re: Regex,
-    double_quoted_re: Regex,
-    wildcard_re: Regex,
     forbidden_pii_re: Regex,
+}
+
+fn normalize_sql_for_static_checks(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+
+    while i < n {
+        // 1. Single-line comment `-- ... \n`
+        if bytes[i] == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // 2. Nested block comment `/* ... */`
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        // 3. Single-quoted string literal `'...'`
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\'' {
+                    if i + 1 < n && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str("''");
+            continue;
+        }
+        // 4. Dollar-quoted string literal `$$...$$` or `$tag$...$tag$`
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            if j < n && (bytes[j] == b'$' || bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'$' {
+                    let tag = &sql[i..=j];
+                    if let Some(rel_end) = sql[j + 1..].find(tag) {
+                        i = j + 1 + rel_end + tag.len();
+                    } else {
+                        i = n;
+                    }
+                    out.push_str("''");
+                    continue;
+                }
+            }
+        }
+        // 5. Double-quoted identifier `"..."` -> unquoted identifier text
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'"' {
+                    if i + 1 < n && bytes[i + 1] == b'"' {
+                        out.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch = sql[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+
+        let ch = sql[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out.to_lowercase()
 }
 
 fn sql_validators() -> &'static CompiledSqlValidators {
@@ -977,24 +1217,13 @@ fn sql_validators() -> &'static CompiledSqlValidators {
                 (func, Regex::new(&pat).expect("valid function regex"))
             })
             .collect();
-        let single_quoted_re = Regex::new(r"'(?:''|[^'])*'").expect("valid literal regex");
-        let comment_re = Regex::new(r"--[^\n]*|/\*[\s\S]*?\*/").expect("valid comment regex");
-        let double_quoted_re = Regex::new(r#""((?:""|[^"])+)""#).expect("valid quote regex");
-        let wildcard_re = Regex::new(
-            r"(?is)\bselect\s+(?:all\s+|distinct\s+)?\*|\bselect\b[^;]*?\w+\s*\.\s*\*|\bcolumns\s*\(",
-        )
-        .expect("valid wildcard regex");
         let forbidden_pii_re = Regex::new(
-            r"(?i)\b(?:edu_wh|main_privacy_sensitive|main_staging|aeries_stage1|main_features|cde_raw|stg_cde__schools|analytics_for_hex|first_name|last_name|date_of_birth|student_id_raw|ssn|email|phone|address)\b|\bstg_aeries__\w*|\braw_\w+\b|\w+_raw\b|\bpriv_\w*|\b\w*pii_lookup\w*|\b_dlt\w*",
+            r"(?i)\b(?:edu_wh|main_privacy_sensitive|main_staging|aeries_stage1|main_features|cde_raw|stg_cde__schools|analytics_for_hex|first_name|last_name|date_of_birth|student_id_raw|student_key|ssn|email|phone|address)\b|\bstg_aeries__\w*|\braw_\w+\b|\w+_raw\b|\bpriv_\w*|\b\w*pii_lookup\w*|\b_dlt\w*|\b(?:duckdb|pragma|sqlite|postgres|mysql)_\w+\s*\(",
         )
         .expect("valid pii regex");
         CompiledSqlValidators {
             forbidden_tokens,
             forbidden_functions,
-            single_quoted_re,
-            comment_re,
-            double_quoted_re,
-            wildcard_re,
             forbidden_pii_re,
         }
     })
@@ -1039,14 +1268,14 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), DuckDBExecutionError> {
     }
 
     let validators = sql_validators();
-    let no_strings = validators.single_quoted_re.replace_all(cleaned, "''");
-    let no_comments = validators.comment_re.replace_all(&no_strings, " ");
-    let unquoted = validators
-        .double_quoted_re
-        .replace_all(&no_comments, |caps: &regex::Captures<'_>| {
-            caps[1].replace("\"\"", "\"")
+    let lower = normalize_sql_for_static_checks(cleaned);
+    if lower.trim_end().trim_end_matches(';').contains(';') {
+        return Err(DuckDBExecutionError {
+            status: "error".to_string(),
+            error_type: "ValidationError".to_string(),
+            message: "Only a single SELECT statement is allowed.".to_string(),
         });
-    let lower = unquoted.to_lowercase();
+    }
 
     for (token, re) in &validators.forbidden_tokens {
         if re.is_match(&lower) {
@@ -1091,15 +1320,10 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), DuckDBExecutionError> {
         });
     }
 
-    if validators.wildcard_re.is_match(&lower) && lower.contains("dim_students") {
-        return Err(DuckDBExecutionError {
-            status: "error".to_string(),
-            error_type: "ValidationError".to_string(),
-            message: "Wildcard SELECT * against protected table 'dim_students' is not allowed."
-                .to_string(),
-        });
-    }
-
+    // Wildcard SELECT * against `dim_students` is enforced accurately at the
+    // DuckDB AST level (per SELECT_NODE in `walk_duckdb_ast_node`), so FilterBar
+    // CTE wrappers `WITH _base AS (SELECT grade_level FROM dim_students) SELECT * FROM _base`
+    // work cleanly while `SELECT * FROM dim_students` is still rejected (DESK-4).
     validate_sql_ast_via_duckdb(cleaned)?;
 
     Ok(())
@@ -1110,22 +1334,50 @@ fn validate_sql_ast_via_duckdb(sql: &str) -> Result<(), DuckDBExecutionError> {
     let mutex = PARSER_DB.get_or_init(|| {
         Mutex::new(DuckConnection::open_in_memory().expect("in-memory AST parser DuckDB"))
     });
-    let Ok(conn) = mutex.lock() else {
-        return Ok(());
-    };
-    let Ok(raw_json) = conn.query_row("SELECT json_serialize_sql(?)", [sql], |r| {
-        r.get::<_, String>(0)
-    }) else {
-        return Ok(());
-    };
-    let Ok(ast) = serde_json::from_str::<Value>(&raw_json) else {
-        return Ok(());
-    };
+    let conn = mutex.lock().map_err(|_| DuckDBExecutionError {
+        status: "error".to_string(),
+        error_type: "ValidationError".to_string(),
+        message: "SQL AST validator unavailable (fail-closed).".to_string(),
+    })?;
+    let raw_json = conn
+        .query_row("SELECT json_serialize_sql(?)", [sql], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(|e| DuckDBExecutionError {
+            status: "error".to_string(),
+            error_type: "ValidationError".to_string(),
+            message: format!("SQL AST serialization failed: {e}"),
+        })?;
+    let ast: Value = serde_json::from_str(&raw_json).map_err(|e| DuckDBExecutionError {
+        status: "error".to_string(),
+        error_type: "ValidationError".to_string(),
+        message: format!("SQL AST parse error: {e}"),
+    })?;
+    // Allow genuine DuckDB syntax errors (`error_type == "parser"`) to surface
+    // naturally with DuckDB's Parser feedback during self-healing, while failing
+    // closed on any non-serializable construct (`error_type == "not implemented"`
+    // such as PIVOT/UNPIVOT).
     if ast.get("error").and_then(|v| v.as_bool()) == Some(true) {
-        return Ok(());
+        let err_type = ast
+            .get("error_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if err_type == "parser" {
+            return Ok(());
+        }
+        return Err(DuckDBExecutionError {
+            status: "error".to_string(),
+            error_type: "ValidationError".to_string(),
+            message: "Unsupported SQL construct in read-only warehouse query.".to_string(),
+        });
     }
     let Some(stmts) = ast.get("statements").and_then(|v| v.as_array()) else {
-        return Ok(());
+        return Err(DuckDBExecutionError {
+            status: "error".to_string(),
+            error_type: "ValidationError".to_string(),
+            message: "Unable to parse SQL statement list.".to_string(),
+        });
     };
     if stmts.len() != 1 {
         return Err(DuckDBExecutionError {
@@ -1134,12 +1386,120 @@ fn validate_sql_ast_via_duckdb(sql: &str) -> Result<(), DuckDBExecutionError> {
             message: "Only a single SELECT statement is allowed.".to_string(),
         });
     }
+    let Some(node) = stmts[0].get("node") else {
+        return Err(DuckDBExecutionError {
+            status: "error".to_string(),
+            error_type: "ValidationError".to_string(),
+            message: "Only read-only SELECT statements are allowed.".to_string(),
+        });
+    };
+    let root_type = node.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if !matches!(root_type, "SELECT_NODE" | "SET_OPERATION_NODE" | "CTE_NODE") {
+        return Err(DuckDBExecutionError {
+            status: "error".to_string(),
+            error_type: "ValidationError".to_string(),
+            message: format!("Disallowed statement node '{root_type}'. Only SELECT queries are allowed."),
+        });
+    }
     let mut initial_ctes = HashSet::new();
     initial_ctes.insert("_safe".to_string());
     initial_ctes.insert("_base".to_string());
     initial_ctes.insert("_desc".to_string());
-    if let Some(node) = stmts[0].get("node") {
-        walk_duckdb_ast_node(node, &initial_ctes)?;
+    walk_duckdb_ast_node(node, &initial_ctes)?;
+    Ok(())
+}
+
+const PROTECTED_DIM_STUDENT_COLS: &[&str] = &[
+    "first_name",
+    "last_name",
+    "date_of_birth",
+    "student_id",
+    "student_id_raw",
+    "student_key",
+    "ssn",
+    "email",
+    "phone",
+    "address",
+];
+
+fn reject_protected_star_or_whole_row(
+    val: &Value,
+    protected: &HashSet<String>,
+    inside_count: bool,
+) -> Result<(), DuckDBExecutionError> {
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                reject_protected_star_or_whole_row(item, protected, inside_count)?;
+            }
+        }
+        Value::Object(map) => {
+            let etype = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if etype == "SELECT_NODE" {
+                return Ok(());
+            }
+            let is_star =
+                etype == "STAR" || map.get("class").and_then(|v| v.as_str()) == Some("STAR");
+            if is_star && !inside_count {
+                let rel = map
+                    .get("relation_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if rel.is_empty() || protected.contains(&rel) {
+                    return Err(DuckDBExecutionError {
+                        status: "error".to_string(),
+                        error_type: "ValidationError".to_string(),
+                        message:
+                            "Wildcard SELECT * against protected table 'dim_students' is not allowed."
+                                .to_string(),
+                    });
+                }
+            }
+            if etype == "COLUMN_REF" {
+                if let Some(cols) = map.get("column_names").and_then(|v| v.as_array()) {
+                    let col_names: Vec<String> = cols
+                        .iter()
+                        .filter_map(|c| c.as_str().map(|s| s.to_lowercase()))
+                        .collect();
+                    if col_names.len() == 1 && protected.contains(&col_names[0]) {
+                        return Err(DuckDBExecutionError {
+                            status: "error".to_string(),
+                            error_type: "ValidationError".to_string(),
+                            message:
+                                "Whole-row struct selection against protected table 'dim_students' is not allowed."
+                                    .to_string(),
+                        });
+                    }
+                    if let Some(last) = col_names.last() {
+                        if PROTECTED_DIM_STUDENT_COLS.contains(&last.as_str())
+                            && (col_names.len() == 1
+                                || protected.contains(&col_names[col_names.len() - 2]))
+                        {
+                            return Err(DuckDBExecutionError {
+                                status: "error".to_string(),
+                                error_type: "ValidationError".to_string(),
+                                message: format!(
+                                    "Forbidden PII column '{last}' against protected table 'dim_students' is not allowed."
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            let fn_name = map
+                .get("function_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let child_in_count = inside_count || fn_name == "count" || fn_name == "count_star";
+            for (k, v) in map {
+                if k != "from_table" && k != "cte_map" {
+                    reject_protected_star_or_whole_row(v, protected, child_in_count)?;
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -1208,7 +1568,51 @@ fn walk_duckdb_ast_node(
                 }
             }
 
-            if map.get("type").and_then(|t| t.as_str()) == Some("BASE_TABLE") {
+            let node_type = map.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if matches!(node_type, "TABLE_FUNCTION" | "TABLE_FUNCTION_REF") {
+                let fn_name = map
+                    .get("function")
+                    .and_then(|f| f.get("function_name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !ALLOWED_TABLE_FUNCTIONS.contains(&fn_name.as_str()) {
+                    return Err(DuckDBExecutionError {
+                        status: "error".to_string(),
+                        error_type: "ValidationError".to_string(),
+                        message: format!(
+                            "Table-valued function '{fn_name}' is not allowed in read-only warehouse queries."
+                        ),
+                    });
+                }
+            }
+
+            if node_type == "FUNCTION" {
+                let fn_name = map
+                    .get("function_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if FORBIDDEN_FUNCTIONS.contains(&fn_name.as_str())
+                    || fn_name.starts_with("duckdb_")
+                    || fn_name.starts_with("pragma_")
+                    || fn_name.starts_with("read_")
+                    || fn_name.starts_with("sqlite_")
+                    || fn_name.starts_with("postgres_")
+                    || fn_name.starts_with("mysql_")
+                    || fn_name == "columns"
+                {
+                    return Err(DuckDBExecutionError {
+                        status: "error".to_string(),
+                        error_type: "ValidationError".to_string(),
+                        message: format!(
+                            "Forbidden function '{fn_name}' is not allowed in read-only warehouse queries."
+                        ),
+                    });
+                }
+            }
+
+            if node_type == "BASE_TABLE" {
                 let catalog = map
                     .get("catalog_name")
                     .and_then(|v| v.as_str())
@@ -1259,45 +1663,9 @@ fn walk_duckdb_ast_node(
                     collect_protected_bindings(ft, &mut protected);
                 }
                 if !protected.is_empty() {
-                    if let Some(sel_list) = map.get("select_list").and_then(|s| s.as_array()) {
-                        for item in sel_list {
-                            let is_star = item.get("type").and_then(|v| v.as_str()) == Some("STAR")
-                                || item.get("class").and_then(|v| v.as_str()) == Some("STAR");
-                            if is_star {
-                                let rel = item
-                                    .get("relation_name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_lowercase();
-                                if rel.is_empty() || protected.contains(&rel) {
-                                    return Err(DuckDBExecutionError {
-                                        status: "error".to_string(),
-                                        error_type: "ValidationError".to_string(),
-                                        message: "Wildcard SELECT * against protected table 'dim_students' is not allowed."
-                                            .to_string(),
-                                    });
-                                }
-                            }
-                            if item.get("type").and_then(|v| v.as_str()) == Some("COLUMN_REF") {
-                                if let Some(cols) =
-                                    item.get("column_names").and_then(|v| v.as_array())
-                                {
-                                    if cols.len() == 1 {
-                                        let single = cols[0]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_lowercase();
-                                        if protected.contains(&single) {
-                                            return Err(DuckDBExecutionError {
-                                                status: "error".to_string(),
-                                                error_type: "ValidationError".to_string(),
-                                                message: "Whole-row struct selection against protected table 'dim_students' is not allowed."
-                                                    .to_string(),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
+                    for (k, v) in map {
+                        if k != "from_table" && k != "cte_map" {
+                            reject_protected_star_or_whole_row(v, &protected, false)?;
                         }
                     }
                 }
@@ -1423,15 +1791,53 @@ impl MedallionEngine {
             }
         }
 
+        let query_id = match custom_query_id {
+            Some(raw_id) => {
+                let valid = !raw_id.is_empty()
+                    && raw_id.len() <= 64
+                    && raw_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                if !valid {
+                    return Err(DuckDBExecutionError {
+                        status: "error".to_string(),
+                        error_type: "ValidationError".to_string(),
+                        message: "Invalid custom query_id format.".to_string(),
+                    });
+                }
+                raw_id
+            }
+            None => {
+                let short = &Uuid::new_v4().simple().to_string()[..8];
+                format!("q_{short}")
+            }
+        };
+
         let safe_sql = format!("SELECT * FROM (\n{sql}\n) AS _safe LIMIT {MAX_RESULT_ROWS}");
-        let mut stmt = duck
-            .prepare(&safe_sql)
-            .map_err(|e| format_duckdb_error_message(&e.to_string()))?;
-        let arrow_iter = stmt
-            .query_arrow([])
-            .map_err(|e| format_duckdb_error_message(&e.to_string()))?;
-        let schema = arrow_iter.get_schema();
-        let batches: Vec<RecordBatch> = arrow_iter.collect();
+        let interrupt_handle = duck.interrupt_handle();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if done_rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .is_err()
+            {
+                interrupt_handle.interrupt();
+            }
+        });
+        let exec_res = (|| -> std::result::Result<(arrow_schema::SchemaRef, Vec<RecordBatch>), DuckDBExecutionError> {
+            let mut stmt = duck
+                .prepare(&safe_sql)
+                .map_err(|e| format_duckdb_error_message(&e.to_string()))?;
+            let arrow_iter = stmt
+                .query_arrow([])
+                .map_err(|e| format_duckdb_error_message(&e.to_string()))?;
+            let schema = arrow_iter.get_schema();
+            let batches: Vec<RecordBatch> = arrow_iter.collect();
+            Ok((schema, batches))
+        })();
+        let _ = done_tx.send(());
+        let _ = watchdog.join();
+        let (schema, batches) = exec_res?;
 
         let ipc_bytes = serialize_batches_to_ipc(&batches, &schema).map_err(|e| {
             DuckDBExecutionError {
@@ -1440,11 +1846,6 @@ impl MedallionEngine {
                 message: e.to_string(),
             }
         })?;
-
-        let query_id = custom_query_id.unwrap_or_else(|| {
-            let short = &Uuid::new_v4().simple().to_string()[..8];
-            format!("q_{short}")
-        });
 
         let summary = build_result_summary(&query_id, &schema, &batches, &col_types);
 
@@ -1523,9 +1924,13 @@ impl MedallionEngine {
                     if let Some(q) = &f.query {
                         let trimmed = q.trim();
                         if !trimmed.is_empty() {
-                            let escaped = trimmed.replace('\'', "''");
+                            let escaped = trimmed
+                                .replace('\\', "\\\\")
+                                .replace('%', "\\%")
+                                .replace('_', "\\_")
+                                .replace('\'', "''");
                             where_clauses.push(format!(
-                                "CAST({quoted_col} AS VARCHAR) ILIKE '%{escaped}%'"
+                                "CAST({quoted_col} AS VARCHAR) ILIKE '%{escaped}%' ESCAPE '\\'"
                             ));
                         }
                     }
@@ -1556,6 +1961,7 @@ impl MedallionEngine {
 
 fn sql_literal(val: &Value) -> String {
     match val {
+        Value::Null => "NULL".to_string(),
         Value::Number(n) => n.to_string(),
         Value::Bool(b) => {
             if *b {
@@ -1800,7 +2206,7 @@ fn build_result_summary(
                 break;
             }
             let mut row_vals = Vec::with_capacity(num_cols);
-            for c_idx in 0..num_cols {
+            for (c_idx, fmt_opt) in formatters.iter().enumerate().take(num_cols) {
                 let col_arr = batch.column(c_idx);
                 let field_name = schema.field(c_idx).name();
                 let dtype = logical_types
@@ -1810,7 +2216,7 @@ fn build_result_summary(
                 row_vals.push(extract_arrow_cell_native(
                     col_arr.as_ref(),
                     r_idx,
-                    formatters[c_idx].as_ref(),
+                    fmt_opt.as_ref(),
                     &dtype,
                 ));
             }

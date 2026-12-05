@@ -1,7 +1,7 @@
 {
   "bundle_version": "2026.12.01-ossie-cde",
-  "source_sha256": "24e2ed6becf59d0954b1f8718326fab9fbdd7ccdb2f66ebb1e16b951ea63beb9",
-  "compiled_at_utc": "2026-12-01T23:01:15.705017+00:00",
+  "source_sha256": "fa967ef1559899293fdefab7e1a10515f5d198d57f299779bc24acc3b4776dca",
+  "compiled_at_utc": "2026-12-05T08:46:20.519905+00:00",
   "global_rules": {
     "k_anonymity_min": 5,
     "blocked_schemas": [
@@ -17,8 +17,7 @@
         "chronic absenteeism",
         "chronic absence",
         "chronic absenteeism rate",
-        "chronically absent",
-        "attendance rate"
+        "chronically absent"
       ],
       "sql_expr": "AVG(ca_chronic_absent_rate_pct)",
       "required_tables": [
@@ -90,14 +89,13 @@
     {
       "id": "metric.cde_elpi",
       "kind": "metric",
-      "label": "English Learner Progress Indicator",
+      "label": "ELPI (EL Progress Indicator)",
       "synonyms": [
         "ELPI",
-        "English Learner Progress",
+        "ELPAC",
         "ELPAC progress",
         "EL progress",
-        "ELPAC",
-        "english learners making progress"
+        "learner progress"
       ],
       "sql_expr": "AVG(elpac_progressed_pct + elpac_maintained_pl4_pct)",
       "required_tables": [
@@ -111,7 +109,7 @@
         "CategoryBarChart",
         "TimeSeriesChart"
       ],
-      "token_est": 31
+      "token_est": 29
     },
     {
       "id": "metric.chronic_absenteeism_student_level",
@@ -891,6 +889,20 @@
       "sql": "aca.school_id = sch.school_id",
       "cardinality": "many_to_one",
       "token_est": 9
+    },
+    {
+      "left": "main_core.fact_discipline",
+      "right": "main_core.fact_academic_records",
+      "sql": "dis.student_id_hash = aca.student_id_hash AND dis.academic_year = aca.school_year",
+      "cardinality": "many_to_many",
+      "token_est": 23
+    },
+    {
+      "left": "main_core.fact_attendance",
+      "right": "main_core.fact_academic_records",
+      "sql": "att.student_id_hash = aca.student_id_hash AND att.academic_year = aca.school_year",
+      "cardinality": "many_to_many",
+      "token_est": 23
     }
   ]
 }

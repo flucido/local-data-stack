@@ -26,7 +26,24 @@ export const CategoryBarChart: React.FC<ComponentProps> = ({ spec, rows }) => {
       }
     }
 
-    const matrix = new Map<string, Map<string, number>>();
+    const shouldAverageDuplicates =
+      spec.value_format === "percent" || spec.value_format === "decimal";
+
+    const matrix = new Map<string, Map<string, { sum: number; count: number }>>();
+    const recordValue = (
+      sMap: Map<string, { sum: number; count: number }>,
+      key: string,
+      v: number
+    ) => {
+      const prev = sMap.get(key);
+      if (prev) {
+        prev.sum += v;
+        prev.count += 1;
+      } else {
+        sMap.set(key, { sum: v, count: 1 });
+      }
+    };
+
     for (const r of rows) {
       const cat = String(r[spec.category_column] ?? "Unspecified");
       if (!catSeen.has(cat)) {
@@ -35,7 +52,7 @@ export const CategoryBarChart: React.FC<ComponentProps> = ({ spec, rows }) => {
       }
       let sMap = matrix.get(cat);
       if (!sMap) {
-        sMap = new Map<string, number>();
+        sMap = new Map<string, { sum: number; count: number }>();
         matrix.set(cat, sMap);
       }
 
@@ -47,45 +64,58 @@ export const CategoryBarChart: React.FC<ComponentProps> = ({ spec, rows }) => {
         }
         const v = Number(r[primaryValCol] ?? 0);
         if (Number.isFinite(v)) {
-          sMap.set(sKey, (sMap.get(sKey) ?? 0) + v);
+          recordValue(sMap, sKey, v);
         }
       } else {
         for (const vc of spec.value_columns) {
           const v = Number(r[vc] ?? 0);
           if (Number.isFinite(v)) {
-            sMap.set(vc, (sMap.get(vc) ?? 0) + v);
+            recordValue(sMap, vc, v);
           }
         }
       }
     }
 
     const items = catOrder.map((cat) => {
-      const sMap = matrix.get(cat) ?? new Map<string, number>();
-      const values = serOrder.map((sKey) => ({
-        key: sKey,
-        value: sMap.get(sKey) ?? 0,
-      }));
-      const total = values.reduce((acc, item) => acc + Math.max(0, item.value), 0);
+      const sMap = matrix.get(cat) ?? new Map<string, { sum: number; count: number }>();
+      const values = serOrder.map((sKey) => {
+        const entry = sMap.get(sKey);
+        const value =
+          entry && entry.count > 0
+            ? shouldAverageDuplicates
+              ? entry.sum / entry.count
+              : entry.sum
+            : 0;
+        return {
+          key: sKey,
+          value,
+        };
+      });
+      const total = values.reduce((acc, item) => acc + Math.abs(item.value), 0);
       return { cat, values, total };
     });
 
-    let computedMax = 1;
+    let rawMax = 0;
     for (const item of items) {
       if (spec.chart_variant === "stacked") {
-        if (item.total > computedMax) computedMax = item.total;
+        if (item.total > rawMax) rawMax = item.total;
       } else {
         for (const v of item.values) {
-          if (Math.abs(v.value) > computedMax) computedMax = Math.abs(v.value);
+          if (Math.abs(v.value) > rawMax) rawMax = Math.abs(v.value);
         }
       }
     }
+    const computedMax = rawMax > 0 ? rawMax : 1;
 
     const ratioFlags: Record<string, boolean> = {};
     for (const sKey of serOrder) {
       const colVals = items.map(
         (it) => it.values.find((v) => v.key === sKey)?.value ?? 0
       );
-      ratioFlags[sKey] = detectColumnIsRatio(colVals);
+      ratioFlags[sKey] = detectColumnIsRatio(
+        colVals,
+        spec.series_column ? spec.value_columns[0] : sKey
+      );
     }
 
     return {
@@ -94,7 +124,7 @@ export const CategoryBarChart: React.FC<ComponentProps> = ({ spec, rows }) => {
       maxVal: computedMax,
       isRatioBySeries: ratioFlags,
     };
-  }, [rows, spec.category_column, spec.value_columns, spec.series_column, spec.chart_variant]);
+  }, [rows, spec.category_column, spec.value_columns, spec.series_column, spec.chart_variant, spec.value_format]);
 
   const isVertical = spec.chart_variant === "vertical";
   const isStacked = spec.chart_variant === "stacked";
@@ -135,7 +165,7 @@ export const CategoryBarChart: React.FC<ComponentProps> = ({ spec, rows }) => {
                   {item.values.map((v, cIdx) => {
                     const heightPct = Math.min(
                       100,
-                      Math.max(4, (Math.max(0, v.value) / maxVal) * 100)
+                      Math.max(4, (Math.abs(v.value) / maxVal) * 100)
                     );
                     const formatted = formatMetricValue(
                       v.value,
@@ -193,7 +223,7 @@ export const CategoryBarChart: React.FC<ComponentProps> = ({ spec, rows }) => {
                   {item.values.map((v, cIdx) => {
                     const pct = Math.min(
                       100,
-                      Math.max(0, (Math.max(0, v.value) / maxVal) * 100)
+                      Math.max(0, (Math.abs(v.value) / maxVal) * 100)
                     );
                     return (
                       <div
@@ -212,7 +242,7 @@ export const CategoryBarChart: React.FC<ComponentProps> = ({ spec, rows }) => {
                   {item.values.map((v, cIdx) => {
                     const pct = Math.min(
                       100,
-                      Math.max(2, (Math.max(0, v.value) / maxVal) * 100)
+                      Math.max(2, (Math.abs(v.value) / maxVal) * 100)
                     );
                     return (
                       <div key={v.key} className="cat-track-bg">
@@ -221,7 +251,9 @@ export const CategoryBarChart: React.FC<ComponentProps> = ({ spec, rows }) => {
                           style={{
                             width: `${pct}%`,
                             backgroundColor:
-                              BAR_COLORS[cIdx % BAR_COLORS.length],
+                              v.value < 0
+                                ? "#f87171"
+                                : BAR_COLORS[cIdx % BAR_COLORS.length],
                           }}
                         />
                       </div>

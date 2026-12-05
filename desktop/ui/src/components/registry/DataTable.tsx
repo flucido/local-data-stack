@@ -9,6 +9,7 @@ import {
   useReactTable,
 } from "@tanstack/react-table";
 import { DataTableProps } from "../../schemas/workspace-ui";
+import { isWryBridgeEnabled } from "../../lib/local-ai-provider";
 
 interface ComponentProps {
   spec: DataTableProps;
@@ -27,7 +28,7 @@ function escapeCsvCell(val: unknown): string {
     return `"${String(val)}"`;
   }
   let raw = String(val);
-  if (/^[=+\-@]/.test(raw)) {
+  if (/^[\t\r\n=+\-@|]/.test(raw)) {
     raw = `'${raw}`;
   }
   return `"${raw.replace(/"/g, '""')}"`;
@@ -37,9 +38,7 @@ export function buildCsvContent(
   columns: string[],
   rows: Record<string, unknown>[]
 ): string {
-  const header = columns
-    .map((c) => `"${String(c).replace(/"/g, '""')}"`)
-    .join(",");
+  const header = columns.map((c) => escapeCsvCell(c)).join(",");
   const lines = rows.map((r) =>
     columns.map((c) => escapeCsvCell(r[c])).join(",")
   );
@@ -115,17 +114,30 @@ export const DataTable: React.FC<ComponentProps> = ({ spec, rows }) => {
   }, [spec.columns]);
 
   const exportCsv = () => {
-    const csv = buildCsvContent(spec.columns, filteredRows);
+    const sortedRows = table.getSortedRowModel().rows.map((r) => r.original);
+    const csv = buildCsvContent(spec.columns, sortedRows);
+    if (isWryBridgeEnabled() && window.sendRustRpc) {
+      void window.sendRustRpc({
+        cmd: "export_csv",
+        filename: "school_data_export.csv",
+        csv_content: csv,
+      });
+      return;
+    }
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
     a.download = "school_data_export.csv";
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
   };
 
   const visibleRows = table.getRowModel().rows;
+  const pageCount = table.getPageCount();
+  const pageIndex = table.getState().pagination.pageIndex;
 
   return (
     <section className="workspace-panel" data-testid="data-table">
@@ -246,6 +258,30 @@ export const DataTable: React.FC<ComponentProps> = ({ spec, rows }) => {
           </tbody>
         </table>
       </div>
+
+      {pageCount > 1 && (
+        <nav className="table-pagination" aria-label="Table pagination">
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => table.previousPage()}
+            disabled={!table.getCanPreviousPage()}
+          >
+            Previous
+          </button>
+          <span className="panel-subtitle">
+            Page {pageIndex + 1} of {pageCount}
+          </span>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => table.nextPage()}
+            disabled={!table.getCanNextPage()}
+          >
+            Next
+          </button>
+        </nav>
+      )}
     </section>
   );
 };
