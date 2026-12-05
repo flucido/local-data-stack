@@ -1,11 +1,10 @@
 # Dependabot configuration for local-data-stack
-# Weekly scans of Python (uv) dependencies. Dev/test deps are grouped separately
-# so production security alerts surface distinctly from tooling churn.
+# Weekly scans across Python (uv), Rust (Cargo), React UI (npm), and GitHub Actions.
 version: 2
 
 updates:
-  # Production dependencies (pyproject.toml [project.dependencies])
-  - package-ecosystem: "pip"
+  # Python dependencies (pyproject.toml + uv.lock)
+  - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"
@@ -18,33 +17,20 @@ updates:
           - "dbt*"
           - "dlt"
           - "pandas"
+          - "polars"
           - "pyarrow"
           - "numpy"
           - "openpyxl"
           - "deltalake"
-          - "sqlalchemy"
-          - "psycopg2*"
-          - "flask"
-          - "fastapi"
+          - "tenacity"
+          - "structlog"
           - "python-dotenv"
           - "pydantic"
           - "requests"
           - "urllib3"
           - "tqdm"
+          - "sqlglot"
           - "cryptography"
-          - "passlib"
-    labels:
-      - "dependencies"
-      - "security"
-
-  # Development dependencies (pyproject.toml [project.optional-dependencies])
-  - package-ecosystem: "pip"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    groups:
       dev-deps:
         patterns:
           - "pytest*"
@@ -56,11 +42,31 @@ updates:
         patterns:
           - "jupyter*"
           - "ipywidgets"
-          - "nbconvert"
-          - "bleach"
     labels:
       - "dependencies"
-      - "dev-tooling"
+      - "python"
+
+  # Rust desktop host dependencies (desktop/Cargo.toml)
+  - package-ecosystem: "cargo"
+    directory: "/desktop"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "rust"
+
+  # Desktop React UI dependencies (desktop/ui/package.json)
+  - package-ecosystem: "npm"
+    directory: "/desktop/ui"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "javascript"
 
   # GitHub Actions workflows
   - package-ecosystem: "github-actions"

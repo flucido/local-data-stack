@@ -24,7 +24,7 @@ CREATE INDEX IF NOT EXISTS idx_attendance_student_year
 ON main_core.fact_attendance (student_id_hash, academic_year);
 
 CREATE INDEX IF NOT EXISTS idx_attendance_daily_school_grade
-ON main_core.fact_attendance_daily (school_id, grade_level, academic_year);
+ON main_core.fact_attendance_daily (school_id, grade_level, school_year);
 
 CREATE INDEX IF NOT EXISTS idx_academic_records_student_term
 ON main_core.fact_academic_records (student_id_hash, term, school_year);
@@ -61,13 +61,13 @@ CREATE INDEX IF NOT EXISTS idx_academic_features_student
 ON main_features.fct_academic_features (student_id_hash, academic_year);
 
 CREATE INDEX IF NOT EXISTS idx_chronic_risk_score
-ON main_scoring.score_chronic_absence_risk (risk_score DESC);
+ON main_scoring.score_chronic_absence_risk (chronic_absence_risk_score DESC);
 
 CREATE INDEX IF NOT EXISTS idx_chronic_risk_student
 ON main_scoring.score_chronic_absence_risk (student_id_hash);
 
 CREATE INDEX IF NOT EXISTS idx_academic_risk_score
-ON main_scoring.score_academic_risk (risk_score DESC);
+ON main_scoring.score_academic_risk (academic_risk_score DESC);
 
 -- ================================================================================
 -- MAINTENANCE QUERIES

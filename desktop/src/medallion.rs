@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use uuid::Uuid;
 
@@ -21,8 +22,29 @@ const MAX_CACHE_ENTRIES: usize = 64;
 const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 const FORBIDDEN_TOKENS: &[&str] = &[
-    "drop", "delete", "insert", "update", "alter", "truncate", "create", "attach", "detach",
+    "drop",
+    "delete",
+    "insert",
+    "update",
+    "alter",
+    "truncate",
+    "create",
+    "attach",
+    "detach",
     "pragma",
+    "copy",
+    "export",
+    "import",
+    "call",
+    "set",
+    "reset",
+    "load",
+    "install",
+    "use",
+    "execute",
+    "prepare",
+    "checkpoint",
+    "vacuum",
 ];
 
 const FORBIDDEN_FUNCTIONS: &[&str] = &[
@@ -48,7 +70,15 @@ const FORBIDDEN_FUNCTIONS: &[&str] = &[
     "glob",
     "iceberg_scan",
     "delta_scan",
+    "query",
+    "query_table",
+    "getenv",
+    "current_setting",
+    "set_config",
+    "http_get",
 ];
+
+const ALLOWED_TABLE_FUNCTIONS: &[&str] = &["unnest"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ColumnSummary {
@@ -189,6 +219,7 @@ pub struct MedallionEngine {
     bronze_path: PathBuf,
     duck_conn: Mutex<DuckConnection>,
     edu_snapshot_path: Mutex<Option<PathBuf>>,
+    warehouse_attached: AtomicBool,
     pub arrow_cache: ArrowCache,
 }
 
@@ -217,6 +248,7 @@ impl MedallionEngine {
             bronze_path,
             duck_conn: Mutex::new(duck_conn),
             edu_snapshot_path: Mutex::new(None),
+            warehouse_attached: AtomicBool::new(false),
             arrow_cache: ArrowCache::new(),
         };
 
@@ -224,6 +256,7 @@ impl MedallionEngine {
         if let Some(edu_path) = edu_warehouse_path {
             if edu_path.exists() {
                 engine.attach_education_warehouse(edu_path)?;
+                engine.warehouse_attached.store(true, Ordering::SeqCst);
             }
         }
         // Must come after the ATTACH above: attaching reads the warehouse file
@@ -398,9 +431,9 @@ impl MedallionEngine {
 
                 INSERT INTO bronze_cde_accountability VALUES
                     ('2023-24', '19647330000001', 'Lincoln High School', 'RB', 'Black / African American', 28.4, 6.8, 2),
-                    ('2023-24', '19647330000001', 'Lincoln High School', 'SED', 'Socioeconomically Disadvantaged', 24.1, 4.9, 3),
+                    ('2023-24', '19647330000001', 'Lincoln High School', 'SS', 'Socioeconomically Disadvantaged', 24.1, 4.9, 3),
                     ('2023-24', '19647330000001', 'Lincoln High School', 'RH', 'Hispanic / Latino', 22.6, 4.2, 2),
-                    ('2023-24', '19647330000001', 'Lincoln High School', 'EL', 'English Learners', 21.8, 3.7, 1),
+                    ('2023-24', '19647330000001', 'Lincoln High School', 'SE', 'English Learners', 21.8, 3.7, 1),
                     ('2023-24', '19647330000001', 'Lincoln High School', 'TA', 'All Students', 18.5, 3.4, 4),
                     ('2023-24', '19647330000001', 'Lincoln High School', 'RW', 'White', 14.2, 2.8, 1),
                     ('2023-24', '19647330000001', 'Lincoln High School', 'RA', 'Asian', 8.6, 1.1, 0);
@@ -411,6 +444,11 @@ impl MedallionEngine {
     }
 
     pub fn ingest_bronze_attendance(&self, input: &BronzeAttendanceInput) -> Result<()> {
+        if self.warehouse_attached.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "Cannot ingest synthetic Bronze rows while an external education warehouse is attached (DESK-3)."
+            ));
+        }
         let sqlite = SqliteConnection::open(&self.bronze_path)?;
         sqlite.execute(
             r#"
@@ -441,6 +479,23 @@ impl MedallionEngine {
             "#,
             params![school_id, override_school_name],
         )?;
+        if self.warehouse_attached.load(Ordering::SeqCst) {
+            // Apply school name override in-place on dim_schools & school_summary
+            // without wiping the attached warehouse tables (DESK-3).
+            let duck = self
+                .duck_conn
+                .lock()
+                .map_err(|_| anyhow!("DuckDB mutex poisoned"))?;
+            let _ = duck.execute(
+                "UPDATE main_core.dim_schools SET school_name = ? WHERE school_id = ?",
+                duckdb::params![override_school_name, school_id],
+            );
+            let _ = duck.execute(
+                "UPDATE main_analytics.school_summary SET school_name = ? WHERE school_id = ?",
+                duckdb::params![override_school_name, school_id],
+            );
+            return Ok(());
+        }
         self.sync_bronze_to_silver_and_gold()
     }
 
@@ -739,6 +794,9 @@ impl MedallionEngine {
             Uuid::new_v4().simple()
         ));
         copy_file_restricted_0600(edu_path, &snapshot_path)?;
+        if let Ok(mut guard) = self.edu_snapshot_path.lock() {
+            *guard = Some(snapshot_path.clone());
+        }
         let src_wal = PathBuf::from(format!("{}.wal", edu_path.display()));
         let dst_wal = PathBuf::from(format!("{}.wal", snapshot_path.display()));
         if src_wal.exists() {
@@ -777,7 +835,9 @@ impl MedallionEngine {
                 "first_name",
                 "last_name",
                 "date_of_birth",
+                "student_id",
                 "student_id_raw",
+                "student_key",
                 "ssn",
                 "email",
                 "phone",
@@ -883,6 +943,9 @@ impl MedallionEngine {
         let _ = duck.execute("DETACH IF EXISTS \"edu_wh\"", []);
         let _ = std::fs::remove_file(&snapshot_path);
         let _ = std::fs::remove_file(&dst_wal);
+        if let Ok(mut guard) = self.edu_snapshot_path.lock() {
+            *guard = None;
+        }
 
         import_res
     }
@@ -956,7 +1019,6 @@ struct CompiledSqlValidators {
     single_quoted_re: Regex,
     comment_re: Regex,
     double_quoted_re: Regex,
-    wildcard_re: Regex,
     forbidden_pii_re: Regex,
 }
 
@@ -980,12 +1042,8 @@ fn sql_validators() -> &'static CompiledSqlValidators {
         let single_quoted_re = Regex::new(r"'(?:''|[^'])*'").expect("valid literal regex");
         let comment_re = Regex::new(r"--[^\n]*|/\*[\s\S]*?\*/").expect("valid comment regex");
         let double_quoted_re = Regex::new(r#""((?:""|[^"])+)""#).expect("valid quote regex");
-        let wildcard_re = Regex::new(
-            r"(?is)\bselect\s+(?:all\s+|distinct\s+)?\*|\bselect\b[^;]*?\w+\s*\.\s*\*|\bcolumns\s*\(",
-        )
-        .expect("valid wildcard regex");
         let forbidden_pii_re = Regex::new(
-            r"(?i)\b(?:edu_wh|main_privacy_sensitive|main_staging|aeries_stage1|main_features|cde_raw|stg_cde__schools|analytics_for_hex|first_name|last_name|date_of_birth|student_id_raw|ssn|email|phone|address)\b|\bstg_aeries__\w*|\braw_\w+\b|\w+_raw\b|\bpriv_\w*|\b\w*pii_lookup\w*|\b_dlt\w*",
+            r"(?i)\b(?:edu_wh|main_privacy_sensitive|main_staging|aeries_stage1|main_features|cde_raw|stg_cde__schools|analytics_for_hex|first_name|last_name|date_of_birth|student_id_raw|student_key|ssn|email|phone|address)\b|\bstg_aeries__\w*|\braw_\w+\b|\w+_raw\b|\bpriv_\w*|\b\w*pii_lookup\w*|\b_dlt\w*|\b(?:duckdb|pragma|sqlite|postgres|mysql)_\w+\s*\(",
         )
         .expect("valid pii regex");
         CompiledSqlValidators {
@@ -994,7 +1052,6 @@ fn sql_validators() -> &'static CompiledSqlValidators {
             single_quoted_re,
             comment_re,
             double_quoted_re,
-            wildcard_re,
             forbidden_pii_re,
         }
     })
@@ -1091,15 +1148,10 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), DuckDBExecutionError> {
         });
     }
 
-    if validators.wildcard_re.is_match(&lower) && lower.contains("dim_students") {
-        return Err(DuckDBExecutionError {
-            status: "error".to_string(),
-            error_type: "ValidationError".to_string(),
-            message: "Wildcard SELECT * against protected table 'dim_students' is not allowed."
-                .to_string(),
-        });
-    }
-
+    // Wildcard SELECT * against `dim_students` is enforced accurately at the
+    // DuckDB AST level (per SELECT_NODE in `walk_duckdb_ast_node`), so FilterBar
+    // CTE wrappers `WITH _base AS (SELECT grade_level FROM dim_students) SELECT * FROM _base`
+    // work cleanly while `SELECT * FROM dim_students` is still rejected (DESK-4).
     validate_sql_ast_via_duckdb(cleaned)?;
 
     Ok(())
@@ -1110,22 +1162,36 @@ fn validate_sql_ast_via_duckdb(sql: &str) -> Result<(), DuckDBExecutionError> {
     let mutex = PARSER_DB.get_or_init(|| {
         Mutex::new(DuckConnection::open_in_memory().expect("in-memory AST parser DuckDB"))
     });
-    let Ok(conn) = mutex.lock() else {
-        return Ok(());
-    };
-    let Ok(raw_json) = conn.query_row("SELECT json_serialize_sql(?)", [sql], |r| {
-        r.get::<_, String>(0)
-    }) else {
-        return Ok(());
-    };
-    let Ok(ast) = serde_json::from_str::<Value>(&raw_json) else {
-        return Ok(());
-    };
+    let conn = mutex.lock().map_err(|_| DuckDBExecutionError {
+        status: "error".to_string(),
+        error_type: "ValidationError".to_string(),
+        message: "SQL AST validator unavailable (fail-closed).".to_string(),
+    })?;
+    let raw_json = conn
+        .query_row("SELECT json_serialize_sql(?)", [sql], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(|e| DuckDBExecutionError {
+            status: "error".to_string(),
+            error_type: "ValidationError".to_string(),
+            message: format!("SQL AST serialization failed: {e}"),
+        })?;
+    let ast: Value = serde_json::from_str(&raw_json).map_err(|e| DuckDBExecutionError {
+        status: "error".to_string(),
+        error_type: "ValidationError".to_string(),
+        message: format!("SQL AST parse error: {e}"),
+    })?;
+    // Allow DuckDB syntax errors to surface naturally with DuckDB's Binder/Parser
+    // feedback during self-healing, EXCEPT when AST succeeds and violates rules.
     if ast.get("error").and_then(|v| v.as_bool()) == Some(true) {
         return Ok(());
     }
     let Some(stmts) = ast.get("statements").and_then(|v| v.as_array()) else {
-        return Ok(());
+        return Err(DuckDBExecutionError {
+            status: "error".to_string(),
+            error_type: "ValidationError".to_string(),
+            message: "Unable to parse SQL statement list.".to_string(),
+        });
     };
     if stmts.len() != 1 {
         return Err(DuckDBExecutionError {
@@ -1134,13 +1200,26 @@ fn validate_sql_ast_via_duckdb(sql: &str) -> Result<(), DuckDBExecutionError> {
             message: "Only a single SELECT statement is allowed.".to_string(),
         });
     }
+    let Some(node) = stmts[0].get("node") else {
+        return Err(DuckDBExecutionError {
+            status: "error".to_string(),
+            error_type: "ValidationError".to_string(),
+            message: "Only read-only SELECT statements are allowed.".to_string(),
+        });
+    };
+    let root_type = node.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if !matches!(root_type, "SELECT_NODE" | "SET_OPERATION_NODE" | "CTE_NODE") {
+        return Err(DuckDBExecutionError {
+            status: "error".to_string(),
+            error_type: "ValidationError".to_string(),
+            message: format!("Disallowed statement node '{root_type}'. Only SELECT queries are allowed."),
+        });
+    }
     let mut initial_ctes = HashSet::new();
     initial_ctes.insert("_safe".to_string());
     initial_ctes.insert("_base".to_string());
     initial_ctes.insert("_desc".to_string());
-    if let Some(node) = stmts[0].get("node") {
-        walk_duckdb_ast_node(node, &initial_ctes)?;
-    }
+    walk_duckdb_ast_node(node, &initial_ctes)?;
     Ok(())
 }
 
@@ -1208,7 +1287,51 @@ fn walk_duckdb_ast_node(
                 }
             }
 
-            if map.get("type").and_then(|t| t.as_str()) == Some("BASE_TABLE") {
+            let node_type = map.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if matches!(node_type, "TABLE_FUNCTION" | "TABLE_FUNCTION_REF") {
+                let fn_name = map
+                    .get("function")
+                    .and_then(|f| f.get("function_name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !ALLOWED_TABLE_FUNCTIONS.contains(&fn_name.as_str()) {
+                    return Err(DuckDBExecutionError {
+                        status: "error".to_string(),
+                        error_type: "ValidationError".to_string(),
+                        message: format!(
+                            "Table-valued function '{fn_name}' is not allowed in read-only warehouse queries."
+                        ),
+                    });
+                }
+            }
+
+            if node_type == "FUNCTION" {
+                let fn_name = map
+                    .get("function_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if FORBIDDEN_FUNCTIONS.contains(&fn_name.as_str())
+                    || fn_name.starts_with("duckdb_")
+                    || fn_name.starts_with("pragma_")
+                    || fn_name.starts_with("read_")
+                    || fn_name.starts_with("sqlite_")
+                    || fn_name.starts_with("postgres_")
+                    || fn_name.starts_with("mysql_")
+                    || fn_name == "columns"
+                {
+                    return Err(DuckDBExecutionError {
+                        status: "error".to_string(),
+                        error_type: "ValidationError".to_string(),
+                        message: format!(
+                            "Forbidden function '{fn_name}' is not allowed in read-only warehouse queries."
+                        ),
+                    });
+                }
+            }
+
+            if node_type == "BASE_TABLE" {
                 let catalog = map
                     .get("catalog_name")
                     .and_then(|v| v.as_str())
@@ -1523,9 +1646,13 @@ impl MedallionEngine {
                     if let Some(q) = &f.query {
                         let trimmed = q.trim();
                         if !trimmed.is_empty() {
-                            let escaped = trimmed.replace('\'', "''");
+                            let escaped = trimmed
+                                .replace('\\', "\\\\")
+                                .replace('%', "\\%")
+                                .replace('_', "\\_")
+                                .replace('\'', "''");
                             where_clauses.push(format!(
-                                "CAST({quoted_col} AS VARCHAR) ILIKE '%{escaped}%'"
+                                "CAST({quoted_col} AS VARCHAR) ILIKE '%{escaped}%' ESCAPE '\\'"
                             ));
                         }
                     }
@@ -1556,6 +1683,7 @@ impl MedallionEngine {
 
 fn sql_literal(val: &Value) -> String {
     match val {
+        Value::Null => "NULL".to_string(),
         Value::Number(n) => n.to_string(),
         Value::Bool(b) => {
             if *b {

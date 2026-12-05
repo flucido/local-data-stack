@@ -6,13 +6,14 @@
 {{ config(
     materialized='table',
     schema='scoring',
-    unique_key='student_id_hash',
+    unique_key=['student_id_hash', 'academic_year'],
     tags=['scoring', 'risk', 'chronic_absence']
 ) }}
 
 WITH scored AS (
     SELECT
         caf.student_id_hash,
+        caf.academic_year,
         caf.school_id,
         caf.grade_level,
 
@@ -39,6 +40,7 @@ WITH scored AS (
 
 SELECT
     student_id_hash,
+    academic_year,
     school_id,
     grade_level,
     recent_absence_score,

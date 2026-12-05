@@ -26,12 +26,20 @@ export const App: React.FC = () => {
   const [filterError, setFilterError] = useState<string | null>(null);
   const [statusAnnouncement, setStatusAnnouncement] = useState("");
   const filterSeqRef = useRef(0);
+  const askSeqRef = useRef(0);
+  const turnStateRef = useRef<TwoHopTurnState | null>(null);
+  const baseRowsRef = useRef<Record<string, unknown>[]>([]);
+  turnStateRef.current = turnState;
+  baseRowsRef.current = baseRows;
 
   useEffect(() => {
     if (!activeScenario) return;
     let cancelled = false;
+    askSeqRef.current += 1;
+    filterSeqRef.current += 1;
     setIsLoadingPreset(true);
     setAskError(null);
+    setFilterError(null);
     runPresetOrPromptScenario(activeScenario)
       .then((state) => {
         if (!cancelled) {
@@ -65,10 +73,16 @@ export const App: React.FC = () => {
   const handleAsk = async () => {
     const trimmed = question.trim();
     if (!trimmed || isAsking) return;
+    const reqId = ++askSeqRef.current;
+    filterSeqRef.current += 1;
     setIsAsking(true);
     setAskError(null);
+    setFilterError(null);
     try {
       const state = await runPromptScenario(trimmed);
+      if (reqId !== askSeqRef.current) {
+        return;
+      }
       setActiveScenario(null);
       setTurnState(state);
       setBaseRows(state.dataset.rows);
@@ -77,43 +91,60 @@ export const App: React.FC = () => {
         `Answer ready: ${state.hop2Call.arguments.title} (${state.dataset.rows.length} rows).`
       );
     } catch (err) {
-      setAskError(err instanceof Error ? err.message : "Asking failed.");
+      if (reqId === askSeqRef.current) {
+        setAskError(err instanceof Error ? err.message : "Asking failed.");
+      }
     } finally {
-      setIsAsking(false);
+      if (reqId === askSeqRef.current) {
+        setIsAsking(false);
+      }
     }
   };
 
-  const handleApplyFilters = useCallback(
-    async (filters: FilterMutation[]) => {
-      if (!turnState) return;
-      const reqId = ++filterSeqRef.current;
-      setIsFiltering(true);
-      setFilterError(null);
-      try {
-        const { dataset, filterLatencyMs: elapsed } =
-          await applyZeroLlmFilterBarMutation(turnState, baseRows, filters);
-        if (reqId !== filterSeqRef.current) {
-          return;
-        }
-        setTurnState((prev) => (prev ? { ...prev, dataset } : prev));
-        setFilterLatencyMs(elapsed);
-        setStatusAnnouncement(
-          `Updated view to ${dataset.rows.length} matching records.`
-        );
-      } catch (err) {
-        if (reqId === filterSeqRef.current) {
-          setFilterError(
-            err instanceof Error ? err.message : "Could not apply filters."
-          );
-        }
-      } finally {
-        if (reqId === filterSeqRef.current) {
-          setIsFiltering(false);
-        }
+  const handleApplyFilters = useCallback(async (filters: FilterMutation[]) => {
+    const current = turnStateRef.current;
+    if (!current) return;
+    const reqId = ++filterSeqRef.current;
+    setIsFiltering(true);
+    setFilterError(null);
+    try {
+      const {
+        dataset,
+        resultSummary,
+        filterLatencyMs: elapsed,
+      } = await applyZeroLlmFilterBarMutation(
+        current,
+        baseRowsRef.current,
+        filters
+      );
+      if (reqId !== filterSeqRef.current) {
+        return;
       }
-    },
-    [turnState, baseRows]
-  );
+      setTurnState((prev) =>
+        prev
+          ? {
+              ...prev,
+              dataset,
+              resultSummary: resultSummary ?? prev.resultSummary,
+            }
+          : prev
+      );
+      setFilterLatencyMs(elapsed);
+      setStatusAnnouncement(
+        `Updated view to ${dataset.rows.length} matching records.`
+      );
+    } catch (err) {
+      if (reqId === filterSeqRef.current) {
+        setFilterError(
+          err instanceof Error ? err.message : "Could not apply filters."
+        );
+      }
+    } finally {
+      if (reqId === filterSeqRef.current) {
+        setIsFiltering(false);
+      }
+    }
+  }, []);
 
   return (
     <main className="app-shell">

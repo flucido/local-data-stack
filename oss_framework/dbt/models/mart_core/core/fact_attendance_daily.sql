@@ -8,7 +8,7 @@
 {{ config(
     materialized='table',
     schema='core',
-    unique_key=['school_id', 'grade_level'],
+    unique_key=['school_year', 'school_id', 'grade_level'],
     tags=['core', 'facts', 'attendance', 'aggregated', 'k_anonymity']
 ) }}
 
@@ -27,6 +27,7 @@ WITH attendance_with_demographics AS (
     FROM {{ ref('fact_attendance') }} fa
     JOIN {{ ref('priv_student_hashes') }} ph
         ON fa.student_id_hash = ph.student_id_hash
+        AND fa.academic_year = ph.academic_year
     WHERE fa.days_enrolled > 0
 )
 

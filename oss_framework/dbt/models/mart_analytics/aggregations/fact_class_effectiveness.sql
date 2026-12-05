@@ -69,9 +69,9 @@ SELECT
         100.0 * SUM(grade_a_or_b) / NULLIF(COUNT(*), 0),
         2
     ) AS pct_a_b_grades,
-    -- Disaggregated by subgroup (k >= 5 suppression)
+    -- Disaggregated by subgroup (k >= 5 DISTINCT students suppression, M-2)
     CASE
-        WHEN SUM(CASE WHEN english_learner THEN 1 ELSE 0 END) >= 5 THEN ROUND(
+        WHEN COUNT(DISTINCT CASE WHEN english_learner THEN student_id_hash END) >= 5 THEN ROUND(
             100.0 * SUM(CASE WHEN english_learner THEN passed ELSE 0 END) /
             NULLIF(SUM(CASE WHEN english_learner THEN 1 ELSE 0 END), 0),
             2
@@ -79,7 +79,7 @@ SELECT
         ELSE NULL
     END AS pct_passed_ell,
     CASE
-        WHEN SUM(CASE WHEN special_education THEN 1 ELSE 0 END) >= 5 THEN ROUND(
+        WHEN COUNT(DISTINCT CASE WHEN special_education THEN student_id_hash END) >= 5 THEN ROUND(
             100.0 * SUM(CASE WHEN special_education THEN passed ELSE 0 END) /
             NULLIF(SUM(CASE WHEN special_education THEN 1 ELSE 0 END), 0),
             2
@@ -87,7 +87,7 @@ SELECT
         ELSE NULL
     END AS pct_passed_sped,
     CASE
-        WHEN SUM(CASE WHEN free_reduced_lunch THEN 1 ELSE 0 END) >= 5 THEN ROUND(
+        WHEN COUNT(DISTINCT CASE WHEN free_reduced_lunch THEN student_id_hash END) >= 5 THEN ROUND(
             100.0 * SUM(CASE WHEN free_reduced_lunch THEN passed ELSE 0 END) /
             NULLIF(SUM(CASE WHEN free_reduced_lunch THEN 1 ELSE 0 END), 0),
             2

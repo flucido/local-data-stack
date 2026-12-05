@@ -142,10 +142,14 @@ plaintext columns fail the gate until it is consciously extended.
 **Delete student data:**
 
 ```sql
--- Delete all records for a student
-DELETE FROM raw_students WHERE student_id = 'hashed_student_id';
-DELETE FROM raw_attendance WHERE student_id = 'hashed_student_id';
--- Cascade to all related tables
+-- Delete Stage-1 landing records for a student by source student_id,
+-- then delete the lookup row and rebuild dbt models (`dbt build`).
+DELETE FROM aeries_stage1.raw_students WHERE student_id = '<raw_student_id>';
+DELETE FROM aeries_stage1.raw_attendance WHERE student_id = '<raw_student_id>';
+DELETE FROM aeries_stage1.raw_academic_records WHERE student_id = '<raw_student_id>';
+DELETE FROM aeries_stage1.raw_discipline WHERE student_id = '<raw_student_id>';
+DELETE FROM aeries_stage1.raw_enrollment WHERE student_id = '<raw_student_id>';
+DELETE FROM main_privacy_sensitive.priv_pii_lookup_table WHERE student_id_hash = '<hmac_hash>';
 ```
 
 **Automated Retention (`DATA_RETENTION_YEARS`)**:
@@ -248,7 +252,7 @@ SELECT
     grade_level,
   attendance_rate_30d,
     -- NO student-level PII
-FROM main_main_analytics.v_chronic_absenteeism_risk
+FROM main_analytics.v_chronic_absenteeism_risk
 WHERE school_id IN (SELECT school_id FROM user_access WHERE user_id = current_user());
 ```
 

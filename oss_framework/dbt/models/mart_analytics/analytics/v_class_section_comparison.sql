@@ -32,10 +32,10 @@ SELECT
         2
     ) AS grade_diff_from_course_avg,
 
-    -- Equity: Subgroup effectiveness
-    COALESCE(ace.pct_passed_ell, 0) AS pct_passed_ell,
-    COALESCE(ace.pct_passed_sped, 0) AS pct_passed_sped,
-    COALESCE(ace.pct_passed_frl, 0) AS pct_passed_frl,
+    -- Equity: Subgroup effectiveness (preserve NULL for k-anonymity suppressed subgroups)
+    ace.pct_passed_ell,
+    ace.pct_passed_sped,
+    ace.pct_passed_frl,
 
     -- Ranking within course
     RANK() OVER (PARTITION BY ace.course_id, ace.term ORDER BY ace.pct_passed DESC) AS pass_rate_rank,

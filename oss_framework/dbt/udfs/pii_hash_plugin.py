@@ -10,11 +10,11 @@ from typing import Any
 from dbt.adapters.duckdb.credentials import DuckDBCredentials
 from dbt.adapters.duckdb.plugins import BasePlugin
 from duckdb import DuckDBPyConnection
-from pii_hash import pii_hmac_sha256
+from pii_hash import pii_hmac_sha256, pii_hmac_sha256_env
 
 
 class Plugin(BasePlugin):
-    """Registers the ``pii_hmac_sha256`` scalar UDF."""
+    """Registers the ``pii_hmac_sha256`` and ``pii_hmac_sha256_env`` scalar UDFs."""
 
     def __init__(
         self,
@@ -25,6 +25,13 @@ class Plugin(BasePlugin):
         super().__init__(name=name, plugin_config=plugin_config, credentials=credentials)
 
     def configure_connection(self, conn: DuckDBPyConnection):
+        conn.create_function(
+            "pii_hmac_sha256_env",
+            pii_hmac_sha256_env,
+            [str],
+            str,
+            null_handling="special",
+        )
         conn.create_function(
             "pii_hmac_sha256",
             pii_hmac_sha256,

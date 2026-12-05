@@ -7,7 +7,12 @@ import {
   RenderWorkspaceUISchema,
   validateWorkspaceUISemantics,
 } from "../schemas/workspace-ui";
-import { decodeArrowIPCStream, encodeRowsToArrowIPC } from "../lib/arrow-client";
+import {
+  decodeArrowDecimal,
+  decodeArrowIPCStream,
+  encodeRowsToArrowIPC,
+  fetchArrowDataset,
+} from "../lib/arrow-client";
 import { PRESET_SCENARIOS, runPromptScenario } from "../lib/local-ai-provider";
 import { App } from "../App";
 import { WorkspaceRenderer } from "../components/registry/WorkspaceRenderer";
@@ -150,6 +155,12 @@ describe("Generative UI Canonical Registry & Arrow IPC Client", () => {
 
   it("maps a run_prompt trace into a TwoHopTurnState", async () => {
     const scenario = PRESET_SCENARIOS[0];
+    const origFetch = globalThis.fetch;
+    const validBytes = encodeRowsToArrowIPC(scenario.seedRows);
+    globalThis.fetch = vi.fn(
+      async () => new Response(validBytes as unknown as BodyInit, { status: 200 })
+    ) as unknown as typeof fetch;
+
     window.sendRustRpc = vi.fn(async () => ({
       question: "What is enrollment?",
       hop1_call: scenario.hop1Call,
@@ -159,14 +170,19 @@ describe("Generative UI Canonical Registry & Arrow IPC Client", () => {
       retries_used: 0,
       total_latency_ms: 12.5,
     }));
-    const state = await runPromptScenario("What is enrollment?");
-    expect(state.prompt).toBe("What is enrollment?");
-    expect(state.hop1Call.tool).toBe("execute_duckdb_query");
-    expect(state.resultSummary.query_id).toBe(scenario.summary.query_id);
-    expect(state.selfHealedRetries).toBe(0);
-    expect(window.sendRustRpc).toHaveBeenCalledWith(
-      expect.objectContaining({ cmd: "run_prompt", prompt: "What is enrollment?" })
-    );
+    try {
+      const state = await runPromptScenario("What is enrollment?");
+      expect(state.prompt).toBe("What is enrollment?");
+      expect(state.hop1Call.tool).toBe("execute_duckdb_query");
+      expect(state.resultSummary.query_id).toBe(scenario.summary.query_id);
+      expect(state.dataset.rows).toHaveLength(scenario.seedRows.length);
+      expect(state.selfHealedRetries).toBe(0);
+      expect(window.sendRustRpc).toHaveBeenCalledWith(
+        expect.objectContaining({ cmd: "run_prompt", prompt: "What is enrollment?" })
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   it("rejects empty prompt and missing bridge", async () => {
@@ -178,10 +194,12 @@ describe("Generative UI Canonical Registry & Arrow IPC Client", () => {
     );
   });
 
-  it("renders the question input box in App", () => {
+  it("renders the question input box in App", async () => {
     render(<App />);
     expect(document.getElementById("ask-question")).toBeInTheDocument();
     expect(screen.getByPlaceholderText(/Ask in plain English/)).toBeInTheDocument();
+    // Wait for initial preset load to settle cleanly inside act()
+    expect(await screen.findByTestId("workspace-renderer")).toBeInTheDocument();
   });
 
   it("determines percent 0..1 vs 0..100 scale across the entire column rather than per cell", async () => {
@@ -470,5 +488,141 @@ describe("Generative UI Canonical Registry & Arrow IPC Client", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("handles Decimal128 decoding, fetch TypeError propagation, BudgetVarianceChart, negative values, KPIGrid decimal delta, and DataTable pagination", async () => {
+    // 1. Arrow Decimal128 decoding (positive and two's complement negative)
+    expect(decodeArrowDecimal(new Uint32Array([12345, 0, 0, 0]), 2)).toBeCloseTo(123.45, 5);
+    // -4250 in 128-bit two's complement
+    const negVal = (1n << 128n) - 4250n;
+    const negWords = new Uint32Array([
+      Number(negVal & 0xffffffffn),
+      Number((negVal >> 32n) & 0xffffffffn),
+      Number((negVal >> 64n) & 0xffffffffn),
+      Number((negVal >> 96n) & 0xffffffffn),
+    ]);
+    expect(decodeArrowDecimal(negWords, 2)).toBeCloseTo(-42.5, 5);
+
+    // 2. fetchArrowDataset propagates TypeError when no fallbackRows provided
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      throw new TypeError("Failed to fetch arrow://q_broken");
+    }) as unknown as typeof fetch;
+    try {
+      await expect(fetchArrowDataset("q_broken")).rejects.toThrowError(/Failed to fetch/i);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 3. BudgetVarianceChart + negative DFS values in CategoryBarChart/TimeSeriesChart + decimal KPIGrid delta
+    const chartPayload = RenderWorkspaceUISchema.parse({
+      tool: "render_workspace_ui",
+      arguments: {
+        title: "DFS & Budget Check",
+        narrative_summary: "Verifies negative DFS and budget variance.",
+        components: [
+          {
+            component: "BudgetVarianceChart",
+            category_column: "dept",
+            actual_column: "actual_spend",
+            budget_column: "budget_spend",
+            value_format: "currency",
+          },
+          {
+            component: "TimeSeriesChart",
+            chart_variant: "line",
+            x_column: "academic_year",
+            y_columns: ["ela_dfs"],
+            value_format: "decimal",
+          },
+          {
+            component: "CategoryBarChart",
+            chart_variant: "horizontal",
+            category_column: "dept",
+            value_columns: ["ela_dfs"],
+            value_format: "decimal",
+          },
+          {
+            component: "KPIGrid",
+            metrics: [
+              {
+                label: "Average GPA",
+                value_column: "avg_gpa",
+                value_format: "decimal",
+                delta_column: "gpa_delta",
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const chartRows = [
+      {
+        dept: "ELA",
+        academic_year: "2022-23",
+        actual_spend: 120000,
+        budget_spend: 100000,
+        ela_dfs: -38.4,
+        avg_gpa: 3.12,
+        gpa_delta: 0.15,
+      },
+      {
+        dept: "Math",
+        academic_year: "2023-24",
+        actual_spend: 90000,
+        budget_spend: 100000,
+        ela_dfs: 12.1,
+        avg_gpa: 3.27,
+        gpa_delta: 0.15,
+      },
+    ];
+    const { container, unmount } = render(
+      <WorkspaceRenderer
+        uiPayload={chartPayload}
+        rows={chartRows}
+        baseRows={chartRows}
+        onApplyFilters={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId("budget-variance-chart")).toBeInTheDocument();
+    // Zero-line rendered for negative values in TimeSeriesChart SVG
+    expect(container.querySelector("svg line")).not.toBeNull();
+    // Decimal KPIGrid delta must NOT append '%'
+    const deltaEl = container.querySelector(".kpi-delta");
+    expect(deltaEl?.textContent).toBe("+0.15");
+    unmount();
+
+    // 4. DataTable pagination over >100 rows + CSV header/tab sanitization
+    const { buildCsvContent } = await import("../components/registry/DataTable");
+    const sanitizedCsv = buildCsvContent(
+      ["=header", "val"],
+      [{ "=header": "\tmalicious", val: "\r+1" }]
+    );
+    expect(sanitizedCsv.split("\n")[0]).toContain("'=header");
+    expect(sanitizedCsv.split("\n")[1]).toContain("'\tmalicious");
+
+    const manyRows = Array.from({ length: 105 }, (_, i) => ({
+      school_name: `School ${String(i + 1).padStart(3, "0")}`,
+    }));
+    const bigTablePayload = RenderWorkspaceUISchema.parse({
+      tool: "render_workspace_ui",
+      arguments: {
+        title: "Paginated Schools",
+        narrative_summary: "105 schools across 2 pages.",
+        components: [{ component: "DataTable", columns: ["school_name"] }],
+      },
+    });
+    render(
+      <WorkspaceRenderer
+        uiPayload={bigTablePayload}
+        rows={manyRows}
+        baseRows={manyRows}
+        onApplyFilters={vi.fn()}
+      />
+    );
+    expect(screen.getByText(/Page 1 of 2/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByText(/Page 2 of 2/i)).toBeInTheDocument();
+    expect(screen.getByText("School 105")).toBeInTheDocument();
   });
 });

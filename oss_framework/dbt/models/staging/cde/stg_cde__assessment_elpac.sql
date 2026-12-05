@@ -13,10 +13,10 @@
   Map studentgroup → reporting_category, rtype → aggregate_level.
   cds is already the 14-char code.
   Cast currnumer/currdenom to INTEGER, currstatus to DOUBLE.
-  Source: cde_raw.cde_assessment_elpac
+  Source: cde_raw.cde_elpac_dashboard
 #}
 
-{% set cde_table = adapter.get_relation(database=target.database, schema='cde_raw', identifier='cde_assessment_elpac') %}
+{% set cde_table = adapter.get_relation(database=target.database, schema='cde_raw', identifier='cde_elpac_dashboard') %}
 
 {% if cde_table is none %}
 
@@ -59,9 +59,10 @@ SELECT
 WHERE 1 = 0
 
 {% else %}
+{% set src_cols = (adapter.get_columns_in_relation(cde_table) | map(attribute='name') | map('lower') | list) if execute else [] %}
 
 WITH source AS (
-    SELECT * FROM {{ source('cde_raw', 'cde_assessment_elpac') }}
+    SELECT * FROM {{ source('cde_raw', 'cde_elpac_dashboard') }}
 ),
 
 renamed AS (
@@ -89,21 +90,20 @@ renamed AS (
         statuslevel as status_level,
         reportingyear as academic_year,
 
-        -- ELPAC-specific progression metrics
+        -- ELPAC-specific progression metrics (handles both raw and CI column variants)
         TRY_CAST(currprogressed AS INTEGER) as curr_progressed,
-        TRY_CAST(pctcurrprogressed AS DOUBLE) as pct_curr_progressed,
-        TRY_CAST(currmaintainpl4 AS INTEGER) as curr_maintain_pl4,
-        TRY_CAST(pctcurrmaintainpl4 AS DOUBLE) as pct_curr_maintain_pl4,
-        TRY_CAST(currmaintainoth AS INTEGER) as curr_maintain_oth,
-        TRY_CAST(pctcurrmaintainoth AS DOUBLE) as pct_curr_maintain_oth,
+        {% if 'pctcurrprogressed' in src_cols %}TRY_CAST(pctcurrprogressed AS DOUBLE){% else %}TRY_CAST(currprogressed AS DOUBLE) * 100.0 / NULLIF(TRY_CAST(currdenom AS DOUBLE), 0){% endif %} as pct_curr_progressed,
+        {% if 'currmaintainpl4' in src_cols %}TRY_CAST(currmaintainpl4 AS INTEGER){% elif 'currmaintain_pl4' in src_cols %}TRY_CAST(currmaintain_pl4 AS INTEGER){% else %}CAST(NULL AS INTEGER){% endif %} as curr_maintain_pl4,
+        {% if 'pctcurrmaintainpl4' in src_cols %}TRY_CAST(pctcurrmaintainpl4 AS DOUBLE){% elif 'currmaintain_pl4' in src_cols %}TRY_CAST(currmaintain_pl4 AS DOUBLE) * 100.0 / NULLIF(TRY_CAST(currdenom AS DOUBLE), 0){% else %}CAST(NULL AS DOUBLE){% endif %} as pct_curr_maintain_pl4,
+        {% if 'currmaintainoth' in src_cols %}TRY_CAST(currmaintainoth AS INTEGER){% elif 'currmaintain_oth' in src_cols %}TRY_CAST(currmaintain_oth AS INTEGER){% else %}CAST(NULL AS INTEGER){% endif %} as curr_maintain_oth,
+        {% if 'pctcurrmaintainoth' in src_cols %}TRY_CAST(pctcurrmaintainoth AS DOUBLE){% elif 'currmaintain_oth' in src_cols %}TRY_CAST(currmaintain_oth AS DOUBLE) * 100.0 / NULLIF(TRY_CAST(currdenom AS DOUBLE), 0){% else %}CAST(NULL AS DOUBLE){% endif %} as pct_curr_maintain_oth,
         TRY_CAST(currdeclined AS INTEGER) as curr_declined,
-        TRY_CAST(pctcurrdeclined AS DOUBLE) as pct_curr_declined,
+        {% if 'pctcurrdeclined' in src_cols %}TRY_CAST(pctcurrdeclined AS DOUBLE){% else %}TRY_CAST(currdeclined AS DOUBLE) * 100.0 / NULLIF(TRY_CAST(currdenom AS DOUBLE), 0){% endif %} as pct_curr_declined,
 
-        -- Data quality flags
+        -- Data quality flags (pipeline maps '*' -> NULL on load)
         CASE
-            WHEN currdenom = '*' THEN TRUE
-            WHEN currstatus = '*' THEN TRUE
-            WHEN currnumer = '*' THEN TRUE
+            WHEN currdenom = '*' OR currstatus = '*' OR currnumer = '*' THEN TRUE
+            WHEN TRY_CAST(currdenom AS INTEGER) < 11 AND TRY_CAST(currstatus AS DOUBLE) IS NULL THEN TRUE
             ELSE FALSE
         END as is_suppressed,
 
@@ -114,7 +114,7 @@ renamed AS (
 
         -- Metadata
         _loaded_at as dlt_loaded_at,
-        _source_file as source_filename
+        {% if '_source_file' in src_cols %}_source_file{% else %}CAST(NULL AS VARCHAR){% endif %} as source_filename
 
     FROM source
 ),

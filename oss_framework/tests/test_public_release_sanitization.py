@@ -201,7 +201,7 @@ def test_k_anonymity_suppression_across_marts_and_exports() -> None:
         REPO_ROOT / "oss_framework/dbt/models/mart_analytics/hex_ready/analytics_for_hex.sql"
     ).read_text()
     assert "schema='features'" in hex_model
-    assert "materialized='view'" in hex_model
+    assert "materialized='table'" in hex_model
 
     cohort_models = [
         "oss_framework/dbt/models/mart_analytics/analytics/v_equity_outcomes_by_demographics.sql",
@@ -225,9 +225,17 @@ def test_k_anonymity_suppression_across_marts_and_exports() -> None:
         REPO_ROOT
         / "oss_framework/dbt/models/mart_analytics/aggregations/fact_class_effectiveness.sql"
     ).read_text()
-    assert "WHEN SUM(CASE WHEN english_learner THEN 1 ELSE 0 END) >= 5" in class_eff
-    assert "WHEN SUM(CASE WHEN special_education THEN 1 ELSE 0 END) >= 5" in class_eff
-    assert "WHEN SUM(CASE WHEN free_reduced_lunch THEN 1 ELSE 0 END) >= 5" in class_eff
+    assert (
+        "WHEN COUNT(DISTINCT CASE WHEN english_learner THEN student_id_hash END) >= 5" in class_eff
+    )
+    assert (
+        "WHEN COUNT(DISTINCT CASE WHEN special_education THEN student_id_hash END) >= 5"
+        in class_eff
+    )
+    assert (
+        "WHEN COUNT(DISTINCT CASE WHEN free_reduced_lunch THEN student_id_hash END) >= 5"
+        in class_eff
+    )
 
     models_yml = REPO_ROOT / "oss_framework/dbt/models/mart_analytics/_analytics__models.yml"
     assert models_yml.exists()
@@ -470,13 +478,25 @@ def test_phase4_t1_stage1_and_staging_pii_minimization(tmp_path: Path, monkeypat
     ):
         assert dropped not in out_df.columns
 
-    # 3. Post-hook on priv_pii_lookup_table drops plaintext PII from stg_aeries__students
+    # 3. stg_aeries__students never selects plaintext names/DOB and
+    # priv_pii_lookup_table encrypts directly from raw_students (idempotent, PIPE-4)
+    stg_students_sql = (
+        REPO_ROOT / "oss_framework/dbt/models/staging/aeries/stg_aeries__students.sql"
+    ).read_text()
+    assert "first_name_raw" not in stg_students_sql
+    assert "last_name_raw" not in stg_students_sql
+    assert "date_of_birth_raw" not in stg_students_sql
+
     lookup_sql = (
         REPO_ROOT / "oss_framework/dbt/models/mart_privacy/privacy/priv_pii_lookup_table.sql"
     ).read_text()
-    assert "DROP COLUMN IF EXISTS first_name_raw" in lookup_sql
-    assert "DROP COLUMN IF EXISTS last_name_raw" in lookup_sql
-    assert "DROP COLUMN IF EXISTS date_of_birth_raw" in lookup_sql
+    assert "source('raw', 'raw_students')" in lookup_sql
+    assert "DROP COLUMN" not in lookup_sql
+
+    # 3b. SEC-2: hash_pii_secure never interpolates literal PII_SALT into SQL
+    hash_macro = (REPO_ROOT / "oss_framework/dbt/macros/hash_pii_secure.sql").read_text()
+    assert "pii_hmac_sha256_env" in hash_macro
+    assert "var('salt_pii')" not in hash_macro
 
     # 4. Masked names removed from priv_student_hashes
     hashes_sql = (
@@ -717,7 +737,7 @@ def test_main_raw_views_plaintext_allowlist() -> None:
             SELECT table_schema, table_name
             FROM information_schema.tables
             WHERE starts_with(table_name, 'raw_')
-              AND (table_schema = 'main' OR table_schema LIKE '%stage1')
+              AND (table_schema = 'main' OR table_schema LIKE '%stage1%')
             ORDER BY 1, 2
             """
         ).fetchall()

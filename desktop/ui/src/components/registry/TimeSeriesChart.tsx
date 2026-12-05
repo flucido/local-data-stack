@@ -26,14 +26,16 @@ export const TimeSeriesChart: React.FC<ComponentProps> = ({ spec, rows }) => {
   );
 
   // Single-pass O(rows) aggregation inside useMemo
-  const { seriesNames, periodBuckets, maxTotal } = useMemo(() => {
+  const { seriesNames, periodBuckets, minBound, maxBound, maxTotal } = useMemo(() => {
     const xOrder: string[] = [];
     const xSeen = new Set<string>();
     const sOrder: string[] = [];
     const sSeen = new Set<string>();
     const primaryY = spec.y_columns[0];
+    const shouldAverageDuplicates =
+      spec.value_format === "percent" || spec.value_format === "decimal";
 
-    const grouped = new Map<string, Map<string, number>>();
+    const grouped = new Map<string, Map<string, { sum: number; count: number }>>();
 
     if (!spec.series_column) {
       for (const yCol of spec.y_columns) {
@@ -44,6 +46,20 @@ export const TimeSeriesChart: React.FC<ComponentProps> = ({ spec, rows }) => {
       }
     }
 
+    const recordValue = (
+      bucketMap: Map<string, { sum: number; count: number }>,
+      key: string,
+      v: number
+    ) => {
+      const prev = bucketMap.get(key);
+      if (prev) {
+        prev.sum += v;
+        prev.count += 1;
+      } else {
+        bucketMap.set(key, { sum: v, count: 1 });
+      }
+    };
+
     for (const row of rows) {
       const xVal = String(row[spec.x_column] ?? "");
       if (!xVal) continue;
@@ -53,7 +69,7 @@ export const TimeSeriesChart: React.FC<ComponentProps> = ({ spec, rows }) => {
       }
       let bucketMap = grouped.get(xVal);
       if (!bucketMap) {
-        bucketMap = new Map<string, number>();
+        bucketMap = new Map<string, { sum: number; count: number }>();
         grouped.set(xVal, bucketMap);
       }
 
@@ -66,44 +82,60 @@ export const TimeSeriesChart: React.FC<ComponentProps> = ({ spec, rows }) => {
         }
         const v = Number(row[primaryY] ?? 0);
         if (Number.isFinite(v)) {
-          bucketMap.set(sName, (bucketMap.get(sName) ?? 0) + v);
+          recordValue(bucketMap, sName, v);
         }
       } else {
         for (const yCol of spec.y_columns) {
           const v = Number(row[yCol] ?? 0);
           if (Number.isFinite(v)) {
-            bucketMap.set(yCol, (bucketMap.get(yCol) ?? 0) + v);
+            recordValue(bucketMap, yCol, v);
           }
         }
       }
     }
 
     const buckets = xOrder.map((xVal) => {
-      const bMap = grouped.get(xVal) ?? new Map<string, number>();
-      const seriesValues = sOrder.map((sName, sIdx) => ({
-        series: sName,
-        value: bMap.get(sName) ?? 0,
-        color: SERIES_PALETTE[sIdx % SERIES_PALETTE.length],
-      }));
+      const bMap = grouped.get(xVal) ?? new Map<string, { sum: number; count: number }>();
+      const seriesValues = sOrder.map((sName, sIdx) => {
+        const entry = bMap.get(sName);
+        const value =
+          entry && entry.count > 0
+            ? shouldAverageDuplicates
+              ? entry.sum / entry.count
+              : entry.sum
+            : 0;
+        return {
+          series: sName,
+          value,
+          color: SERIES_PALETTE[sIdx % SERIES_PALETTE.length],
+        };
+      });
       const total = seriesValues.reduce((sum, item) => sum + item.value, 0);
-      return { xVal, seriesValues, total };
+      const absTotal = seriesValues.reduce((sum, item) => sum + Math.abs(item.value), 0);
+      return { xVal, seriesValues, total, absTotal };
     });
 
-    const computedMax = Math.max(
+    const allSeriesVals = buckets.flatMap((b) => b.seriesValues.map((s) => s.value));
+    const computedMin = Math.min(0, ...allSeriesVals);
+    const computedMax = Math.max(0, ...allSeriesVals);
+
+    const computedMaxTotal = Math.max(
       1,
       ...buckets.map((b) =>
         spec.chart_variant === "stacked_bar"
-          ? b.total
-          : Math.max(0, ...b.seriesValues.map((s) => s.value))
+          ? b.absTotal
+          : Math.max(0, ...b.seriesValues.map((s) => Math.abs(s.value)))
       )
     );
 
     return {
       seriesNames: sOrder,
       periodBuckets: buckets,
-      maxTotal: computedMax,
+      minBound: computedMin,
+      maxBound: computedMax === computedMin ? computedMin + 1 : computedMax,
+      maxTotal: computedMaxTotal,
     };
-  }, [rows, spec.x_column, spec.y_columns, spec.series_column, spec.chart_variant]);
+  }, [rows, spec.x_column, spec.y_columns, spec.series_column, spec.chart_variant, spec.value_format]);
 
   const isLineOrArea =
     spec.chart_variant === "line" || spec.chart_variant === "area";
@@ -147,22 +179,35 @@ export const TimeSeriesChart: React.FC<ComponentProps> = ({ spec, rows }) => {
             role="img"
             aria-label={`Trend chart for ${spec.y_columns.join(", ")}`}
           >
+            {minBound < 0 && (
+              <line
+                x1={32}
+                x2={568}
+                y1={175 - ((0 - minBound) / (maxBound - minBound)) * 150}
+                y2={175 - ((0 - minBound) / (maxBound - minBound)) * 150}
+                stroke="#475569"
+                strokeDasharray="4 4"
+                strokeWidth={1}
+              />
+            )}
             {seriesNames.map((sName, sIdx) => {
               const color = SERIES_PALETTE[sIdx % SERIES_PALETTE.length];
               const count = Math.max(1, periodBuckets.length);
+              const span = Math.max(1e-9, maxBound - minBound);
+              const zeroY = 175 - ((0 - minBound) / span) * 150;
               const pts = periodBuckets.map((bucket, bIdx) => {
                 const sv = bucket.seriesValues[sIdx]?.value ?? 0;
                 const x =
                   count === 1 ? 300 : 40 + (bIdx / (count - 1)) * 520;
-                const y = 175 - (Math.max(0, sv) / maxTotal) * 150;
+                const y = 175 - ((sv - minBound) / span) * 150;
                 return { x, y, xVal: bucket.xVal, value: sv };
               });
               const polyPoints = pts.map((p) => `${p.x},${p.y}`).join(" ");
               const areaPath =
                 pts.length > 0
-                  ? `M ${pts[0].x},175 L ${pts
+                  ? `M ${pts[0].x},${zeroY} L ${pts
                       .map((p) => `${p.x},${p.y}`)
-                      .join(" L ")} L ${pts[pts.length - 1].x},175 Z`
+                      .join(" L ")} L ${pts[pts.length - 1].x},${zeroY} Z`
                   : "";
 
               return (
@@ -223,7 +268,10 @@ export const TimeSeriesChart: React.FC<ComponentProps> = ({ spec, rows }) => {
                 {spec.chart_variant === "stacked_bar" ? (
                   <div className="ts-stacked-bar">
                     {bucket.seriesValues.map((sv) => {
-                      const heightPct = Math.max(2, (sv.value / maxTotal) * 100);
+                      const heightPct = Math.min(
+                        100,
+                        Math.max(2, (Math.abs(sv.value) / maxTotal) * 100)
+                      );
                       const label = `${bucket.xVal} • ${sv.series}: ${formatMetricValue(
                         sv.value,
                         spec.value_format,
@@ -248,7 +296,10 @@ export const TimeSeriesChart: React.FC<ComponentProps> = ({ spec, rows }) => {
                 ) : (
                   <div className="ts-grouped-bars">
                     {bucket.seriesValues.map((sv) => {
-                      const heightPct = Math.max(4, (sv.value / maxTotal) * 100);
+                      const heightPct = Math.min(
+                        100,
+                        Math.max(4, (Math.abs(sv.value) / maxTotal) * 100)
+                      );
                       const label = `${bucket.xVal} • ${sv.series}: ${formatMetricValue(
                         sv.value,
                         spec.value_format,

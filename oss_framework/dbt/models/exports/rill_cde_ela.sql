@@ -15,7 +15,7 @@
     - Note column: changelevel (no underscore) in this table
 #}
 {{ config(
-    materialized='view',
+    materialized='table',
     schema='analytics',
     tags=['rill_export', 'cde_dashboard']
 ) }}

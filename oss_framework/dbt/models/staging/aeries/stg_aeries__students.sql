@@ -9,11 +9,10 @@
 {% set raw_cols = (adapter.get_columns_in_relation(source('raw', 'raw_students')) | map(attribute='name') | map('lower') | list) if execute else [] %}
 
 SELECT
-    -- Identifiers (will be hashed in privacy layer)
+    -- Identifiers (will be hashed in privacy layer; plaintext name/DOB stay in
+    -- raw_students only so main_staging never stores direct PII and Stage 3
+    -- priv_pii_lookup_table remains idempotent without ALTER TABLE DROP COLUMN)
     CAST(s.student_id AS VARCHAR) as student_id_raw,
-    CAST(s.first_name AS VARCHAR) as first_name_raw,
-    CAST(s.last_name AS VARCHAR) as last_name_raw,
-    CAST(NULLIF(CAST(s.date_of_birth AS VARCHAR), '') AS DATE) as date_of_birth_raw,
     -- Demographics
     CAST(s.gender AS VARCHAR) as gender,
     CAST(s.ethnicity AS VARCHAR) as ethnicity,

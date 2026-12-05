@@ -77,7 +77,7 @@
   },
   {
     "name": "wellbeing_medium_risk",
-    "query": "SELECT COUNT(*) as count FROM main_analytics.v_wellbeing_risk_profiles WHERE wellbeing_risk_level = 'Medium';"
+    "query": "SELECT COUNT(*) as count FROM main_analytics.v_wellbeing_risk_profiles WHERE wellbeing_risk_level = 'Moderate';"
   },
   {
     "name": "wellbeing_multi_domain",
