@@ -964,7 +964,7 @@ def test_grpo_pass_consumes_prompt_states_end_to_end(monkeypatch, fixture_bundle
         matched-fresh states, base+0.5 on post-rejection states, and
         the plain base on post-error states (guard_ctx=None).
     """
-    import torch
+    torch = pytest.importorskip("torch")
 
     from training import reward_fn
 

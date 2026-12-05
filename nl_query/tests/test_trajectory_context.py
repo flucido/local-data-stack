@@ -1019,7 +1019,9 @@ def test_cli_push_uploads_to_the_explicit_publish_repo(tmp_path, monkeypatch):
         def upload_file(self, **kwargs):
             recorded["upload_file"] = kwargs
 
-    monkeypatch.setattr("huggingface_hub.HfApi", _FakeHfApi)
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.HfApi = _FakeHfApi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
     out_path = tmp_path / "out.jsonl"
     modal_generate.main(
         ["--output", str(out_path), "--push-hf", "--publish-repo", "KDDSTLC/new-mix-repo"]
