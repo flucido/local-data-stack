@@ -64,7 +64,7 @@ export_image = (
     )
     .run_commands(
         "python3 -c \"import urllib.request, tarfile; urllib.request.urlretrieve('https://github.com/ggml-org/llama.cpp/archive/refs/heads/master.tar.gz', '/tmp/llama.tar.gz'); tf=tarfile.open('/tmp/llama.tar.gz'); tf.extractall('/opt'); import os; os.rename('/opt/llama.cpp-master', '/opt/llama.cpp')\"",
-        "cmake -S /opt/llama.cpp -B /opt/llama.cpp/build -DGGML_CUDA=ON -DLLAMA_CURL=OFF -DCMAKE_CUDA_ARCHITECTURES=80",
+        'cmake -S /opt/llama.cpp -B /opt/llama.cpp/build -DGGML_CUDA=ON -DLLAMA_CURL=OFF -DCMAKE_CUDA_ARCHITECTURES=80 -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs"',
         "cmake --build /opt/llama.cpp/build --config Release -j $(nproc) --target llama-quantize llama-imatrix",
     )
     .add_local_dir(
@@ -135,7 +135,38 @@ def _dequantize_merged_model(merged_model: Any, dtype: Any) -> Any:
 # model-0000X-of-NNNNNN.safetensors layout that does not match the merged
 # dir's layout, and which convert_hf_to_gguf.py trusts blindly when
 # present (FileNotFoundError on the referenced shards).
-_BASE_AUX_SKIP = frozenset({"config.json", "model.safetensors.index.json"})
+_BASE_AUX_SKIP = frozenset(
+    {
+        "config.json",
+        "model.safetensors.index.json",
+        "pytorch_model.bin.index.json",
+        "quantization_config.json",
+    }
+)
+_ADAPTER_AUX_SKIP = _BASE_AUX_SKIP | frozenset(
+    {
+        "adapter_config.json",
+        "adapter_model.safetensors",
+        "adapter_model.bin",
+        "README.md",
+        "training_args.bin",
+    }
+)
+
+
+def _copy_adapter_aux_files(adapter_dir: Path, merged_dir: Path) -> None:
+    """Copy fine-tuned tokenizer / chat_template files from the adapter save first
+    so any adapter-level tokenizer customizations take precedence over the base."""
+    if not adapter_dir.is_dir():
+        return
+    for fname in os.listdir(adapter_dir):
+        if fname in _ADAPTER_AUX_SKIP or fname.startswith("adapter_"):
+            continue
+        if fname.endswith((".json", ".model", ".txt", ".jinja")):
+            src_f = Path(adapter_dir) / fname
+            dst_f = merged_dir / fname
+            if src_f.is_file() and not dst_f.exists():
+                shutil.copy2(src_f, dst_f)
 
 
 def _copy_base_aux_files(base_dir: Path, merged_dir: Path) -> None:
@@ -266,6 +297,7 @@ def export_two_hop_gguf(
     # index stay behind (the merged save wrote the dequantized model's
     # own config, and the base's index describes weight files that do
     # not exist in the merged dir).
+    _copy_adapter_aux_files(work_adapter, merged_dir)
     _copy_base_aux_files(base_dir, merged_dir)
 
     _ensure_lfm3_converter_support(merged_dir)
@@ -350,8 +382,13 @@ def export_two_hop_gguf(
                 f"two-hop branch ({quant_size_mb} MB)"
             ),
         )
+        card_base_model = (
+            branch_cfg.bf16_repo
+            if api.repo_exists(branch_cfg.bf16_repo, repo_type="model")
+            else merge_base_id
+        )
         readme_md = f"""---
-base_model: {branch_cfg.bf16_repo}
+base_model: {card_base_model}
 tags:
   - gguf
   - two-hop
