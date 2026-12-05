@@ -32,6 +32,6 @@
     {%- if salt is none -%}
         pii_hmac_sha256_env(COALESCE({{ column_name }}::VARCHAR, ''))
     {%- else -%}
-        pii_hmac_sha256(COALESCE({{ column_name }}::VARCHAR, ''), '{{ salt }}')
+        pii_hmac_sha256(COALESCE({{ column_name }}::VARCHAR, ''), '{{ salt | replace("'", "''") }}')
     {%- endif -%}
 {%- endmacro -%}

@@ -55,6 +55,7 @@ CREATE OR REPLACE TABLE main_analytics.v_class_section_comparison (
     course_id VARCHAR,
     school_id VARCHAR,
     grade_level INTEGER,
+    school_year VARCHAR,
     enrollment_count BIGINT,
     avg_grade_numeric DOUBLE,
     pct_passed DOUBLE,

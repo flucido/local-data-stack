@@ -62,7 +62,11 @@ SELECT
         '2024-2025'
     ) as academic_year,
     -- Calculated demographics
+    {% if 'date_of_birth' in raw_cols %}
     TRY_CAST(DATE_PART('year', AGE(CURRENT_DATE, TRY_CAST(NULLIF(CAST(s.date_of_birth AS VARCHAR), '') AS DATE))) AS INTEGER) as age,
+    {% else %}
+    CAST(NULL AS INTEGER) as age,
+    {% endif %}
     CASE
         WHEN TRY_CAST(s.grade_level AS INTEGER) BETWEEN 1 AND 5 THEN 'Elementary'
         WHEN TRY_CAST(s.grade_level AS INTEGER) BETWEEN 6 AND 8 THEN 'Middle'
@@ -86,7 +90,15 @@ SELECT
     TRY_CAST(NULLIF(CAST(s.enrollment_date AS VARCHAR), '') AS DATE) as enrollment_date,
     {% if 'withdrawal_date' in raw_cols %}TRY_CAST(NULLIF(CAST(s.withdrawal_date AS VARCHAR), '') AS DATE){% else %}CAST(NULL AS DATE){% endif %} as withdrawal_date,
     -- Calculated enrollment status
-    true as is_currently_enrolled,
+    ({% if 'withdrawal_date' in raw_cols %}TRY_CAST(NULLIF(CAST(s.withdrawal_date AS VARCHAR), '') AS DATE) IS NULL{% else %}TRUE{% endif %}) as is_currently_enrolled,
     CURRENT_TIMESTAMP as dbt_load_timestamp,
     '{{ run_started_at }}' as dbt_run_timestamp
 FROM {{ source('raw', 'raw_students') }} s
+WHERE s.student_id IS NOT NULL
+QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY student_id_raw, academic_year
+    ORDER BY
+        {% if 'updated_at' in raw_cols %}s.updated_at DESC NULLS LAST,{% endif %}
+        {% if 'created_at' in raw_cols %}s.created_at DESC NULLS LAST,{% endif %}
+        student_id_raw
+) = 1

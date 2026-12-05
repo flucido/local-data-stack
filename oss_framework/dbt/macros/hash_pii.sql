@@ -13,7 +13,8 @@
 
   Args:
     column_name: The column to hash (e.g., 'student_id')
-    salt: Salt value from dbt var (defaults to var('salt_pii'))
+    salt: Optional explicit salt override; defaults to none so PII_SALT is read
+      inside the Python UDF (`pii_hmac_sha256_env`) without entering compiled SQL
 
   Returns:
     VARCHAR - SHA-256 hash as lowercase hexadecimal string (64 chars)
@@ -23,6 +24,6 @@
     SELECT {{ hash_pii('email', 'custom_salt') }} FROM contacts
 #}
 
-{%- macro hash_pii(column_name, salt=var('salt_pii')) -%}
+{%- macro hash_pii(column_name, salt=none) -%}
     {{ hash_pii_secure(column_name, salt) }}
 {%- endmacro -%}

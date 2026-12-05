@@ -75,7 +75,7 @@ renamed AS (
         -- Data quality flags (pipeline maps '*' -> NULL on load)
         CASE
             WHEN currdenom = '*' OR currstatus = '*' THEN TRUE
-            WHEN TRY_CAST(currdenom AS INTEGER) < 11 AND TRY_CAST(currstatus AS DOUBLE) IS NULL THEN TRUE
+            WHEN TRY_CAST(currdenom AS INTEGER) BETWEEN 1 AND 10 AND TRY_CAST(currstatus AS DOUBLE) IS NULL THEN TRUE
             ELSE FALSE
         END as is_suppressed,
 

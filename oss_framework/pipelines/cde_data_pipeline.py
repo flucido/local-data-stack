@@ -383,9 +383,9 @@ class CDEDataLoader:
             lf.sink_parquet(out)
             import pyarrow.parquet as pq
 
-            pf = pq.ParquetFile(out)
-            for batch in pf.iter_batches(batch_size=10_000):
-                yield from batch.to_pylist()
+            with pq.ParquetFile(out) as pf:
+                for batch in pf.iter_batches(batch_size=10_000):
+                    yield from batch.to_pylist()
 
     # -- file discovery ---------------------------------------------------
 
@@ -472,9 +472,9 @@ class CDEDataLoader:
             logger.info("  staged %s to %s", domain_key, out)
             import pyarrow.parquet as pq
 
-            pf = pq.ParquetFile(out)
-            for batch in pf.iter_batches(batch_size=10_000):
-                yield from batch.to_pylist()
+            with pq.ParquetFile(out) as pf:
+                for batch in pf.iter_batches(batch_size=10_000):
+                    yield from batch.to_pylist()
 
     # -- per-domain public loaders ---------------------------------------
 

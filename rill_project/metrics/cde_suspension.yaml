@@ -32,7 +32,7 @@ dimensions:
   - name: aggregate_level
     label: "Aggregate Level"
     column: aggregate_level
-    description: "Reporting level: School, District (LEA), County, or State"
+    description: "Reporting level: School or District (LEA)"
 
   - name: academic_year
     label: "Academic Year"

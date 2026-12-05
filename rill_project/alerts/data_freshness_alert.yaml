@@ -11,17 +11,19 @@ refresh:
 data:
   sql: |
     WITH indicator_counts AS (
-      SELECT 'cde_chronic_absenteeism' AS model_name, COUNT(*) AS row_count FROM cde_chronic_absenteeism
+      SELECT 'cde_chronic_absenteeism' AS model_name, COUNT(*) AS row_count, TRY_CAST(MAX(loaded_at) AS TIMESTAMP) AS latest_loaded_at FROM cde_chronic_absenteeism
       UNION ALL
-      SELECT 'cde_suspension' AS model_name, COUNT(*) AS row_count FROM cde_suspension
+      SELECT 'cde_suspension' AS model_name, COUNT(*) AS row_count, TRY_CAST(MAX(loaded_at) AS TIMESTAMP) AS latest_loaded_at FROM cde_suspension
       UNION ALL
-      SELECT 'cde_ela' AS model_name, COUNT(*) AS row_count FROM cde_ela
+      SELECT 'cde_ela' AS model_name, COUNT(*) AS row_count, TRY_CAST(MAX(loaded_at) AS TIMESTAMP) AS latest_loaded_at FROM cde_ela
       UNION ALL
-      SELECT 'cde_elpac' AS model_name, COUNT(*) AS row_count FROM cde_elpac
+      SELECT 'cde_elpac' AS model_name, COUNT(*) AS row_count, TRY_CAST(MAX(loaded_at) AS TIMESTAMP) AS latest_loaded_at FROM cde_elpac
     )
-    SELECT model_name, row_count
+    SELECT model_name, row_count, latest_loaded_at
     FROM indicator_counts
     WHERE row_count = 0
+       OR latest_loaded_at IS NULL
+       OR latest_loaded_at < CURRENT_TIMESTAMP - INTERVAL '7 days'
 
 notify:
   email:

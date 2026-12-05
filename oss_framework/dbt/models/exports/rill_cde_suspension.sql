@@ -19,6 +19,10 @@
     tags=['rill_export', 'cde_dashboard']
 ) }}
 
+{% set src_rel = adapter.get_relation(database=target.database, schema='cde_raw', identifier='cde_suspension_dashboard') %}
+{% set src_cols = (adapter.get_columns_in_relation(src_rel) | map(attribute='name') | map('lower') | list) if (execute and src_rel is not none) else [] %}
+{% set change_lvl_expr %}COALESCE({% if 'changelevel' in src_cols or not src_cols %}NULLIF(CAST(changelevel AS VARCHAR), ''), {% endif %}{% if 'change_level' in src_cols %}NULLIF(CAST(change_level AS VARCHAR), ''), {% endif %}CAST(NULL AS VARCHAR)){% endset %}
+
 SELECT
     cds                                                                              AS cds_code,
     schoolname                                                                       AS school_name,
@@ -43,8 +47,8 @@ SELECT
     TRY_CAST(priordenom AS INTEGER)                                                 AS prior_denominator,
     TRY_CAST(priorstatus AS DOUBLE)                                                 AS prior_status_value,
     TRY_CAST(change AS DOUBLE)                                                      AS change_value,
-    changelevel                                                                      AS change_level_code,
-    {{ cde_dashboard_change_level_name('changelevel') }}                            AS change_level,
+    {{ change_lvl_expr }}                                                           AS change_level_code,
+    {{ cde_dashboard_change_level_name(change_lvl_expr) }}                          AS change_level,
 
     -- Performance placement
     color                                                                            AS color_code,
