@@ -14,6 +14,7 @@ export const App: React.FC = () => {
   const [activeScenario, setActiveScenario] = useState<PresetScenario | null>(
     PRESET_SCENARIOS[0]
   );
+  const [presetReloadNonce, setPresetReloadNonce] = useState(0);
   const [turnState, setTurnState] = useState<TwoHopTurnState | null>(null);
   const [baseRows, setBaseRows] = useState<Record<string, unknown>[]>([]);
   const [filterLatencyMs, setFilterLatencyMs] = useState<number | null>(null);
@@ -37,6 +38,8 @@ export const App: React.FC = () => {
     let cancelled = false;
     askSeqRef.current += 1;
     filterSeqRef.current += 1;
+    setIsAsking(false);
+    setIsFiltering(false);
     setIsLoadingPreset(true);
     setAskError(null);
     setFilterError(null);
@@ -68,13 +71,14 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [activeScenario]);
+  }, [activeScenario, presetReloadNonce]);
 
   const handleAsk = async () => {
     const trimmed = question.trim();
     if (!trimmed || isAsking) return;
     const reqId = ++askSeqRef.current;
     filterSeqRef.current += 1;
+    setIsFiltering(false);
     setIsAsking(true);
     setAskError(null);
     setFilterError(null);
@@ -110,7 +114,6 @@ export const App: React.FC = () => {
     try {
       const {
         dataset,
-        resultSummary,
         filterLatencyMs: elapsed,
       } = await applyZeroLlmFilterBarMutation(
         current,
@@ -125,7 +128,6 @@ export const App: React.FC = () => {
           ? {
               ...prev,
               dataset,
-              resultSummary: resultSummary ?? prev.resultSummary,
             }
           : prev
       );
@@ -237,7 +239,11 @@ export const App: React.FC = () => {
                 }`}
                 onClick={() => {
                   setAskError(null);
-                  setActiveScenario(scen);
+                  if (activeScenario?.id === scen.id) {
+                    setPresetReloadNonce((n) => n + 1);
+                  } else {
+                    setActiveScenario(scen);
+                  }
                 }}
               >
                 {scen.label}
@@ -294,6 +300,7 @@ export const App: React.FC = () => {
       {turnState && (
         <div aria-busy={isFiltering || isAsking || isLoadingPreset}>
           <WorkspaceRenderer
+            turnId={turnState.id}
             uiPayload={turnState.hop2Call}
             resultSummary={turnState.resultSummary}
             explanation={turnState.hop1Call.arguments.explanation}

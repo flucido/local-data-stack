@@ -94,7 +94,7 @@ fn domain_synonyms(token: &str) -> &'static [&'static str] {
         "restraint" | "restraints" | "seclusion" => &[
             "rs_mechanical_restraints",
             "rs_physical_restraints",
-            "rs_seclusion",
+            "rs_seclusions",
             "mart_cde_school_accountability",
         ],
         "meal" | "lunch" | "poverty" | "frpm" | "disadvantaged" => &[
@@ -104,7 +104,8 @@ fn domain_synonyms(token: &str) -> &'static [&'static str] {
             "frpm_free_pct_k12",
             "mart_cde_school_accountability",
             "reporting_category",
-            "se",
+            "ss",
+            "sed",
         ],
         "homeless" | "dwelling" | "shelter" => &[
             "homeless_flag",
@@ -129,6 +130,7 @@ fn domain_synonyms(token: &str) -> &'static [&'static str] {
             "ell_status",
             "home_language",
             "reporting_category",
+            "se",
             "el",
             "dim_student_demographics",
             "mart_cde_school_accountability",
@@ -175,13 +177,30 @@ fn domain_synonyms(token: &str) -> &'static [&'static str] {
     }
 }
 
+const HIDDEN_DDL_COLUMNS: &[&str] = &[
+    "first_name",
+    "last_name",
+    "date_of_birth",
+    "student_id",
+    "student_id_raw",
+    "student_key",
+    "ssn",
+    "email",
+    "phone",
+    "address",
+];
+
 pub fn load_unified_schema(repo_root: &Path) -> SchemaCatalog {
     let mut catalog = SchemaCatalog::new();
     let schema_path = repo_root.join("training").join("training_schema.json");
     if let Ok(contents) = fs::read_to_string(&schema_path) {
         if let Ok(parsed) = serde_json::from_str::<TrainingSchemaFile>(&contents) {
-            for (k, v) in parsed.tables {
-                catalog.insert(k, v);
+            for (k, cols) in parsed.tables {
+                let filtered: Vec<TableColumn> = cols
+                    .into_iter()
+                    .filter(|c| !HIDDEN_DDL_COLUMNS.contains(&c.name.to_lowercase().as_str()))
+                    .collect();
+                catalog.insert(k, filtered);
             }
         }
     }

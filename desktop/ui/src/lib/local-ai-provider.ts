@@ -58,7 +58,7 @@ export const PRESET_SCENARIOS: PresetScenario[] = [
       arguments: {
         title: "Multi-Year School Enrollment Trend",
         narrative_summary:
-          "Lincoln High School (1,180–1,265 students) and Jefferson High School (1,050–1,145 students) show steady enrollment growth across the 2021-2022 through 2024-2025 cohorts.",
+          "School-by-school enrollment counts across academic years from main_analytics.school_summary, ordered chronologically.",
         components: [
           {
             component: "FilterBar",
@@ -139,7 +139,7 @@ export const PRESET_SCENARIOS: PresetScenario[] = [
       arguments: {
         title: "2023-2024 Equity Outcomes by Racial Subgroup",
         narrative_summary:
-          "Hispanic/Latino (1,650 students) and White (980 students) comprise the largest cohorts, while GPA and attendance rates vary across racial subgroups.",
+          "Student counts, average GPA, attendance rates, and incident totals across racial subgroups for 2023-2024.",
         components: [
           {
             component: "FilterBar",
@@ -334,9 +334,14 @@ export async function runPresetOrPromptScenario(
       sql: scenario.hop1Call.arguments.sql,
       query_id: scenario.summary.query_id,
     });
+    if (resp && resp.status === "error") {
+      throw new Error(
+        String(resp.message || resp.error_type || "Could not execute starter report.")
+      );
+    }
     if (resp && resp.status === "ok" && resp.result_summary) {
       const summary = resp.result_summary as DuckDBResultSummary;
-      const dataset = await fetchArrowDataset(summary.query_id, scenario.seedRows);
+      const dataset = await fetchArrowDataset(summary.query_id);
       return {
         id: scenario.id,
         domain: scenario.domain,
@@ -350,6 +355,7 @@ export async function runPresetOrPromptScenario(
         selfHealedRetries: 0,
       };
     }
+    throw new Error("Desktop host returned an invalid preset query response.");
   }
 
   const dataset = await fetchArrowDataset(

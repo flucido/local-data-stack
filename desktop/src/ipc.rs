@@ -42,6 +42,10 @@ pub enum IpcCommand {
         school_id: String,
         override_school_name: String,
     },
+    ExportCsv {
+        filename: String,
+        csv_content: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -97,8 +101,8 @@ pub fn handle_ipc_message(
                 engine,
                 catalog,
                 &slm,
-                top_k.unwrap_or(5),
-                max_retries.unwrap_or(2),
+                top_k.unwrap_or(5).clamp(1, 12),
+                max_retries.unwrap_or(2).min(4),
             ) {
                 Ok(trace) => {
                     let mut val =
@@ -218,6 +222,21 @@ pub fn handle_ipc_message(
                 "message": e.to_string()
             }),
         },
+
+        IpcCommand::ExportCsv {
+            filename,
+            csv_content,
+        } => match write_sanitized_csv_export(&filename, &csv_content) {
+            Ok(saved_path) => json!({
+                "status": "ok",
+                "saved_path": saved_path.to_string_lossy()
+            }),
+            Err(e) => json!({
+                "status": "error",
+                "error_type": "CsvExportError",
+                "message": e
+            }),
+        },
     };
 
     if let (Some(req_id), Some(obj)) = (request_id, resp.as_object_mut()) {
@@ -246,6 +265,44 @@ pub fn parse_arrow_query_id(uri_str: &str) -> String {
         .to_string()
 }
 
+fn write_sanitized_csv_export(
+    filename: &str,
+    csv_content: &str,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let safe_stem: String = filename
+        .trim()
+        .trim_end_matches(".csv")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(48)
+        .collect();
+    let stem = if safe_stem.is_empty() {
+        "school_data_export"
+    } else {
+        safe_stem.as_str()
+    };
+    let target_dir = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .map(|h| h.join("Downloads"))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let out_path = target_dir.join(format!("{stem}.csv"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    use std::io::Write;
+    let mut f = opts
+        .open(&out_path)
+        .map_err(|e| format!("Failed to open export file: {e}"))?;
+    f.write_all(csv_content.as_bytes())
+        .map_err(|e| format!("Failed to write export CSV: {e}"))?;
+    Ok(out_path)
+}
+
 pub fn handle_arrow_protocol_request(
     request: Request<Vec<u8>>,
     engine: &Arc<MedallionEngine>,
@@ -260,7 +317,9 @@ pub fn handle_arrow_protocol_request(
             .header("X-Query-Id", entry.query_id)
             .header("X-Row-Count", entry.summary.row_count.to_string())
             .body(Cow::Owned((*entry.arrow_ipc_bytes).clone()))
-            .unwrap()
+            .unwrap_or_else(|_| {
+                Response::new(Cow::Borrowed(b"Invalid Arrow response headers" as &[u8]))
+            })
     } else {
         let body = serde_json::to_vec(&json!({
             "status": "error",
@@ -274,7 +333,7 @@ pub fn handle_arrow_protocol_request(
             .header("X-Content-Type-Options", "nosniff")
             .header("Access-Control-Allow-Origin", "null")
             .body(Cow::Owned(body))
-            .unwrap()
+            .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"{}" as &[u8])))
     }
 }
 

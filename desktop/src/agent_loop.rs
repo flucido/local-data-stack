@@ -58,9 +58,13 @@ fn default_trace_mode() -> String {
     "local_slm".to_string()
 }
 
-/// Format a ChatML turn block (`<|im_start|>role\ncontent<|im_end|>\n`).
+/// Format a ChatML turn block (`<|im_start|>role\ncontent<|im_end|>\n`), neutralizing any
+/// embedded ChatML control tokens inside `content` so user text cannot forge turns.
 pub fn format_chatml_turn(role: &str, content: &str) -> String {
-    format!("<|im_start|>{role}\n{content}<|im_end|>\n")
+    let safe_content = content
+        .replace("<|im_start|>", "")
+        .replace("<|im_end|>", "");
+    format!("<|im_start|>{role}\n{safe_content}<|im_end|>\n")
 }
 
 /// Build the initial ChatML prefix (`system` + `pruned_ddl` + `user`) evaluated in the KV cache.
@@ -157,6 +161,8 @@ pub fn run_two_hop_agent_loop(
     let entry = cached_entry.ok_or_else(|| anyhow!("Missing cached query entry after Hop 1"))?;
     let hop1_call = final_hop1_call.unwrap_or_else(|| json!({}));
 
+    let hop1_mode = slm.active_mode().to_string();
+
     // Step 4: Compile dynamic Hop 2 GBNF with exact DuckDB output columns
     let output_cols: Vec<String> = entry
         .summary
@@ -168,7 +174,7 @@ pub fn run_two_hop_agent_loop(
 
     // Step 5: Sample Hop 2 (`render_workspace_ui`) reusing the active KV-cached conversation.
     // If the model returns invalid JSON or hallucinates a column binding, fall back safely
-    // to deterministic UI synthesis over the actual DuckDB result summary.
+    // to deterministic UI synthesis over `&entry.summary` directly.
     let hop2_call: Value = match slm
         .generate_with_grammar(&chatml_context, &hop2_gbnf, GenerationHop::Hop2Ui)
         .and_then(|raw_hop2| {
@@ -179,17 +185,22 @@ pub fn run_two_hop_agent_loop(
         }) {
         Ok(valid) => valid,
         Err(_) => {
-            let fallback = synthesize_hop2_from_chatml(&chatml_context);
+            let fallback = synthesize_hop2_from_summary(&entry.summary);
             validate_hop2_column_bindings(&fallback, &output_cols)?;
             fallback
         }
     };
 
     let total_latency_ms = (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let final_mode = if hop1_mode == "local_slm" {
+        hop1_mode
+    } else {
+        slm.active_mode().to_string()
+    };
 
     Ok(TwoHopExecutionTrace {
         question: question.to_string(),
-        mode: slm.active_mode().to_string(),
+        mode: final_mode,
         pruned_tables,
         hop1_call,
         retries_used: self_healing_errors.len(),
@@ -206,9 +217,23 @@ pub fn validate_hop2_column_bindings(hop2_call: &Value, allowed_columns: &[Strin
     if hop2_call.get("tool").and_then(|t| t.as_str()) != Some("render_workspace_ui") {
         return Err(anyhow!("Hop 2 tool must be 'render_workspace_ui'"));
     }
-    let components = hop2_call
+    let args = hop2_call
         .get("arguments")
-        .and_then(|a| a.get("components"))
+        .and_then(|a| a.as_object())
+        .ok_or_else(|| anyhow!("Hop 2 'arguments' must be an object"))?;
+    let title = args.get("title").and_then(|t| t.as_str()).unwrap_or("").trim();
+    let narrative = args
+        .get("narrative_summary")
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+        .trim();
+    if title.is_empty() || narrative.is_empty() {
+        return Err(anyhow!(
+            "Hop 2 'arguments.title' and 'arguments.narrative_summary' must be non-empty strings"
+        ));
+    }
+    let components = args
+        .get("components")
         .and_then(|c| c.as_array())
         .ok_or_else(|| anyhow!("Hop 2 'arguments.components' must be an array"))?;
 
@@ -217,6 +242,9 @@ pub fn validate_hop2_column_bindings(hop2_call: &Value, allowed_columns: &[Strin
     }
 
     let check_col = |col: &str, ctx: &str| -> Result<()> {
+        if col.trim().is_empty() {
+            return Err(anyhow!("{ctx}: column name must not be empty"));
+        }
         if !allowed_columns.is_empty() && !allowed_columns.iter().any(|c| c == col) {
             return Err(anyhow!(
                 "{ctx}: column '{col}' is not in query output columns {allowed_columns:?}"
@@ -233,55 +261,97 @@ pub fn validate_hop2_column_bindings(hop2_call: &Value, allowed_columns: &[Strin
         let ctx = format!("components[{idx}] ({comp_type})");
         match comp_type {
             "KPIGrid" => {
-                if let Some(metrics) = comp.get("metrics").and_then(|m| m.as_array()) {
-                    for m in metrics {
-                        if let Some(vc) = m.get("value_column").and_then(|v| v.as_str()) {
-                            check_col(vc, &ctx)?;
-                        }
-                        if let Some(dc) = m.get("delta_column").and_then(|v| v.as_str()) {
-                            check_col(dc, &ctx)?;
-                        }
+                let metrics = comp
+                    .get("metrics")
+                    .and_then(|m| m.as_array())
+                    .ok_or_else(|| anyhow!("{ctx}: 'metrics' must be an array"))?;
+                if metrics.is_empty() || metrics.len() > 4 {
+                    return Err(anyhow!("{ctx}: 'metrics' must contain 1 to 4 items"));
+                }
+                for m in metrics {
+                    let vc = m
+                        .get("value_column")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("{ctx}: metric missing 'value_column'"))?;
+                    check_col(vc, &ctx)?;
+                    if let Some(dc) = m.get("delta_column").and_then(|v| v.as_str()) {
+                        check_col(dc, &ctx)?;
                     }
                 }
             }
             "TimeSeriesChart" => {
-                if let Some(xc) = comp.get("x_column").and_then(|v| v.as_str()) {
-                    check_col(xc, &ctx)?;
+                let xc = comp
+                    .get("x_column")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("{ctx}: missing 'x_column'"))?;
+                check_col(xc, &ctx)?;
+                let ycols = comp
+                    .get("y_columns")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| anyhow!("{ctx}: 'y_columns' must be an array"))?;
+                if ycols.is_empty() || ycols.len() > 3 {
+                    return Err(anyhow!("{ctx}: 'y_columns' must contain 1 to 3 columns"));
                 }
-                if let Some(ycols) = comp.get("y_columns").and_then(|v| v.as_array()) {
-                    for yc in ycols.iter().filter_map(|v| v.as_str()) {
-                        check_col(yc, &ctx)?;
-                    }
+                for yval in ycols {
+                    let yc = yval
+                        .as_str()
+                        .ok_or_else(|| anyhow!("{ctx}: 'y_columns' items must be strings"))?;
+                    check_col(yc, &ctx)?;
                 }
                 if let Some(sc) = comp.get("series_column").and_then(|v| v.as_str()) {
                     check_col(sc, &ctx)?;
                 }
             }
             "CategoryBarChart" => {
-                if let Some(cc) = comp.get("category_column").and_then(|v| v.as_str()) {
-                    check_col(cc, &ctx)?;
+                let cc = comp
+                    .get("category_column")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("{ctx}: missing 'category_column'"))?;
+                check_col(cc, &ctx)?;
+                let vcols = comp
+                    .get("value_columns")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| anyhow!("{ctx}: 'value_columns' must be an array"))?;
+                if vcols.is_empty() || vcols.len() > 3 {
+                    return Err(anyhow!(
+                        "{ctx}: 'value_columns' must contain 1 to 3 columns"
+                    ));
                 }
-                if let Some(vcols) = comp.get("value_columns").and_then(|v| v.as_array()) {
-                    for vc in vcols.iter().filter_map(|v| v.as_str()) {
-                        check_col(vc, &ctx)?;
-                    }
+                for vval in vcols {
+                    let vc = vval
+                        .as_str()
+                        .ok_or_else(|| anyhow!("{ctx}: 'value_columns' items must be strings"))?;
+                    check_col(vc, &ctx)?;
                 }
                 if let Some(sc) = comp.get("series_column").and_then(|v| v.as_str()) {
                     check_col(sc, &ctx)?;
                 }
             }
             "BudgetVarianceChart" => {
-                for field in ["category_column", "actual_column", "budget_column", "variance_column"] {
-                    if let Some(c) = comp.get(field).and_then(|v| v.as_str()) {
-                        check_col(c, &ctx)?;
-                    }
+                for req_field in ["category_column", "actual_column", "budget_column"] {
+                    let c = comp
+                        .get(req_field)
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("{ctx}: missing '{req_field}'"))?;
+                    check_col(c, &ctx)?;
+                }
+                if let Some(vc) = comp.get("variance_column").and_then(|v| v.as_str()) {
+                    check_col(vc, &ctx)?;
                 }
             }
             "DataTable" => {
-                if let Some(cols) = comp.get("columns").and_then(|v| v.as_array()) {
-                    for c in cols.iter().filter_map(|v| v.as_str()) {
-                        check_col(c, &ctx)?;
-                    }
+                let cols = comp
+                    .get("columns")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| anyhow!("{ctx}: 'columns' must be an array"))?;
+                if cols.is_empty() {
+                    return Err(anyhow!("{ctx}: 'columns' must contain at least 1 column"));
+                }
+                for cval in cols {
+                    let c = cval
+                        .as_str()
+                        .ok_or_else(|| anyhow!("{ctx}: 'columns' items must be strings"))?;
+                    check_col(c, &ctx)?;
                 }
                 if let Some(sort_col) = comp
                     .get("default_sort")
@@ -292,12 +362,19 @@ pub fn validate_hop2_column_bindings(hop2_call: &Value, allowed_columns: &[Strin
                 }
             }
             "FilterBar" => {
-                if let Some(ctrls) = comp.get("controls").and_then(|v| v.as_array()) {
-                    for ctrl in ctrls {
-                        if let Some(c) = ctrl.get("column").and_then(|v| v.as_str()) {
-                            check_col(c, &ctx)?;
-                        }
-                    }
+                let ctrls = comp
+                    .get("controls")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| anyhow!("{ctx}: 'controls' must be an array"))?;
+                if ctrls.is_empty() || ctrls.len() > 4 {
+                    return Err(anyhow!("{ctx}: 'controls' must contain 1 to 4 items"));
+                }
+                for ctrl in ctrls {
+                    let c = ctrl
+                        .get("column")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("{ctx}: filter control missing 'column'"))?;
+                    check_col(c, &ctx)?;
                 }
             }
             other => {
@@ -415,7 +492,7 @@ impl LocalSlmBackend {
         let body_json = serde_json::to_vec(&json!({
             "prompt": chatml_prompt,
             "grammar": gbnf_grammar,
-            "n_predict": 384,
+            "n_predict": 768,
             "temperature": 0.0,
             "cache_prompt": true,
             "stop": ["<|im_end|>", "<|im_start|>"]
@@ -442,27 +519,30 @@ impl LocalSlmBackend {
 
         let mut resp_bytes = Vec::new();
         stream.read_to_end(&mut resp_bytes)?;
-        let resp_str = String::from_utf8_lossy(&resp_bytes);
-        let (headers, raw_body) = resp_str
-            .split_once("\r\n\r\n")
+        let hdr_end = resp_bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
             .ok_or_else(|| anyhow!("Invalid HTTP response from local SLM server"))?;
+        let headers = std::str::from_utf8(&resp_bytes[..hdr_end])
+            .map_err(|_| anyhow!("Invalid non-ASCII HTTP headers from local SLM server"))?;
         if !headers.starts_with("HTTP/1.1 200") && !headers.starts_with("HTTP/1.0 200") {
             return Err(anyhow!("Local SLM server returned non-200 status"));
         }
 
+        let raw_body_bytes = &resp_bytes[hdr_end + 4..];
         let is_chunked = headers.lines().any(|line| {
             let lower = line.to_ascii_lowercase();
             lower.starts_with("transfer-encoding:") && lower.contains("chunked")
         });
-        let decoded_body: String;
-        let body = if is_chunked {
-            decoded_body = decode_http_chunked(raw_body)?;
-            decoded_body.as_str()
+        let decoded_bytes: Vec<u8>;
+        let body_bytes: &[u8] = if is_chunked {
+            decoded_bytes = decode_http_chunked_bytes(raw_body_bytes)?;
+            &decoded_bytes
         } else {
-            raw_body
+            raw_body_bytes
         };
 
-        let parsed: Value = serde_json::from_str(body.trim())?;
+        let parsed: Value = serde_json::from_slice(body_bytes)?;
         if let Some(content) = parsed.get("content").and_then(|v| v.as_str()) {
             return Ok(content.trim().to_string());
         }
@@ -517,27 +597,31 @@ impl SlmBackend for LocalSlmBackend {
     }
 }
 
-fn decode_http_chunked(input: &str) -> Result<String> {
-    let mut out = String::new();
+fn decode_http_chunked_bytes(input: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
     let mut rest = input;
     loop {
-        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
+        let Some(crlf_pos) = rest.windows(2).position(|w| w == b"\r\n") else {
             return Err(anyhow!("Malformed HTTP chunked response: missing size CRLF"));
         };
+        let size_line = std::str::from_utf8(&rest[..crlf_pos])
+            .map_err(|_| anyhow!("Invalid non-ASCII HTTP chunk size line"))?;
+        let after_size = &rest[crlf_pos + 2..];
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| anyhow!("Malformed HTTP chunk size: '{size_hex}'"))?;
         if chunk_len == 0 {
             break;
         }
-        if after_size.len() < chunk_len {
+        if after_size.len() < chunk_len + 2 {
             return Err(anyhow!("Truncated HTTP chunked response"));
         }
-        out.push_str(&after_size[..chunk_len]);
+        out.extend_from_slice(&after_size[..chunk_len]);
         let remainder = &after_size[chunk_len..];
-        rest = remainder
-            .strip_prefix("\r\n")
-            .ok_or_else(|| anyhow!("Malformed HTTP chunk terminator"))?;
+        if !remainder.starts_with(b"\r\n") {
+            return Err(anyhow!("Malformed HTTP chunk terminator"));
+        }
+        rest = &remainder[2..];
     }
     Ok(out)
 }
@@ -570,107 +654,123 @@ fn parse_loopback_endpoint(raw: &str) -> Option<(SocketAddr, String)> {
     Some((addr, path))
 }
 
+pub fn synthesize_hop2_from_summary(summary: &DuckDBResultSummary) -> Value {
+    let col_names: Vec<String> = summary.columns.iter().map(|c| c.name.clone()).collect();
+    if summary.row_count == 0 && !col_names.is_empty() {
+        return json!({
+            "tool": "render_workspace_ui",
+            "arguments": {
+                "title": "Analytical Result",
+                "narrative_summary": "No matching records were returned for this query.",
+                "components": [
+                    {
+                        "component": "DataTable",
+                        "columns": col_names
+                    }
+                ]
+            }
+        });
+    }
+
+    if summary.row_count == 1 && !col_names.is_empty() {
+        let val_col = col_names.last().unwrap().clone();
+        return json!({
+            "tool": "render_workspace_ui",
+            "arguments": {
+                "title": "Scalar KPI Summary",
+                "narrative_summary": format!("Single-row K-12 analytical summary for {}.", val_col),
+                "components": [
+                    {
+                        "component": "KPIGrid",
+                        "metrics": [
+                            {
+                                "label": val_col,
+                                "value_column": val_col,
+                                "value_format": "decimal"
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+    }
+
+    if col_names.len() >= 2 {
+        let first_col = col_names[0].clone();
+        let last_col = col_names.last().unwrap().clone();
+        let is_temporal = first_col.contains("month")
+            || first_col.contains("date")
+            || first_col.contains("year");
+        let chart_comp = if is_temporal {
+            json!({
+                "component": "TimeSeriesChart",
+                "chart_variant": "bar",
+                "x_column": first_col,
+                "y_columns": [last_col],
+                "value_format": "decimal"
+            })
+        } else {
+            json!({
+                "component": "CategoryBarChart",
+                "chart_variant": "horizontal",
+                "category_column": first_col,
+                "value_columns": [last_col],
+                "value_format": "decimal"
+            })
+        };
+
+        return json!({
+            "tool": "render_workspace_ui",
+            "arguments": {
+                "title": "K-12 Analytical Workspace Breakdown",
+                "narrative_summary": format!("Visualizing {} across {} ({} rows).", last_col, first_col, summary.row_count),
+                "components": [
+                    {
+                        "component": "FilterBar",
+                        "controls": [
+                            { "column": first_col, "control_type": "multi_select", "label": "Filter" }
+                        ]
+                    },
+                    chart_comp,
+                    {
+                        "component": "DataTable",
+                        "columns": col_names
+                    }
+                ]
+            }
+        });
+    }
+
+    let safe_cols = if col_names.is_empty() {
+        vec!["result".to_string()]
+    } else {
+        col_names
+    };
+    json!({
+        "tool": "render_workspace_ui",
+        "arguments": {
+            "title": "Analytical Result",
+            "narrative_summary": format!("Showing {} ({} rows).", safe_cols.join(", "), summary.row_count),
+            "components": [
+                {
+                    "component": "DataTable",
+                    "columns": safe_cols
+                }
+            ]
+        }
+    })
+}
+
 pub fn synthesize_hop2_from_chatml(chatml_prompt: &str) -> Value {
     // Parse the last `<|im_start|>tool\n{...}<|im_end|>` block
-    let mut last_summary: Option<DuckDBResultSummary> = None;
     for segment in chatml_prompt.rsplit("<|im_start|>tool\n") {
         if let Some(end_idx) = segment.find("<|im_end|>") {
             let json_slice = &segment[..end_idx];
             if let Ok(parsed) = serde_json::from_str::<DuckDBResultSummary>(json_slice) {
-                last_summary = Some(parsed);
-                break;
+                return synthesize_hop2_from_summary(&parsed);
             }
         }
     }
-
-    if let Some(summary) = last_summary {
-        let col_names: Vec<String> = summary.columns.iter().map(|c| c.name.clone()).collect();
-        if summary.row_count == 1 && !col_names.is_empty() {
-            let val_col = col_names.last().unwrap().clone();
-            return json!({
-                "tool": "render_workspace_ui",
-                "arguments": {
-                    "title": "Scalar KPI Summary",
-                    "narrative_summary": format!("Single-row K-12 analytical summary for {}.", val_col),
-                    "components": [
-                        {
-                            "component": "KPIGrid",
-                            "metrics": [
-                                {
-                                    "label": val_col,
-                                    "value_column": val_col,
-                                    "value_format": "decimal"
-                                }
-                            ]
-                        }
-                    ]
-                }
-            });
-        }
-
-        if col_names.len() >= 2 {
-            let first_col = col_names[0].clone();
-            let last_col = col_names.last().unwrap().clone();
-            let is_temporal = first_col.contains("month")
-                || first_col.contains("date")
-                || first_col.contains("year");
-            let chart_comp = if is_temporal {
-                json!({
-                    "component": "TimeSeriesChart",
-                    "chart_variant": "bar",
-                    "x_column": first_col,
-                    "y_columns": [last_col],
-                    "value_format": "decimal"
-                })
-            } else {
-                json!({
-                    "component": "CategoryBarChart",
-                    "chart_variant": "horizontal",
-                    "category_column": first_col,
-                    "value_columns": [last_col],
-                    "value_format": "decimal"
-                })
-            };
-
-            return json!({
-                "tool": "render_workspace_ui",
-                "arguments": {
-                    "title": "K-12 Analytical Workspace Breakdown",
-                    "narrative_summary": format!("Visualizing {} across {} ({} rows).", last_col, first_col, summary.row_count),
-                    "components": [
-                        {
-                            "component": "FilterBar",
-                            "controls": [
-                                { "column": first_col, "control_type": "multi_select", "label": "Filter" }
-                            ]
-                        },
-                        chart_comp,
-                        {
-                            "component": "DataTable",
-                            "columns": col_names
-                        }
-                    ]
-                }
-            });
-        }
-
-        if !col_names.is_empty() {
-            return json!({
-                "tool": "render_workspace_ui",
-                "arguments": {
-                    "title": "Analytical Result",
-                    "narrative_summary": format!("Showing {} ({} rows).", col_names.join(", "), summary.row_count),
-                    "components": [
-                        {
-                            "component": "DataTable",
-                            "columns": col_names
-                        }
-                    ]
-                }
-            });
-        }
-    }
-
     json!({
         "tool": "render_workspace_ui",
         "arguments": {
@@ -679,7 +779,7 @@ pub fn synthesize_hop2_from_chatml(chatml_prompt: &str) -> Value {
             "components": [
                 {
                     "component": "DataTable",
-                    "columns": []
+                    "columns": ["result"]
                 }
             ]
         }

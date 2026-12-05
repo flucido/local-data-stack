@@ -675,6 +675,11 @@ mod tests {
             "SELECT getenv('PII_SALT')",
             "SELECT student_key FROM main_core.dim_students",
             "SELECT student_id FROM main_core.dim_students",
+            "-- '\nSELECT first_name FROM main_core.dim_students -- '",
+            "/* outer /* inner */ ' */ SELECT first_name FROM main_core.dim_students /* ' */",
+            "SELECT * FROM (PIVOT -- '\nduckdb_tables() ON schema_name USING first(sql) -- '\n)",
+            "SELECT to_json(s) FROM main_core.dim_students s",
+            "SELECT CAST(s AS VARCHAR) FROM main_core.dim_students s",
         ];
         for sql in malicious {
             let res = engine.execute_and_cache_arrow(sql, None);
@@ -683,6 +688,13 @@ mod tests {
                 "Expected engine to reject malicious SQL: {sql}"
             );
         }
+
+        // Benign apostrophe in SQL comment must succeed
+        let benign = "-- Show each school's student count\nSELECT academic_year, COUNT(*) AS cnt FROM main_core.dim_students WHERE academic_year = '2024-2025' GROUP BY 1";
+        assert!(
+            engine.execute_and_cache_arrow(benign, None).is_ok(),
+            "Expected benign comment with apostrophe to pass validation"
+        );
 
         let _ = std::fs::remove_file(&bronze_path);
     }
@@ -795,7 +807,7 @@ mod tests {
             "status": "ok",
             "query_id": "q_one_col",
             "row_count": 3,
-            "columns": [{"name": "school_name", "data_type": "VARCHAR"}],
+            "columns": [{"name": "school_name", "type": "VARCHAR", "distinct_count": 3, "null_count": 0}],
             "sample_rows": [["Lincoln"], ["Roosevelt"], ["Washington"]]
         });
         let chatml = format!("<|im_start|>tool\n{summary_json}<|im_end|>\n<|im_start|>assistant\n");
@@ -857,16 +869,18 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
-                let part1 = r#"{"content":"{\"tool\":\"execute_duckdb_query\","#;
-                let part2 = r#"\"arguments\":{\"explanation\":\"Chunked\",\"sql\":\"SELECT 1 AS n\"}}"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-                    part1.len(),
-                    part1,
-                    part2.len(),
-                    part2
-                );
-                let _ = stream.write_all(resp.as_bytes());
+                let part1: &[u8] = b"{\"content\":\"{\\\"tool\\\":\\\"execute_duckdb_query\\\",\\\"arguments\\\":{\\\"explanation\\\":\\\"Chunked \xE2";
+                let part2: &[u8] = b"\x80\x94 UTF8\\\",\\\"sql\\\":\\\"SELECT 1 AS n\\\"}}\"}";
+                let mut raw_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                    part1.len()
+                )
+                .into_bytes();
+                raw_resp.extend_from_slice(part1);
+                raw_resp.extend_from_slice(format!("\r\n{:x}\r\n", part2.len()).as_bytes());
+                raw_resp.extend_from_slice(part2);
+                raw_resp.extend_from_slice(b"\r\n0\r\n\r\n");
+                let _ = stream.write_all(&raw_resp);
             }
         });
         let live = LocalSlmBackend::new(Some(format!("http://127.0.0.1:{}", addr.port())));

@@ -95,23 +95,27 @@ export const CategoryBarChart: React.FC<ComponentProps> = ({ spec, rows }) => {
       return { cat, values, total };
     });
 
-    let computedMax = 1;
+    let rawMax = 0;
     for (const item of items) {
       if (spec.chart_variant === "stacked") {
-        if (item.total > computedMax) computedMax = item.total;
+        if (item.total > rawMax) rawMax = item.total;
       } else {
         for (const v of item.values) {
-          if (Math.abs(v.value) > computedMax) computedMax = Math.abs(v.value);
+          if (Math.abs(v.value) > rawMax) rawMax = Math.abs(v.value);
         }
       }
     }
+    const computedMax = rawMax > 0 ? rawMax : 1;
 
     const ratioFlags: Record<string, boolean> = {};
     for (const sKey of serOrder) {
       const colVals = items.map(
         (it) => it.values.find((v) => v.key === sKey)?.value ?? 0
       );
-      ratioFlags[sKey] = detectColumnIsRatio(colVals);
+      ratioFlags[sKey] = detectColumnIsRatio(
+        colVals,
+        spec.series_column ? spec.value_columns[0] : sKey
+      );
     }
 
     return {
