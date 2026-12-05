@@ -191,7 +191,7 @@ FEW_SHOT_EXAMPLES = [
     },
     {
         "question": "What is the average GPA by grade level in 2023-2024?",
-        "sql": "SELECT grade_level, ROUND(AVG(gpa_points), 2) AS avg_gpa\nFROM main_core.fact_academic_records\nWHERE school_year = '2023-2024'\nGROUP BY grade_level\nORDER BY grade_level;",
+        "sql": "SELECT s.grade_level, ROUND(AVG(ar.gpa_points), 2) AS avg_gpa\nFROM main_core.fact_academic_records ar\nJOIN main_core.dim_students s\n  ON ar.student_id_hash = s.student_id_hash\n  AND ar.school_year = s.academic_year\nWHERE ar.school_year = '2023-2024'\nGROUP BY s.grade_level\nORDER BY s.grade_level;",
     },
     # ── OBT path (mart_cde_school_accountability) ──────────────────
     {
@@ -355,11 +355,22 @@ def select_relevant_few_shots(
     user_question: str,
     examples: list[dict] | None = None,
     k: int = 4,
+    exclude_exact: bool = True,
 ) -> list[dict]:
-    """Select the top-k most relevant few-shot examples by token overlap."""
+    """Select the top-k most relevant few-shot examples by token overlap.
+
+    ``exclude_exact=True`` (default, ML-2) excludes any example whose question
+    matches ``user_question`` verbatim (case/whitespace normalized) so single-hop
+    evaluations cannot leak their own gold SQL into the prompt.
+    """
     import re
 
     pool = examples if examples is not None else get_all_few_shot_examples()
+    norm_q = " ".join((user_question or "").lower().split())
+    if exclude_exact and norm_q:
+        pool = [
+            ex for ex in pool if " ".join(str(ex.get("question", "")).lower().split()) != norm_q
+        ]
     if len(pool) <= k:
         return list(pool)
 

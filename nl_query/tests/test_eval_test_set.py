@@ -74,13 +74,13 @@ class TestEvalTestSet:
         for token in FORBIDDEN_TOKENS:
             assert token not in sql_lower, f"{item['id']}: forbidden token '{token}'"
 
-    def test_prompt_in_few_shot_set(self):
-        """Each question in the eval set should also be a few-shot
-        example in prompts.py so the model has seen the pattern."""
-        from prompts import GAP_FEWSHOT_EXAMPLES
+    def test_no_exact_self_leakage_in_selected_few_shots(self):
+        """ML-2: select_relevant_few_shots must never inject the evaluated
+        question's own gold SQL verbatim into the prompt."""
+        from prompts import select_relevant_few_shots
 
-        few_shot_questions = {ex["question"] for ex in GAP_FEWSHOT_EXAMPLES}
         for item in ITEMS:
-            assert (
-                item["question"] in few_shot_questions
-            ), f"{item['id']}: question not in GAP_FEWSHOT_EXAMPLES"
+            selected = select_relevant_few_shots(item["question"], k=4)
+            selected_questions = {" ".join(ex["question"].lower().split()) for ex in selected}
+            norm_q = " ".join(item["question"].lower().split())
+            assert norm_q not in selected_questions, f"{item['id']}: self-leaked into few-shots"

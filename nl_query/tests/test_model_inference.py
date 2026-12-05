@@ -10,8 +10,10 @@ Covers:
 These tests mock the LLM so no 14B model is loaded.
 """
 
+import json
 from unittest.mock import MagicMock, patch
 
+import pytest
 from data_engine import extract_sql
 from prompts import (
     DEFAULT_SCHEMA,
@@ -378,3 +380,182 @@ class TestSystemPrompt:
 
     def test_mentions_boolean_syntax(self):
         assert "TRUE" in SYSTEM_PROMPT or "BOOLEAN" in SYSTEM_PROMPT
+
+
+# ── Ollama probe backend (LFED_BACKEND=ollama) ─────────────────────────
+
+
+class _FakeHTTPResponse:
+    """Minimal stand-in for the http.client response urlopen() returns:
+    a context manager whose read() yields a canned JSON body."""
+
+    def __init__(self, body: bytes):
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestOllamaBackendResolution:
+    """LFED_BACKEND=ollama must resolve the probe client (never auto-selected)."""
+
+    def test_lfed_backend_ollama_resolves(self, monkeypatch):
+        import model_inference
+
+        monkeypatch.setenv("LFED_BACKEND", "ollama")
+        assert model_inference._resolve_backend() == "ollama"
+
+    def test_loader_constructs_ollama_backend(self, monkeypatch):
+        import model_inference
+
+        monkeypatch.setattr(model_inference, "_resolve_backend", lambda: "ollama")
+        with patch("model_inference.OllamaLLM") as mock_class:
+            mock_client = MagicMock()
+            mock_class.return_value = mock_client
+            original = model_inference._llm
+            model_inference._llm = None
+            try:
+                result = model_inference.load_model()
+                assert result is mock_client
+                assert model_inference.get_model() is mock_client
+                assert model_inference.load_model() is mock_client
+                mock_class.assert_called_once()
+            finally:
+                model_inference._llm = original
+
+
+class TestOllamaLLMDefaults:
+    """Env defaults: LFED_OLLAMA_MODEL=qwen3:14b, OLLAMA_HOST / 127.0.0.1:11434."""
+
+    def test_default_model_and_host(self, monkeypatch):
+        import model_inference
+
+        monkeypatch.delenv("LFED_OLLAMA_MODEL", raising=False)
+        monkeypatch.delenv("OLLAMA_HOST", raising=False)
+        llm = model_inference.OllamaLLM()
+        assert llm.model == "qwen3:14b"
+        assert llm.host == "http://127.0.0.1:11434"
+
+    def test_env_overrides(self, monkeypatch):
+        import model_inference
+
+        monkeypatch.setenv("LFED_OLLAMA_MODEL", "llama3.2:3b")
+        monkeypatch.setenv("OLLAMA_HOST", "http://gpu-box:11434")
+        llm = model_inference.OllamaLLM()
+        assert llm.model == "llama3.2:3b"
+        assert llm.host == "http://gpu-box:11434"
+
+    def test_schemeless_host_gets_http_prefix(self, monkeypatch):
+        """OLLAMA_HOST is often set host:port without a scheme (Ollama's own
+        convention) — the client must normalize it to a full URL."""
+        import model_inference
+
+        monkeypatch.setenv("OLLAMA_HOST", "127.0.0.1:11434")
+        llm = model_inference.OllamaLLM()
+        assert llm.host == "http://127.0.0.1:11434"
+
+
+class TestOllamaLLMCalls:
+    """Pins the probe payload (Review Focus 4) with urlopen monkeypatched —
+    no live Ollama in tests."""
+
+    def _install_fake_urlopen(self, monkeypatch, body: dict) -> dict:
+
+        captured: dict = {}
+        fake_response = _FakeHTTPResponse(json.dumps(body).encode("utf-8"))
+
+        def fake_urlopen(req, timeout=None):
+            captured["req"] = req
+            captured["timeout"] = timeout
+            return fake_response
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        return captured
+
+    def test_payload_pins_generate_endpoint_raw_stream_think_options(self, monkeypatch):
+        """All four Review-Focus pins + the model id, in one POST to
+        {host}/api/generate — a pure completion, not the chat endpoint
+        (which would double-apply a template around the raw ChatML prompt)."""
+        import model_inference
+
+        captured = self._install_fake_urlopen(monkeypatch, {"response": "SELECT 1", "done": True})
+        llm = model_inference.OllamaLLM(model="qwen3:14b", host="http://127.0.0.1:11434")
+        raw_chatml = "<|im_start|>user\nQuestion: Q<|im_end|>\n<|im_start|>assistant"
+        llm(raw_chatml, max_tokens=384, stop=["\n\n", "Question:"], temperature=0.0, echo=False)
+
+        req = captured["req"]
+        assert req.full_url == "http://127.0.0.1:11434/api/generate"
+        assert req.get_method() == "POST"
+        assert req.headers.get("Content-type", "").lower() == "application/json"
+
+        data = json.loads(req.data.decode("utf-8"))
+        assert data["model"] == "qwen3:14b"
+        assert data["prompt"] == raw_chatml
+        # Pin 1: raw completion — the server must not wrap the prompt again.
+        assert data["raw"] is True
+        # Pin 2: one buffered response, no streaming.
+        assert data["stream"] is False
+        # Pin 3: qwen3 is thinking-capable; the probe wants plain SQL out.
+        assert data["think"] is False
+        # Pin 4: the options block — 8192 ctx (November's truncation lesson),
+        # temperature passthrough, num_predict ← max_tokens, stop passthrough.
+        assert data["options"] == {
+            "num_ctx": 8192,
+            "temperature": 0.0,
+            "num_predict": 384,
+            "stop": ["\n\n", "Question:"],
+        }
+
+    def test_generous_read_timeout(self, monkeypatch):
+        """A stock 14B generation over an 8k-token context takes tens of
+        seconds; urlopen must carry a module-scope timeout of ≥120 s."""
+        import model_inference
+
+        captured = self._install_fake_urlopen(monkeypatch, {"response": "x", "done": True})
+        llm = model_inference.OllamaLLM()
+        llm("p", max_tokens=8, stop=["\n\n"], temperature=0.0)
+        assert captured["timeout"] == model_inference.OLLAMA_TIMEOUT_SECONDS
+        assert model_inference.OLLAMA_TIMEOUT_SECONDS >= 120
+
+    def test_response_mapped_to_llamacpp_schema(self, monkeypatch):
+        """json["response"] → {"choices": [{"text": ...}]} — byte-compatible
+        with what the two-hop loop consumes, so it never knows the difference."""
+        import model_inference
+
+        self._install_fake_urlopen(
+            monkeypatch, {"response": "```sql\nSELECT 42\n```", "done": True}
+        )
+        llm = model_inference.OllamaLLM()
+        out = llm("p", max_tokens=64, stop=["\n\n"], temperature=0.0, echo=False)
+        assert out == {"choices": [{"text": "```sql\nSELECT 42\n```"}]}
+
+    def test_truncates_on_stop_for_backend_parity(self, monkeypatch):
+        """LlamaCppLLM/TransformersLLM both truncate client-side on stop —
+        OllamaLLM must match so the loop sees identical text."""
+        import model_inference
+
+        self._install_fake_urlopen(monkeypatch, {"response": "SELECT 1\n\nleaked", "done": True})
+        llm = model_inference.OllamaLLM()
+        out = llm("p", max_tokens=8, stop=["\n\n"], temperature=0.0)
+        assert out == {"choices": [{"text": "SELECT 1"}]}
+
+    def test_connection_error_raises_cleanly(self, monkeypatch):
+        """A dead Ollama must fail loudly — no swallowed exceptions, never an
+        empty completion masquerading as model output."""
+        import urllib.error
+
+        import model_inference
+
+        def fake_urlopen(req, timeout=None):
+            raise urllib.error.URLError("[Errno 61] Connection refused")
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        llm = model_inference.OllamaLLM()
+        with pytest.raises(urllib.error.URLError, match="Connection refused"):
+            llm("p", max_tokens=8, stop=["\n\n"], temperature=0.0)
