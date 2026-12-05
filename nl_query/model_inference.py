@@ -178,6 +178,10 @@ BASE_MODEL_4BIT = os.environ.get("LFED_BASE_MODEL", BASE_MODEL_4BIT)
 DEFAULT_MAX_TOKENS = 256
 DEFAULT_TEMPERATURE = 0.0
 STOP_SEQUENCES = ["\n\n", "Question:", "User:", "<|im_end|>", "<|im_start|>"]
+# Two-hop tool calls emit structured JSON that may contain pretty-printed
+# blank lines or narrative strings mentioning "User:" / "Question:"; stop
+# strictly on ChatML turn boundaries so valid JSON is never truncated mid-object.
+TWO_HOP_STOP_SEQUENCES = ["<|im_end|>", "<|im_start|>"]
 
 # Thread-safe model cache and inference mutex
 _lock = threading.Lock()
@@ -273,10 +277,22 @@ class TransformersLLM:
         self.model = model
 
     def _gen_kwargs(self, max_tokens: int, temperature: float) -> dict:
-        kwargs = {
+        eos_ids: list[int] = []
+        base_eos = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(base_eos, int) and base_eos >= 0:
+            eos_ids.append(base_eos)
+        try:
+            im_end_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
+            if isinstance(im_end_id, int) and im_end_id >= 0 and im_end_id not in eos_ids:
+                eos_ids.append(im_end_id)
+        except Exception:
+            pass
+        kwargs: dict = {
             "max_new_tokens": max_tokens,
             "pad_token_id": self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
         }
+        if eos_ids:
+            kwargs["eos_token_id"] = eos_ids if len(eos_ids) > 1 else eos_ids[0]
         if temperature and temperature > 0:
             kwargs.update(do_sample=True, temperature=temperature)
         else:
@@ -303,8 +319,20 @@ class TransformersLLM:
                     **inputs, **self._gen_kwargs(max_tokens, temperature)
                 )
             new_ids = output_ids[0][inputs["input_ids"].shape[1] :]
-            text = self.tokenizer.decode(new_ids, skip_special_tokens=True)
-        text, _ = _truncate_on_stop(text, stop)
+            raw_text = self.tokenizer.decode(new_ids, skip_special_tokens=False)
+            if isinstance(raw_text, str):
+                truncated, hit = _truncate_on_stop(raw_text, stop)
+                if hit:
+                    text = truncated
+                    for sp in getattr(self.tokenizer, "all_special_tokens", None) or ():
+                        if isinstance(sp, str) and sp:
+                            text = text.replace(sp, "")
+                else:
+                    text = self.tokenizer.decode(new_ids, skip_special_tokens=True)
+                    text, _ = _truncate_on_stop(text, stop)
+            else:
+                text = self.tokenizer.decode(new_ids, skip_special_tokens=True)
+                text, _ = _truncate_on_stop(text, stop)
         return {"choices": [{"text": text}]}
 
     def _stream(
@@ -917,7 +945,7 @@ def generate_two_hop_turn(
             return llm(
                 prompt_text,
                 max_tokens=max_tokens,
-                stop=STOP_SEQUENCES,
+                stop=TWO_HOP_STOP_SEQUENCES,
                 temperature=0.0,
                 echo=False,
                 grammar=gbnf_text,
@@ -926,7 +954,7 @@ def generate_two_hop_turn(
             return llm(
                 prompt_text,
                 max_tokens=max_tokens,
-                stop=STOP_SEQUENCES,
+                stop=TWO_HOP_STOP_SEQUENCES,
                 temperature=0.0,
                 echo=False,
             )

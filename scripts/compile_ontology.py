@@ -28,6 +28,7 @@ import math
 import os
 import sqlite3
 import sys
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ import yaml
 
 DEFAULT_ARCHETYPES: dict[str, list[str]] = {
     "rate_0_1": ["KPIGrid", "CategoryBarChart", "TimeSeriesChart"],
+    "pct_0_100": ["KPIGrid", "CategoryBarChart", "TimeSeriesChart"],
     "count": ["KPIGrid", "CategoryBarChart", "DataTable"],
     "score": ["KPIGrid", "TimeSeriesChart", "CategoryBarChart"],
     "currency": ["KPIGrid", "BudgetVarianceChart", "DataTable"],
@@ -68,15 +70,20 @@ def normalize_pii(col: dict[str, Any]) -> tuple[str, bool]:
 
     if raw_pii in {"restricted", "direct", "high", "true"} or name in {
         "student_name",
+        "first_name",
+        "last_name",
         "dob",
         "date_of_birth",
         "address",
         "phone",
         "email",
+        "ssn",
+        "student_id",
+        "student_id_raw",
     }:
         return "restricted", False
 
-    if raw_pii in {"hashed", "pseudonymized"} or name.endswith("_hash"):
+    if raw_pii in {"hashed", "pseudonymized"} or name.endswith("_hash") or name == "student_key":
         return "hashed", False
 
     return "none", bool(col.get("select_ok", True))
@@ -227,7 +234,7 @@ def compile_joins(raw: dict[str, Any], valid_tables: set[str]) -> list[dict[str,
 
 def write_sqlite_bundle(bundle: dict[str, Any], db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = db_path.with_suffix(".db.tmp")
+    tmp_path = db_path.with_suffix(f".db.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     if tmp_path.exists():
         tmp_path.unlink()
 
@@ -358,7 +365,11 @@ def write_sqlite_bundle(bundle: dict[str, Any], db_path: Path) -> None:
         conn.execute("INSERT INTO concepts_fts(concepts_fts) VALUES('optimize')")
         conn.commit()
         conn.execute("VACUUM")
-    finally:
+    except BaseException:
+        conn.close()
+        tmp_path.unlink(missing_ok=True)
+        raise
+    else:
         conn.close()
 
     os.replace(tmp_path, db_path)
@@ -409,9 +420,13 @@ def compile_bundle(
     }
 
     json_out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_json = json_out.with_suffix(".json.tmp")
-    tmp_json.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_json, json_out)
+    tmp_json = json_out.with_suffix(f".json.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp_json.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_json, json_out)
+    except BaseException:
+        tmp_json.unlink(missing_ok=True)
+        raise
 
     write_sqlite_bundle(bundle, db_out)
     return bundle
