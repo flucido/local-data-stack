@@ -559,3 +559,59 @@ class TestOllamaLLMCalls:
         llm = model_inference.OllamaLLM()
         with pytest.raises(urllib.error.URLError, match="Connection refused"):
             llm("p", max_tokens=8, stop=["\n\n"], temperature=0.0)
+
+
+class TestLlamaCppKvCacheAndRecovery:
+    def test_clears_kv_cache_on_new_prompt_and_recovers_from_decode_minus_3(self):
+        events: list[str] = []
+        state = {"builds": 0, "fail_once": True}
+
+        class _FakeCtx:
+            def kv_cache_clear(self):
+                events.append("kv_cache_clear")
+
+        class _FakeLlama:
+            def __init__(self, **kwargs):
+                state["builds"] += 1
+                self.kwargs = kwargs
+                self._ctx = _FakeCtx()
+
+            def reset(self):
+                events.append("reset")
+
+            def close(self):
+                events.append("close")
+
+            def __call__(self, prompt, **kwargs):
+                if state["fail_once"] and "crash" in prompt:
+                    state["fail_once"] = False
+                    raise RuntimeError("llama_decode returned -3")
+                return {"choices": [{"text": f"OK:{len(prompt)}"}]}
+
+        from model_inference import LlamaCppLLM
+
+        wrapper = LlamaCppLLM.__new__(LlamaCppLLM)
+        wrapper._llama_cls = _FakeLlama
+        wrapper._llama_kwargs = {"model_path": "fake.gguf", "n_ctx": 4096}
+        wrapper._last_prompt = ""
+        wrapper.llm = wrapper._build_llama()
+        assert state["builds"] == 1
+
+        # First call clears KV cache (empty _last_prompt)
+        out1 = wrapper("prompt_a", max_tokens=16)
+        assert out1["choices"][0]["text"] == "OK:8"
+        assert events == ["reset", "kv_cache_clear"]
+
+        # Prefix extension (same 2-hop turn) reuses KV cache without clearing
+        events.clear()
+        out2 = wrapper("prompt_a + hop2", max_tokens=16)
+        assert out2["choices"][0]["text"] == "OK:15"
+        assert events == []
+
+        # New unrelated prompt clears KV cache; -3 triggers recreate + retry
+        events.clear()
+        out3 = wrapper("prompt_crash", max_tokens=16)
+        assert out3["choices"][0]["text"] == "OK:12"
+        assert state["builds"] == 2
+        assert "close" in events
+        assert events.count("kv_cache_clear") == 2

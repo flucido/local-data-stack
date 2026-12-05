@@ -213,11 +213,12 @@ def test_holdout_matched_fallback_stratum(tmp_path):
     strata = {row["id"]: pack.pack_for_query(row["question"]).fallback for row in _holdout()}
     fallback_ids = sorted(qid for qid, fell_back in strata.items() if fell_back)
 
-    # The design's expected ~12/30 fallback band (the pre-fix bundle
-    # matched 28/30; the fix must not starve the concept questions
-    # either). 8..14 tolerates synonym-list evolution without letting
+    # Tightened FTS matching sends non-CDE questions (GPA, student-level
+    # attendance rate, enrollment, FRPM, homeless, restraints, school_summary)
+    # to the BM25 fallback while keeping all CDE accountability & discipline
+    # anchors matched. 10..19 tolerates synonym-list evolution without letting
     # the loose-match regression back in.
-    assert 8 <= len(fallback_ids) <= 14, fallback_ids
+    assert 10 <= len(fallback_ids) <= 19, fallback_ids
 
     for question_id in ANCHOR_MATCHED_IDS:
         assert strata[question_id] is False, question_id

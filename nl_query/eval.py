@@ -212,8 +212,10 @@ def run_eval(
             "started_at": _dt.datetime.now(_dt.UTC).isoformat(),
             "test_set": str(test_set_path),
             "n_items": len(items),
+            "gguf_path": os.environ.get("LFED_GGUF_PATH"),
         }
-        print(f"📊 Eval run: device={device} items={len(items)} adapter={adapter_repo}")
+        model_label = os.environ.get("LFED_GGUF_PATH") or adapter_repo
+        print(f"📊 Eval run: device={device} items={len(items)} model={model_label}")
 
         traces_file = open(traces_path, "w") if traces_path else None
         if traces_file:
