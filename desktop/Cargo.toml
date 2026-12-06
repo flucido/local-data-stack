@@ -24,7 +24,7 @@ arrow-schema = "60"
 duckdb = { version = "1.4", default-features = false }
 http = "1.1"
 regex = "1.11"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tao = "0.30"
