@@ -16,7 +16,8 @@ flowchart TD
     subgraph Native ["Rust Host (Tao + Wry Native Shell)"]
         IPC_Bridge["Bidirectional JSON-RPC Bridge (window.ipc)"]
         Arrow_Protocol["Custom Protocol Handler ('arrow://')"]
-        Schema_Pruner["BM25 + 1-Hop FK Join Schema Pruner"]
+        Schema_Pruner["Ontology Packer (SQLite FTS5) + BM25 Fallback"]
+        SQL_Guard["Pre-Tool SQL AST & Post-Tool Arrow Guards"]
         Agent_Loop["Two-Hop + Self-Healing Agent Loop (llama-server / fallback)"]
     end
 
@@ -29,7 +30,8 @@ flowchart TD
     UI_Input -->|"window.sendRustRpc({cmd: 'run_prompt'})"| IPC_Bridge
     IPC_Bridge --> Agent_Loop
     Agent_Loop --> Schema_Pruner
-    Agent_Loop --> Silver_Gold_DuckDB
+    Agent_Loop --> SQL_Guard
+    SQL_Guard --> Silver_Gold_DuckDB
     Silver_Gold_DuckDB -->|Arrow IPC Stream| Arrow_Protocol
     Arrow_Protocol -->|fetch('arrow://query_id')| Arrow_Client
     Arrow_Client --> GenUI_Registry
@@ -45,7 +47,8 @@ An interactive, source-linked version of this hot path (question → `run_prompt
    - **Tao + Wry**: Native macOS windowing with cross-platform WebKit integration.
    - **Medallion Engine (`medallion.rs`)**: Synchronizes Bronze SQLite ACID writes (`bronze_k12.db`) into in-memory DuckDB analytical tables, then copies the K-12 education warehouse (`analytics.duckdb`) to a mode-0600 snapshot, attaches it read-only, materializes the allowed `main_core`/`main_analytics` tables with PII columns stripped, and deletes the snapshot.
    - **Zero-Copy Arrow IPC (`ipc.rs`)**: Custom `arrow://` URI protocol handler serving raw Apache Arrow binary streams directly to the frontend without JSON serialization overhead.
-   - **Two-Hop Agent Loop (`agent_loop.rs`)**: Implements the continuous ChatML conversation loop reusing in-process KV-cache across Hop 1 (SQL), Hop 1b (self-healing `BinderError` retries), and Hop 2 (dynamic GBNF Generative UI binding).
+   - **Ontology Packer & Guards (`ontology_pruner.rs`, `sql_guard.rs`, `post_tool_guard.rs`)**: Hydrates `schema/ontology_bundle.json` into an in-memory SQLite FTS5 index at startup (override with `LFED_ONTOLOGY_BUNDLE` or disable with `LFED_DISABLE_ONTOLOGY=1`). Injects compact `[METRICS]`/`[TABLES]`/`[JOINS]`/`[RULES]` context on concept-matched questions, validates Hop 1 SQL against DuckDB's native AST before execution (blocking unauthorized tables, wildcards, direct/laundered PII projections, missing required filters, missing FERPA `k >= 5` `HAVING` guards, unaggregated mart fanout, and missing `school_year` temporal joins), and verifies executed Arrow RecordBatches in memory before caching/serving them.
+   - **Two-Hop Agent Loop (`agent_loop.rs`)**: Implements the continuous ChatML conversation loop reusing in-process KV-cache across Hop 1 (SQL), Hop 1b (self-healing `OntologyGuardError` and `BinderError` retries), and Hop 2 (dynamic GBNF Generative UI binding + archetype verification).
 
 2. **Generative UI Workspace (`desktop/ui/`)**:
    - **React 19 + Vite + TypeScript**: Minimal, zero-cloud desktop application.
@@ -79,7 +82,7 @@ cargo run --manifest-path desktop/Cargo.toml
 
 **What to test as a human user** (a structured, scored version of this is [`HUMAN_TEST_PLAN.md`](./HUMAN_TEST_PLAN.md)):
 - **Ask a Question**: Type a plain-English question in the "Ask a question" box and press **Get answer** (or ⌘/Ctrl+Enter). The frontend sends `{cmd: "run_prompt", prompt}` over the Wry bridge; the Rust host runs the full two-hop agent loop (schema pruning → Hop 1 SQL → self-healing → Hop 2 GenUI) and streams the result back over `arrow://`.
-  > **Note**: `ipc.rs` routes `run_prompt` through `LocalSlmBackend`, which uses a loopback `llama-server` (default `http://127.0.0.1:8080`, override with `LFED_SLM_ENDPOINT`) when one is running, and otherwise falls back to the `DeterministicTwoHopBackend` keyword stub in `agent_loop.rs` (`mode: "deterministic_demo"`, surfaced as a "Demo Mode" badge in the header). To exercise the real model-backed engine, start llama-server with `models/lfed-lfm3-1.7b-two-hop-Q8_0.gguf` first (see the [human test plan](./HUMAN_TEST_PLAN.md) setup section). Preset scenarios are unaffected.
+  > **Note**: `ipc.rs` routes `run_prompt` through `LocalSlmBackend`, which uses a loopback `llama-server` (default `http://127.0.0.1:8080`, override with `LFED_SLM_ENDPOINT`) when one is running, and otherwise falls back to the `DeterministicTwoHopBackend` keyword stub in `agent_loop.rs` (`mode: "deterministic_demo"`, surfaced as a "Demo Mode" badge in the header). To exercise the real model-backed engine, start llama-server with `models/lfed-qwen2.5-coder-14b-two-hop-Q4_K_M.gguf` first (see the [human test plan](./HUMAN_TEST_PLAN.md) setup section). Preset scenarios are unaffected.
 - **Analytical Scenarios**: Click preset buttons (`Multi-Year School Enrollment`, `Equity Outcomes by Race`, `CDE Subgroup Accountability`).
 - **Two-Hop Protocol Inspector**: Click **"Show technical details"** to view the Hop 1 tool call and SQL, the DuckDB result summary, and the Hop 2 component payload.
 - **Zero-LLM Filter Interaction**: Click a pill or adjust a slider in the `FilterBar` and read the measured filter latency badge.

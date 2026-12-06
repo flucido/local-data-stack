@@ -219,6 +219,19 @@ impl ArrowCache {
         None
     }
 
+    pub fn remove(&self, query_id: &str) -> bool {
+        if let Ok(mut guard) = self.inner.write() {
+            if let Some(removed) = guard.entries.remove(query_id) {
+                guard.total_bytes = guard
+                    .total_bytes
+                    .saturating_sub(removed.arrow_ipc_bytes.len());
+                guard.lru_order.retain(|k| k != query_id);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.write() {
             guard.entries.clear();
@@ -381,6 +394,28 @@ impl MedallionEngine {
             );
             "#,
         )?;
+
+        // Idempotent migration for legacy local bronze_k12.db files where
+        // `bronze_cde_accountability` used `exp_total_expulsions`.
+        let mut cde_cols: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(bronze_cde_accountability)")?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in names.flatten() {
+                cde_cols.insert(name);
+            }
+        }
+        if !cde_cols.contains("ex_total_expulsions") {
+            if cde_cols.contains("exp_total_expulsions") {
+                conn.execute_batch(
+                    "ALTER TABLE bronze_cde_accountability RENAME COLUMN exp_total_expulsions TO ex_total_expulsions;",
+                )?;
+            } else {
+                conn.execute_batch(
+                    "ALTER TABLE bronze_cde_accountability ADD COLUMN ex_total_expulsions INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+        }
 
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM bronze_schools", [], |r| r.get(0))?;
@@ -1329,7 +1364,9 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), DuckDBExecutionError> {
     Ok(())
 }
 
-fn validate_sql_ast_via_duckdb(sql: &str) -> Result<(), DuckDBExecutionError> {
+/// Serialize one DuckDB SQL string into DuckDB's parsed JSON AST via an isolated
+/// in-memory connection (never touches user tables or external files).
+pub fn parse_sql_ast_json(sql: &str) -> Result<Value, DuckDBExecutionError> {
     static PARSER_DB: OnceLock<Mutex<DuckConnection>> = OnceLock::new();
     let mutex = PARSER_DB.get_or_init(|| {
         Mutex::new(DuckConnection::open_in_memory().expect("in-memory AST parser DuckDB"))
@@ -1348,11 +1385,15 @@ fn validate_sql_ast_via_duckdb(sql: &str) -> Result<(), DuckDBExecutionError> {
             error_type: "ValidationError".to_string(),
             message: format!("SQL AST serialization failed: {e}"),
         })?;
-    let ast: Value = serde_json::from_str(&raw_json).map_err(|e| DuckDBExecutionError {
+    serde_json::from_str(&raw_json).map_err(|e| DuckDBExecutionError {
         status: "error".to_string(),
         error_type: "ValidationError".to_string(),
         message: format!("SQL AST parse error: {e}"),
-    })?;
+    })
+}
+
+fn validate_sql_ast_via_duckdb(sql: &str) -> Result<(), DuckDBExecutionError> {
+    let ast = parse_sql_ast_json(sql)?;
     // Allow genuine DuckDB syntax errors (`error_type == "parser"`) to surface
     // naturally with DuckDB's Parser feedback during self-healing, while failing
     // closed on any non-serializable construct (`error_type == "not implemented"`

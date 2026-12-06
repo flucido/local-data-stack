@@ -1,7 +1,14 @@
-use crate::medallion::{DuckDBExecutionError, DuckDBResultSummary, MedallionEngine};
+use crate::medallion::{
+    extract_sql_from_input, DuckDBExecutionError, DuckDBResultSummary, MedallionEngine,
+};
+use crate::ontology_pruner::OntologyPack;
+use crate::post_tool_guard::{validate_result_rows, Provenance};
 use crate::schema_pruner::{
     compile_hop1_gbnf, compile_hop2_gbnf, format_pruned_ddl_ordered, select_top_k_tables_ordered,
     SchemaCatalog,
+};
+use crate::sql_guard::{
+    referenced_tables, validate_hop1_sql, validate_hop2_genui, GuardViolation,
 };
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -12,10 +19,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const TWO_HOP_SYSTEM_INSTRUCTIONS: &str = r#"You are a sovereign local-first analytical SQL and Generative UI agent.
-You operate in a strict Two-Hop Tool-Calling Protocol:
-- Hop 1: Emit ONLY a JSON tool call to `execute_duckdb_query` with `explanation` and a valid read-only DuckDB `sql` query (`SELECT` or `WITH`).
-- Hop 1b (if `duckdb_execution_error` is returned): Read the `Candidate bindings` hint carefully and emit a corrected `execute_duckdb_query` tool call.
-- Hop 2 (after `duckdb_result_summary` is returned): Emit ONLY a JSON tool call to `render_workspace_ui` selecting 1 to 4 components (`KPIGrid`, `TimeSeriesChart`, `CategoryBarChart`, `BudgetVarianceChart`, `DataTable`, `FilterBar`) bound strictly to the returned column names."#;
+Operate in a strict Two-Hop Tool-Calling Protocol:
+1. Hop 1: Emit a JSON tool call to `execute_duckdb_query` with `explanation` and a valid read-only DuckDB `sql` query (`SELECT` or `WITH`).
+2. Hop 1b (if `duckdb_execution_error` is returned): Read the `Candidate bindings` hint carefully and emit a corrected `execute_duckdb_query` tool call.
+3. Hop 2 (after `duckdb_result_summary` is returned): Emit a JSON tool call to `render_workspace_ui` selecting 1 to 4 canonical components (`KPIGrid`, `TimeSeriesChart`, `CategoryBarChart`, `BudgetVarianceChart`, `DataTable`, `FilterBar`) bound strictly to the returned column names.
+4. K-12 DuckDB SQL rules:
+   - Aggregate when asked for averages, totals, trends across years, or per-group breakdowns: use GROUP BY with AVG/SUM/COUNT, include all intermediate years for ranges like '2021-22' to '2023-24', and compute per-student metrics in a CTE before grouping into tiers/bands (never put AVG/SUM inside GROUP BY).
+   - On `main_analytics.mart_cde_school_accountability` (grain: 1 row per school × academic_year × reporting_category): whenever `school_name` or `cds_code` is NOT in SELECT (e.g., grouping by `academic_year`, `reporting_category_label`, `district_name`, or `county_name`), you MUST aggregate metrics with `AVG(...)`/`SUM(...)` and `GROUP BY` every non-aggregated SELECT column. Use CDE Style-A `reporting_category` codes (`TA`=All Students, `SE`=English Learners, `SS`=Socioeconomically Disadvantaged, `SD`=Students with Disabilities, `SH`=Homeless, `SF`=Foster, `RA`=Asian, `RB`=African American, `RH`=Hispanic or Latino, `RW`=White), filter `aggregate_level = 'S'` for school-level summaries, use `school_name` (never `school_id`, which is NULL), and use `hs_homeless_count` (never `hs_cumulative_enrollment`) for homeless student counts.
+   - When joining `main_core.fact_academic_records` to `dim_students` or `fact_attendance`, match both `student_id_hash` AND year (`ar.school_year = s.academic_year` / `a.academic_year`); avoid fanout from multiple discipline incidents by filtering via `student_id_hash IN (SELECT ... FROM main_core.fact_discipline ...)`; use `QUANTILE_CONT(col, p)` for percentiles or quartiles."#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerationHop {
@@ -52,6 +63,20 @@ pub struct TwoHopExecutionTrace {
     pub result_summary: DuckDBResultSummary,
     pub hop2_call: Value,
     pub total_latency_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_concepts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ontology_fallback: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ontology_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_rejections: Option<Vec<GuardViolation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_tool_violations: Option<Vec<GuardViolation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop2_ontology_valid: Option<bool>,
 }
 
 fn default_trace_mode() -> String {
@@ -91,11 +116,8 @@ pub fn append_tool_response_chatml(
     active_conversation.push_str("<|im_start|>assistant\n");
 }
 
-/// Execute the full Two-Hop + Self-Healing Agent Loop:
-///   1. Top-K Schema Pruning (`k = top_k`)
-///   2. Hop 1 SQL generation constrained by `hop1_sql.gbnf`
-///   3. In-process DuckDB execution with up to `max_retries` (default 2) Hop 1b self-healing retries
-///   4. Hop 2 Generative UI selection constrained by dynamic `compile_hop2_gbnf(output_columns)`
+/// Execute the full Two-Hop + Self-Healing Agent Loop without ontology packing
+/// (backwards-compatible entrypoint delegating to `run_two_hop_agent_loop_with_ontology`).
 pub fn run_two_hop_agent_loop(
     question: &str,
     engine: &Arc<MedallionEngine>,
@@ -104,6 +126,21 @@ pub fn run_two_hop_agent_loop(
     top_k: usize,
     max_retries: usize,
 ) -> Result<TwoHopExecutionTrace> {
+    run_two_hop_agent_loop_with_ontology(question, engine, catalog, slm, top_k, max_retries, None)
+}
+
+/// Execute the full Two-Hop + Self-Healing Agent Loop with optional concept-first
+/// ontology packing, pre-tool SQL AST guardrails, post-tool Arrow k-anonymity/rate
+/// guardrails, and Hop-2 GenUI archetype verification (Phase 3D).
+pub fn run_two_hop_agent_loop_with_ontology(
+    question: &str,
+    engine: &Arc<MedallionEngine>,
+    catalog: &SchemaCatalog,
+    slm: &dyn SlmBackend,
+    top_k: usize,
+    max_retries: usize,
+    ontology_pack: Option<&OntologyPack>,
+) -> Result<TwoHopExecutionTrace> {
     let start = Instant::now();
 
     // Step 1: Top-K Schema Pruning (<800 tokens DDL, preserving BM25 descending order)
@@ -111,11 +148,23 @@ pub fn run_two_hop_agent_loop(
     let pruned_tables: Vec<String> = pruned_ordered.iter().map(|(t, _)| t.clone()).collect();
     let pruned_ddl = format_pruned_ddl_ordered(&pruned_ordered);
 
+    // Optional Phase 3D Ontology Packing: concept-matched questions swap BM25 DDL
+    // for the certified `[METRICS]`/`[TABLES]`/`[JOINS]`/`[RULES]` block; fallback
+    // questions retain the BM25 DDL while keeping privacy/schema guards active.
+    let packed = ontology_pack.map(|pack| pack.pack_for_query(question, Some(&pruned_tables)));
+    let context_block: &str = match &packed {
+        Some(ctx) if !ctx.fallback => &ctx.prompt_block,
+        _ => &pruned_ddl,
+    };
+
     // Step 2: Assemble KV-Cached ChatML Prefix
-    let mut chatml_context = build_hop1_chatml_prefix(question, &pruned_ddl);
+    let mut chatml_context = build_hop1_chatml_prefix(question, context_block);
     let hop1_gbnf = compile_hop1_gbnf();
 
     let mut self_healing_errors: Vec<DuckDBExecutionError> = Vec::new();
+    let mut guard_rejections: Vec<GuardViolation> = Vec::new();
+    let mut post_tool_violations: Vec<GuardViolation> = Vec::new();
+    let mut final_provenance: Option<Provenance> = None;
     let mut final_hop1_call: Option<Value> = None;
     let mut cached_entry = None;
 
@@ -133,8 +182,74 @@ pub fn run_two_hop_agent_loop(
             anyhow!("Hop 1 output violated JSON grammar on attempt {attempt}: {e}")
         })?;
 
+        // Pre-tool SQL AST guard (runs BEFORE DuckDB sees the query).
+        if let Some(ref ctx) = packed {
+            let candidate_sql = parsed_hop1
+                .get("arguments")
+                .and_then(|a| a.get("sql"))
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| extract_sql_from_input(&raw_hop1));
+            let extra_tables = if ctx.fallback {
+                Some(pruned_tables.as_slice())
+            } else {
+                None
+            };
+            let guard = validate_hop1_sql(&candidate_sql, ctx, extra_tables);
+            if !guard.is_valid {
+                let feedback = guard.to_slm_feedback();
+                guard_rejections.extend(guard.violations);
+                let guard_err = DuckDBExecutionError {
+                    status: "error".to_string(),
+                    error_type: "OntologyGuardError".to_string(),
+                    message: feedback.clone(),
+                };
+                self_healing_errors.push(guard_err.clone());
+                if attempt == max_retries {
+                    return Err(anyhow!(
+                        "Ontology SQL guard rejected query after {} retries: {}",
+                        max_retries,
+                        feedback
+                    ));
+                }
+                let err_val = serde_json::to_value(&guard_err)?;
+                append_tool_response_chatml(&mut chatml_context, &raw_hop1, &err_val);
+                continue;
+            }
+        }
+
         match engine.execute_and_cache_arrow(&raw_hop1, None) {
             Ok(entry) => {
+                // Post-tool Arrow RecordBatch guard (k-anonymity + rate bounds).
+                if let Some(ref ctx) = packed {
+                    let exec_tables = referenced_tables(&entry.base_sql);
+                    let post =
+                        validate_result_rows(&entry.arrow_ipc_bytes, ctx, Some(&exec_tables));
+                    if !post.is_valid {
+                        // Evict rejected result immediately so it cannot be fetched via arrow://
+                        engine.arrow_cache.remove(&entry.query_id);
+                        let feedback = post.to_slm_feedback();
+                        post_tool_violations.extend(post.violations);
+                        let post_err = DuckDBExecutionError {
+                            status: "error".to_string(),
+                            error_type: "OntologyGuardError".to_string(),
+                            message: feedback.clone(),
+                        };
+                        self_healing_errors.push(post_err.clone());
+                        if attempt == max_retries {
+                            return Err(anyhow!(
+                                "Ontology post-tool guard rejected result after {} retries: {}",
+                                max_retries,
+                                feedback
+                            ));
+                        }
+                        let err_val = serde_json::to_value(&post_err)?;
+                        append_tool_response_chatml(&mut chatml_context, &raw_hop1, &err_val);
+                        continue;
+                    }
+                    final_provenance = Some(post.provenance);
+                }
+
                 // Append successful Hop 1 assistant turn + duckdb_result_summary onto KV cache
                 let summary_val = serde_json::to_value(&entry.summary)?;
                 append_tool_response_chatml(&mut chatml_context, &raw_hop1, &summary_val);
@@ -173,19 +288,55 @@ pub fn run_two_hop_agent_loop(
     let hop2_gbnf = compile_hop2_gbnf(&output_cols);
 
     // Step 5: Sample Hop 2 (`render_workspace_ui`) reusing the active KV-cached conversation.
-    // If the model returns invalid JSON or hallucinates a column binding, fall back safely
-    // to deterministic UI synthesis over `&entry.summary` directly.
+    // If the model returns invalid JSON, hallucinates a column binding, or picks an archetype
+    // disallowed for the matched ontology metric, fall back safely to deterministic UI synthesis.
+    let mut hop2_ontology_valid: Option<bool> = None;
     let hop2_call: Value = match slm
         .generate_with_grammar(&chatml_context, &hop2_gbnf, GenerationHop::Hop2Ui)
         .and_then(|raw_hop2| {
             let parsed: Value = serde_json::from_str(raw_hop2.trim())
                 .map_err(|e| anyhow!("Hop 2 output violated JSON grammar: {e}"))?;
             validate_hop2_column_bindings(&parsed, &output_cols)?;
+            if let Some(ref ctx) = packed {
+                let (ok, errs) = validate_hop2_genui(&parsed, ctx);
+                hop2_ontology_valid = Some(ok);
+                if !ok {
+                    return Err(anyhow!(
+                        "Hop 2 GenUI archetype rejected by ontology guard: {}",
+                        errs.join("; ")
+                    ));
+                }
+            }
             Ok(parsed)
         }) {
         Ok(valid) => valid,
         Err(_) => {
-            let fallback = synthesize_hop2_from_summary(&entry.summary);
+            let mut fallback = synthesize_hop2_from_summary(&entry.summary);
+            if let Some(ref ctx) = packed {
+                if !validate_hop2_genui(&fallback, ctx).0 {
+                    fallback = json!({
+                        "tool": "render_workspace_ui",
+                        "arguments": {
+                            "title": "Analytical Result",
+                            "narrative_summary": format!(
+                                "Showing {} rows across {} columns.",
+                                entry.summary.row_count,
+                                output_cols.len()
+                            ),
+                            "components": [
+                                {
+                                    "component": "DataTable",
+                                    "columns": if output_cols.is_empty() {
+                                        vec!["result".to_string()]
+                                    } else {
+                                        output_cols.clone()
+                                    }
+                                }
+                            ]
+                        }
+                    });
+                }
+            }
             validate_hop2_column_bindings(&fallback, &output_cols)?;
             fallback
         }
@@ -196,6 +347,31 @@ pub fn run_two_hop_agent_loop(
         hop1_mode
     } else {
         slm.active_mode().to_string()
+    };
+
+    let (
+        matched_concepts,
+        ontology_fallback,
+        ontology_tokens,
+        guard_rejections_opt,
+        post_tool_violations_opt,
+        provenance_opt,
+    ) = if let Some(ref ctx) = packed {
+        let tok_est = if ctx.fallback {
+            ((context_block.len() as f64 / 3.8).ceil() as usize).max(1)
+        } else {
+            ctx.estimated_tokens
+        };
+        (
+            Some(ctx.matched_concepts.iter().map(|c| c.id.clone()).collect()),
+            Some(ctx.fallback),
+            Some(tok_est),
+            Some(guard_rejections),
+            Some(post_tool_violations),
+            final_provenance,
+        )
+    } else {
+        (None, None, None, None, None, None)
     };
 
     Ok(TwoHopExecutionTrace {
@@ -210,6 +386,13 @@ pub fn run_two_hop_agent_loop(
         result_summary: entry.summary,
         hop2_call,
         total_latency_ms,
+        matched_concepts,
+        ontology_fallback,
+        ontology_tokens,
+        guard_rejections: guard_rejections_opt,
+        post_tool_violations: post_tool_violations_opt,
+        provenance: provenance_opt,
+        hop2_ontology_valid,
     })
 }
 
@@ -413,10 +596,17 @@ impl SlmBackend for DeterministicTwoHopBackend {
         let lower = extract_last_user_turn(chatml_prompt).to_lowercase();
         match hop {
             GenerationHop::Hop1Sql { .. } => {
-                let (explanation, sql) = if lower.contains("subgroup") || lower.contains("accountability") {
+                let (explanation, sql) = if lower.contains("subgroup")
+                    || lower.contains("accountability")
+                    || lower.contains("chronic")
+                    || lower.contains("suspension")
+                    || lower.contains("elpi")
+                    || lower.contains("elpac")
+                    || lower.contains("ela")
+                {
                     (
                         "Compare chronic absenteeism and suspension rates across CDE reporting categories in 2023-24.",
-                        "SELECT reporting_category_label, ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_chronic_absent_rate, ROUND(AVG(su_suspension_rate_pct), 2) AS avg_suspension_rate FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '2023-24' GROUP BY reporting_category_label ORDER BY avg_chronic_absent_rate DESC",
+                        "SELECT reporting_category_label, ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_chronic_absent_rate, ROUND(AVG(su_suspension_rate_pct), 2) AS avg_suspension_rate FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '2023-24' AND aggregate_level = 'S' GROUP BY reporting_category_label ORDER BY avg_chronic_absent_rate DESC",
                     )
                 } else if lower.contains("race") || lower.contains("equity") {
                     (

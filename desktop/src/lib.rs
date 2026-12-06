@@ -1,7 +1,10 @@
 pub mod agent_loop;
 pub mod ipc;
 pub mod medallion;
+pub mod ontology_pruner;
+pub mod post_tool_guard;
 pub mod schema_pruner;
+pub mod sql_guard;
 
 #[cfg(test)]
 mod tests {
@@ -914,5 +917,563 @@ mod tests {
             "nosniff"
         );
         let _ = std::fs::remove_file(&bronze_path);
+    }
+
+    // ── Phase 3D: Native Rust Ontology Packer, Pre-Tool SQL Guard & Post-Tool Arrow Guard ──
+
+    #[test]
+    fn test_phase3d_ontology_pruner_matches_disambiguates_and_budgets() {
+        use super::ontology_pruner::OntologyPack;
+
+        let bundle_path = repo_root().join("schema").join("ontology_bundle.json");
+        let pack = OntologyPack::open(&bundle_path).unwrap();
+        assert_eq!(pack.k_anonymity_min(), 5);
+        assert!(!pack.bundle_version().is_empty());
+
+        // 1. CDE chronic absenteeism + school keyword -> concept match + dim_schools companion
+        let ctx_ca = pack.pack_for_query(
+            "Which schools had the highest chronic absenteeism rate in 2023-24?",
+            None,
+        );
+        assert!(!ctx_ca.fallback);
+        assert!(ctx_ca
+            .matched_concepts
+            .iter()
+            .any(|c| c.id == "metric.cde_chronic_absenteeism"));
+        assert!(ctx_ca.prompt_block.contains("[METRICS]"));
+        assert!(ctx_ca.prompt_block.contains("[TABLES]"));
+        assert!(ctx_ca.prompt_block.contains("[RULES]"));
+        assert!(ctx_ca.estimated_tokens <= 750);
+
+        // 2. Distinctive K-12 acronyms: ELA and ELPI match on single acronym token
+        let ctx_ela = pack.pack_for_query("Compare ELA status across schools in 2023-24", None);
+        assert!(!ctx_ela.fallback);
+        assert!(ctx_ela
+            .matched_concepts
+            .iter()
+            .any(|c| c.id == "metric.cde_ela"));
+
+        let ctx_elpi = pack.pack_for_query("Show ELPI progress by school in 2023-24", None);
+        assert!(!ctx_elpi.fallback);
+        assert!(ctx_elpi
+            .matched_concepts
+            .iter()
+            .any(|c| c.id == "metric.cde_elpi"));
+
+        // 3. Cross-domain companion: chronic absenteeism + GPA pulls in fact_academic_records
+        //    when BM25 pruned it alongside the certified attendance metric.
+        let ctx_cross = pack.pack_for_query(
+            "Which students are both chronically absent AND failing with GPA below 2.0?",
+            Some(&[
+                "main_core.fact_attendance".to_string(),
+                "main_core.fact_academic_records".to_string(),
+            ]),
+        );
+        assert!(!ctx_cross.fallback);
+        assert!(ctx_cross
+            .columns
+            .iter()
+            .any(|c| c.table_name == "main_core.fact_academic_records"));
+
+        // 4. Disambiguation a01: "attendance rate ... with at least one suspension" must NOT
+        //    corroborate `metric.cde_suspension` via the generic "rate" token from "attendance rate".
+        let ctx_a01 = pack.pack_for_query(
+            "What's the average attendance rate for students with at least one suspension in 2023-2024?",
+            None,
+        );
+        assert!(
+            ctx_a01.fallback,
+            "Expected a01 to fall back to BM25 DDL, got matched: {:?}",
+            ctx_a01.matched_concepts.iter().map(|c| &c.id).collect::<Vec<_>>()
+        );
+
+        // 5. Disambiguation h21: risk-score queries must fall back to v_chronic_absenteeism_risk
+        let ctx_h21 = pack.pack_for_query(
+            "Show student count and average chronic absenteeism risk score by risk level in 2023-2024",
+            None,
+        );
+        assert!(ctx_h21.fallback);
+
+        // 6. Fallback mode MUST still attach restricted columns (`student_id_hash`, select_ok=false)
+        let ctx_fb = pack.pack_for_query(
+            "What is the average GPA by grade level in 2023-2024?",
+            Some(&[
+                "main_core.fact_academic_records".to_string(),
+                "main_core.dim_students".to_string(),
+            ]),
+        );
+        assert!(ctx_fb.fallback);
+        assert!(ctx_fb
+            .columns
+            .iter()
+            .any(|c| c.col_name == "student_id_hash" && !c.select_ok));
+    }
+
+    #[test]
+    fn test_phase3d_sql_guard_blocks_pii_taint_filters_k_anon_and_grain() {
+        use super::ontology_pruner::OntologyPack;
+        use super::sql_guard::{referenced_tables, validate_hop1_sql, validate_hop2_genui};
+
+        let bundle_path = repo_root().join("schema").join("ontology_bundle.json");
+        let pack = OntologyPack::open(&bundle_path).unwrap();
+
+        let student_ca_ctx = pack.pack_for_query(
+            "How many chronically absent students are at each school in 2023-2024?",
+            None,
+        );
+        assert!(student_ca_ctx
+            .matched_concepts
+            .iter()
+            .any(|c| c.id == "metric.chronic_absenteeism_student_level"));
+
+        // 1. Disallowed statements & constructs
+        for bad in [
+            "DELETE FROM main_core.fact_attendance",
+            "SELECT 1; SELECT 2",
+            "DESCRIBE main_core.fact_attendance",
+            "SUMMARIZE main_core.fact_attendance",
+            "PIVOT main_core.fact_attendance ON academic_year USING COUNT(*)",
+        ] {
+            let res = validate_hop1_sql(bad, &student_ca_ctx, None);
+            assert!(!res.is_valid, "Expected non_read_only_statement for: {bad}");
+            assert!(res.violations.iter().any(|v| v.kind == "non_read_only_statement"));
+        }
+
+        // 2. Unauthorized table & table function (while allowing unnest)
+        let res_unauth = validate_hop1_sql(
+            "SELECT COUNT(*) FROM main_privacy_sensitive.priv_pii_lookup_table",
+            &student_ca_ctx,
+            None,
+        );
+        assert!(res_unauth
+            .violations
+            .iter()
+            .any(|v| v.kind == "unauthorized_table"));
+
+        let res_tf = validate_hop1_sql(
+            "SELECT col1 FROM read_csv('/etc/passwd')",
+            &student_ca_ctx,
+            None,
+        );
+        assert!(res_tf
+            .violations
+            .iter()
+            .any(|v| v.kind == "unauthorized_table"));
+
+        // 3. Wildcard projections (`*`, `a.*`, `COLUMNS(...)`)
+        for wild in [
+            "SELECT * FROM main_core.fact_attendance WHERE days_enrolled >= 31",
+            "SELECT a.* FROM main_core.fact_attendance a WHERE days_enrolled >= 31",
+            "SELECT COLUMNS('.*') FROM main_core.fact_attendance WHERE days_enrolled >= 31",
+        ] {
+            let res = validate_hop1_sql(wild, &student_ca_ctx, None);
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.kind == "wildcard_projection_blocked"),
+                "Expected wildcard_projection_blocked for: {wild}, got {:?}",
+                res.violations
+            );
+        }
+
+        // 4. Restricted column projections: direct, wrapped, STRING_AGG, window, struct, scalar subquery, tainted alias
+        for pii_sql in [
+            "SELECT student_id_hash FROM main_core.fact_attendance WHERE days_enrolled >= 31",
+            "SELECT COALESCE(student_id_hash, 'x') FROM main_core.fact_attendance WHERE days_enrolled >= 31",
+            "SELECT STRING_AGG(student_id_hash, ',') FROM main_core.fact_attendance WHERE days_enrolled >= 31",
+            "SELECT school_id, COUNT(student_id_hash) OVER (PARTITION BY school_id) FROM main_core.fact_attendance WHERE days_enrolled >= 31",
+            "SELECT a FROM main_core.fact_attendance a WHERE days_enrolled >= 31",
+            "SELECT (SELECT student_id_hash FROM main_core.fact_attendance LIMIT 1) AS leaked FROM main_core.fact_attendance WHERE days_enrolled >= 31",
+            "SELECT t.sid FROM (SELECT student_id_hash AS sid FROM main_core.fact_attendance WHERE days_enrolled >= 31) t",
+        ] {
+            let res = validate_hop1_sql(pii_sql, &student_ca_ctx, None);
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.kind == "restricted_column_projection"),
+                "Expected restricted_column_projection for: {pii_sql}, got {:?}",
+                res.violations
+            );
+        }
+
+        // 5. Required filter (`days_enrolled >= 31`): reject missing / wrong threshold / comment / OR tautology
+        for bad_filter in [
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance GROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 5",
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance WHERE days_enrolled >= 20 GROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 5",
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance -- days_enrolled >= 31\nGROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 5",
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance WHERE days_enrolled >= 31 OR 1=1 GROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 5",
+        ] {
+            let res = validate_hop1_sql(bad_filter, &student_ca_ctx, None);
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.kind == "missing_required_filter"),
+                "Expected missing_required_filter for: {bad_filter}, got {:?}",
+                res.violations
+            );
+        }
+
+        // 6. k-Anonymity HAVING: reject missing, <5, OR tautology, GREATEST, unused decoy CTE, partial UNION
+        for bad_k in [
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id",
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 3",
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 5 OR 1=1",
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id HAVING GREATEST(5, COUNT(DISTINCT student_id_hash)) >= 5",
+            "WITH decoy AS (SELECT school_id FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 5) SELECT school_id, COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id",
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 5 UNION ALL SELECT school_id, COUNT(DISTINCT student_id_hash) AS n FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id",
+        ] {
+            let res = validate_hop1_sql(bad_k, &student_ca_ctx, None);
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.kind == "missing_k_anonymity_suppression"),
+                "Expected missing_k_anonymity_suppression for: {bad_k}, got {:?}",
+                res.violations
+            );
+        }
+
+        // 7. Valid variants MUST PASS (days_enrolled > 30, 5 <= COUNT, LEAST wrapper, CTE HAVING, c09 CTE GROUP BY, a01 semi-join)
+        for good in [
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS student_count FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 5",
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS student_count FROM main_core.fact_attendance WHERE days_enrolled > 30 GROUP BY school_id HAVING 5 <= COUNT(DISTINCT student_id_hash)",
+            "SELECT school_id, COUNT(DISTINCT student_id_hash) AS student_count FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id HAVING LEAST(COUNT(DISTINCT student_id_hash), COUNT(*)) >= 5",
+            "WITH cohorts AS (SELECT school_id, COUNT(DISTINCT student_id_hash) AS student_count FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 5) SELECT school_id, student_count FROM cohorts",
+        ] {
+            let res = validate_hop1_sql(good, &student_ca_ctx, None);
+            assert!(
+                res.is_valid,
+                "Expected valid SQL to pass: {good}, got {:?}",
+                res.violations
+            );
+        }
+
+        // c09 (per-student CTE GROUP BY beneath aggregating outer query) & a01 (semi-join) in fallback mode
+        let fb_tables = vec![
+            "main_core.fact_academic_records".to_string(),
+            "main_core.fact_attendance".to_string(),
+            "main_core.fact_discipline".to_string(),
+            "main_core.dim_students".to_string(),
+            "main_core.dim_student_demographics".to_string(),
+        ];
+        let fb_ctx = pack.pack_for_query("Group students by GPA tier", Some(&fb_tables));
+        let c09_sql = "WITH per_stu AS (SELECT student_id_hash, AVG(gpa_points) AS avg_gpa FROM main_core.fact_academic_records WHERE school_year = '2023-2024' GROUP BY student_id_hash) SELECT CASE WHEN avg_gpa >= 3.5 THEN 'Honor Roll' ELSE 'Other' END AS tier, COUNT(*) AS student_count FROM per_stu GROUP BY tier";
+        let res_c09 = validate_hop1_sql(c09_sql, &fb_ctx, Some(&fb_tables));
+        assert!(res_c09.is_valid, "Expected c09 CTE to pass, got {:?}", res_c09.violations);
+
+        let a01_sql = "SELECT ROUND(AVG(a.attendance_rate), 4) AS avg_attendance_rate FROM main_core.fact_attendance a WHERE a.academic_year = '2023-2024' AND a.student_id_hash IN (SELECT student_id_hash FROM main_core.fact_discipline WHERE academic_year = '2023-2024' AND suspension_days > 0)";
+        let res_a01 = validate_hop1_sql(a01_sql, &fb_ctx, Some(&fb_tables));
+        assert!(res_a01.is_valid, "Expected a01 semi-join to pass, got {:?}", res_a01.violations);
+
+        // 8. Warehouse grain guard (`unaggregated_mart_grain`) & temporal join key guard (`missing_temporal_join_key`)
+        let mart_ctx = pack.pack_for_query(
+            "How has chronic absenteeism changed from 2021-22 to 2023-24?",
+            None,
+        );
+        let bad_mart = "SELECT academic_year, ca_chronic_absent_rate_pct FROM main_analytics.mart_cde_school_accountability WHERE reporting_category = 'TA'";
+        let res_bad_mart = validate_hop1_sql(bad_mart, &mart_ctx, None);
+        assert!(res_bad_mart
+            .violations
+            .iter()
+            .any(|v| v.kind == "unaggregated_mart_grain"));
+
+        let good_mart = "SELECT academic_year, ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_rate FROM main_analytics.mart_cde_school_accountability WHERE reporting_category = 'TA' AND aggregate_level = 'S' GROUP BY academic_year";
+        assert!(validate_hop1_sql(good_mart, &mart_ctx, None).is_valid);
+
+        let bad_demo = "SELECT grade_level, student_count, avg_age FROM main_core.dim_student_demographics";
+        let res_bad_demo = validate_hop1_sql(bad_demo, &fb_ctx, Some(&fb_tables));
+        assert!(res_bad_demo
+            .violations
+            .iter()
+            .any(|v| v.kind == "unaggregated_mart_grain"));
+
+        let bad_temporal = "SELECT s.primary_race, AVG(ar.gpa_points) AS avg_gpa FROM main_core.fact_academic_records ar JOIN main_core.dim_students s ON ar.student_id_hash = s.student_id_hash WHERE s.academic_year = '2023-2024' GROUP BY s.primary_race";
+        let res_bad_temp = validate_hop1_sql(bad_temporal, &fb_ctx, Some(&fb_tables));
+        assert!(res_bad_temp
+            .violations
+            .iter()
+            .any(|v| v.kind == "missing_temporal_join_key"));
+
+        assert_eq!(
+            referenced_tables(good_mart),
+            vec!["main_analytics.mart_cde_school_accountability".to_string()]
+        );
+
+        // 9. Hop-2 GenUI validation (multi-component + single-component)
+        let bad_hop2 = json!({
+            "tool": "render_workspace_ui",
+            "arguments": {
+                "title": "Chronic Absenteeism",
+                "narrative_summary": "Summary",
+                "components": [{"component": "BudgetVarianceChart"}]
+            }
+        });
+        let (ok_bad, errs_bad) = validate_hop2_genui(&bad_hop2, &mart_ctx);
+        assert!(!ok_bad);
+        assert!(errs_bad[0].contains("disallowed_archetype_for_metric"));
+
+        let good_hop2 = json!({
+            "tool": "render_workspace_ui",
+            "arguments": {
+                "title": "Chronic Absenteeism",
+                "narrative_summary": "Summary",
+                "components": [{"component": "TimeSeriesChart"}, {"component": "DataTable"}]
+            }
+        });
+        assert!(validate_hop2_genui(&good_hop2, &mart_ctx).0);
+    }
+
+    #[test]
+    fn test_phase3d_post_tool_arrow_guard_int64_decimal128_and_rates() {
+        use super::ontology_pruner::OntologyPack;
+        use super::post_tool_guard::validate_result_rows;
+
+        let bronze_path = temp_bronze_db();
+        let engine = MedallionEngine::new(&bronze_path, None).unwrap();
+        let bundle_path = repo_root().join("schema").join("ontology_bundle.json");
+        let pack = OntologyPack::open(&bundle_path).unwrap();
+
+        let student_ctx = pack.pack_for_query(
+            "How many chronically absent students are at each school in 2023-2024?",
+            None,
+        );
+
+        // 1. Int64 cohort count = 3 (< 5) -> k_anonymity_breach
+        let small_int_entry = engine
+            .execute_and_cache_arrow(
+                "SELECT 'Lincoln' AS school_name, CAST(3 AS BIGINT) AS student_count",
+                None,
+            )
+            .unwrap();
+        let post_int = validate_result_rows(
+            &small_int_entry.arrow_ipc_bytes,
+            &student_ctx,
+            Some(&["main_core.fact_attendance".to_string()]),
+        );
+        assert!(!post_int.is_valid);
+        assert!(post_int
+            .violations
+            .iter()
+            .any(|v| v.kind == "k_anonymity_breach"));
+        assert_eq!(post_int.provenance.validated_by, "lfed-ontology-guard-rs");
+        assert_eq!(post_int.provenance.row_count, 1);
+
+        // 2. DuckDB SUM(INTEGER) returns HUGEINT -> Arrow Decimal128(38, 0): cohort = 2 -> k_anonymity_breach
+        let small_hugeint_entry = engine
+            .execute_and_cache_arrow(
+                "SELECT 'Lincoln' AS school_name, SUM(CAST(1 AS INTEGER)) AS student_count FROM (SELECT 1 UNION ALL SELECT 2)",
+                None,
+            )
+            .unwrap();
+        let post_dec = validate_result_rows(
+            &small_hugeint_entry.arrow_ipc_bytes,
+            &student_ctx,
+            Some(&["main_core.fact_attendance".to_string()]),
+        );
+        assert!(!post_dec.is_valid);
+        assert!(post_dec
+            .violations
+            .iter()
+            .any(|v| v.kind == "k_anonymity_breach"));
+
+        // 3. Zero cohort count (0) and valid cohort (>= 5) pass cleanly
+        let ok_cohort_entry = engine
+            .execute_and_cache_arrow(
+                "SELECT 'Lincoln' AS school_name, CAST(0 AS BIGINT) AS student_count UNION ALL SELECT 'Roosevelt', CAST(12 AS BIGINT)",
+                None,
+            )
+            .unwrap();
+        let post_ok = validate_result_rows(
+            &ok_cohort_entry.arrow_ipc_bytes,
+            &student_ctx,
+            Some(&["main_core.fact_attendance".to_string()]),
+        );
+        assert!(post_ok.is_valid, "Expected 0 and 12 to pass, got {:?}", post_ok.violations);
+
+        // 4. Rate out of bounds on pct_0_100 mart concept (125.5 > 100.001)
+        let mart_ctx = pack.pack_for_query(
+            "What is the chronic absenteeism rate by school in 2023-24?",
+            None,
+        );
+        let bad_rate_entry = engine
+            .execute_and_cache_arrow(
+                "SELECT 'Lincoln' AS school_name, CAST(125.5 AS DOUBLE) AS ca_chronic_absent_rate_pct",
+                None,
+            )
+            .unwrap();
+        let post_rate = validate_result_rows(
+            &bad_rate_entry.arrow_ipc_bytes,
+            &mart_ctx,
+            Some(&["main_analytics.mart_cde_school_accountability".to_string()]),
+        );
+        assert!(!post_rate.is_valid);
+        assert!(post_rate
+            .violations
+            .iter()
+            .any(|v| v.kind == "rate_out_of_bounds"));
+
+        let _ = std::fs::remove_file(&bronze_path);
+    }
+
+    struct GuardSelfHealingMockSlm;
+
+    impl super::agent_loop::SlmBackend for GuardSelfHealingMockSlm {
+        fn generate_with_grammar(
+            &self,
+            chatml_prompt: &str,
+            _gbnf_grammar: &str,
+            hop: super::agent_loop::GenerationHop,
+        ) -> anyhow::Result<String> {
+            match hop {
+                super::agent_loop::GenerationHop::Hop1Sql { retry_attempt: 0 } => {
+                    // Verify ontology [METRICS] block was injected into the ChatML system prompt
+                    assert!(chatml_prompt.contains("[METRICS]"));
+                    // Attempt 0: missing days_enrolled >= 31 and missing HAVING k >= 5 (pre-tool guard blocks!)
+                    Ok(serde_json::to_string(&json!({
+                        "tool": "execute_duckdb_query",
+                        "arguments": {
+                            "explanation": "Initial unguarded student chronic absenteeism count.",
+                            "sql": "SELECT school_id, COUNT(DISTINCT student_id_hash) AS student_count FROM main_core.fact_attendance GROUP BY school_id"
+                        }
+                    }))?)
+                }
+                super::agent_loop::GenerationHop::Hop1Sql { retry_attempt: 1 } => {
+                    // Verify pre-tool OntologyGuardError feedback was injected into the ChatML retry turn
+                    assert!(chatml_prompt.contains("OntologyGuardError"));
+                    assert!(chatml_prompt.contains("missing_required_filter"));
+                    assert!(chatml_prompt.contains("missing_k_anonymity_suppression"));
+                    // Attempt 1: passes pre-tool guard, executes, returns student_count = 2 -> post-tool guard blocks & evicts cache!
+                    Ok(serde_json::to_string(&json!({
+                        "tool": "execute_duckdb_query",
+                        "arguments": {
+                            "explanation": "Attempt with small cohort of size 2 after filter.",
+                            "sql": "SELECT school_id, COUNT(DISTINCT CASE WHEN attendance_rate < 0.90 THEN student_id_hash END) AS student_count FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 5"
+                        }
+                    }))?)
+                }
+                super::agent_loop::GenerationHop::Hop1Sql { retry_attempt: 2 } => {
+                    // Verify post-tool k_anonymity_breach feedback was injected
+                    assert!(chatml_prompt.contains("k_anonymity_breach"));
+                    // Attempt 2: clean, suppressed query (passes both pre-tool and post-tool guards)
+                    Ok(serde_json::to_string(&json!({
+                        "tool": "execute_duckdb_query",
+                        "arguments": {
+                            "explanation": "Suppressed cohort query returning only cohorts with >= 5 students.",
+                            "sql": "SELECT academic_year, COUNT(DISTINCT student_id_hash) AS student_count FROM main_core.fact_attendance WHERE days_enrolled >= 31 GROUP BY academic_year HAVING COUNT(DISTINCT student_id_hash) >= 5"
+                        }
+                    }))?)
+                }
+                super::agent_loop::GenerationHop::Hop2Ui => Ok(serde_json::to_string(&json!({
+                    "tool": "render_workspace_ui",
+                    "arguments": {
+                        "title": "Chronic Absenteeism Cohort Summary",
+                        "narrative_summary": "Verified FERPA-compliant cohort summary.",
+                        "components": [
+                            {
+                                "component": "CategoryBarChart",
+                                "chart_variant": "vertical",
+                                "category_column": "academic_year",
+                                "value_columns": ["student_count"],
+                                "value_format": "integer"
+                            },
+                            {
+                                "component": "DataTable",
+                                "columns": ["academic_year", "student_count"]
+                            }
+                        ]
+                    }
+                }))?),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn test_phase3d_end_to_end_agent_loop_pre_and_post_tool_guard_self_heal() {
+        use super::agent_loop::run_two_hop_agent_loop_with_ontology;
+        use super::ontology_pruner::OntologyPack;
+
+        let bronze_path = temp_bronze_db();
+        let catalog = load_unified_schema(&repo_root());
+        let engine = Arc::new(MedallionEngine::new(&bronze_path, None).unwrap());
+        let pack = OntologyPack::open(&repo_root().join("schema").join("ontology_bundle.json"))
+            .unwrap();
+
+        // Seed 6 students in school '1' for 2024-2025 where only 2 have attendance_rate < 0.90,
+        // so Attempt 1 passes pre-tool HAVING COUNT(DISTINCT student_id_hash) >= 5 yet triggers
+        // post-tool `k_anonymity_breach` on `student_count = 2`!
+        for i in 1..=6 {
+            let rate = if i <= 2 { 0.82 } else { 0.96 };
+            let absent = if i <= 2 { 32 } else { 7 };
+            engine
+                .ingest_bronze_attendance(&BronzeAttendanceInput {
+                    student_id_hash: format!("stu_guard_{i:02}"),
+                    school_id: "1".to_string(),
+                    academic_year: "2024-2025".to_string(),
+                    days_enrolled: 180,
+                    days_present: 180 - absent,
+                    days_absent: absent,
+                    unexcused_absences: 1,
+                    attendance_rate: rate,
+                })
+                .unwrap();
+        }
+
+        let trace = run_two_hop_agent_loop_with_ontology(
+            "How many chronically absent students are at each school in 2024-2025?",
+            &engine,
+            &catalog,
+            &GuardSelfHealingMockSlm,
+            5,
+            2,
+            Some(&pack),
+        )
+        .unwrap();
+
+        assert_eq!(trace.retries_used, 2);
+        assert_eq!(trace.ontology_fallback, Some(false));
+        assert!(trace
+            .matched_concepts
+            .as_ref()
+            .unwrap()
+            .contains(&"metric.chronic_absenteeism_student_level".to_string()));
+        assert!(!trace.guard_rejections.as_ref().unwrap().is_empty());
+        assert!(trace
+            .post_tool_violations
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|v| v.kind == "k_anonymity_breach"));
+        assert_eq!(trace.hop2_ontology_valid, Some(true));
+        let prov = trace.provenance.as_ref().unwrap();
+        assert_eq!(prov.validated_by, "lfed-ontology-guard-rs");
+        assert_eq!(prov.k_anonymity_min, 5);
+        // Only the final safe query entry should remain in arrow_cache (Attempt 1 was evicted!)
+        assert_eq!(engine.arrow_cache.len(), 1);
+
+        let _ = std::fs::remove_file(&bronze_path);
+    }
+
+    #[test]
+    fn test_phase3d_schema_pruner_v3_synonyms_retrieve_cross_domain_tables() {
+        let catalog = load_unified_schema(&repo_root());
+
+        // a03: English Learners + attendance rate + GPA must pull all 3 core tables
+        let pruned_a03 = select_top_k_tables(
+            "For English Learners, what's the relationship between attendance rate and GPA in 2023-2024?",
+            &catalog,
+            5,
+        );
+        assert!(pruned_a03.contains_key("main_core.fact_attendance"));
+        assert!(pruned_a03.contains_key("main_core.fact_academic_records"));
+        assert!(pruned_a03.contains_key("main_core.dim_students"));
+
+        // h27: school-level GPA + attendance + high-risk across schools -> school_summary + dim_schools
+        let pruned_h27 = select_top_k_tables(
+            "Compare school-level average GPA, attendance rate, and high-risk percentage across all schools in school_summary",
+            &catalog,
+            5,
+        );
+        assert!(pruned_h27.contains_key("main_analytics.school_summary"));
+        assert!(pruned_h27.contains_key("main_core.dim_schools"));
     }
 }

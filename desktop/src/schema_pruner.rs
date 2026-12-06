@@ -100,23 +100,24 @@ fn domain_synonyms(token: &str) -> &'static [&'static str] {
         "meal" | "lunch" | "poverty" | "frpm" | "disadvantaged" => &[
             "frpm",
             "free_reduced_lunch_flag",
-            "sed_status",
+            "economically_disadvantaged",
             "frpm_free_pct_k12",
             "mart_cde_school_accountability",
             "reporting_category",
             "ss",
-            "sed",
         ],
         "homeless" | "dwelling" | "shelter" => &[
             "homeless_flag",
             "hs_homeless_count",
             "hs_shelters_pct",
             "mart_cde_school_accountability",
+            "sh",
         ],
         "foster" => &[
             "foster_care_flag",
             "reporting_category",
             "mart_cde_school_accountability",
+            "sf",
         ],
         "hispanic" | "race" | "ethnicity" | "equity" => &[
             "reporting_category",
@@ -126,17 +127,17 @@ fn domain_synonyms(token: &str) -> &'static [&'static str] {
             "v_equity_outcomes_by_demographics",
             "rh",
         ],
-        "english" | "learner" | "ell" | "elpac" | "elpi" | "reclassified" => &[
+        "english" | "learner" | "learners" | "ell" | "elpac" | "elpi" | "reclassified" => &[
             "ell_status",
             "home_language",
             "reporting_category",
             "se",
-            "el",
+            "english_learner",
+            "dim_students",
             "dim_student_demographics",
             "mart_cde_school_accountability",
         ],
-        "sped" | "disability" | "disabilities" | "iep" => &[
-            "sped_status",
+        "sped" | "special" | "disability" | "disabilities" | "iep" => &[
             "special_education_flag",
             "dim_students",
             "dim_student_demographics",
@@ -146,30 +147,41 @@ fn domain_synonyms(token: &str) -> &'static [&'static str] {
         "wellbeing" | "risk" => &[
             "v_wellbeing_risk_profiles",
             "v_chronic_absenteeism_risk",
+            "school_summary",
+            "pct_high_risk",
             "risk_level",
             "risk_score",
         ],
-        "gpa" | "grade" | "course" => &[
+        "gpa" | "academic" => &[
+            "fact_academic_records",
+            "fact_academic_records",
+            "gpa_points",
+            "school_year",
+            "course_id",
+            "is_passing",
+            "avg_gpa",
+        ],
+        "grade" | "course" | "failing" => &[
             "fact_academic_records",
             "gpa_points",
             "grade_level",
             "course_id",
             "is_passing",
-            "school_summary",
-            "equity_by_race",
+            "dim_students",
         ],
         "caspp" | "caaspp" | "sbac" | "assessment" | "math" | "ela" | "proficiency" => &[
             "mart_cde_school_accountability",
             "sbac_pct_standard_met_above",
             "sbac_mean_scale_score",
-            "ela_dfs",
-            "math_dfs",
+            "ela_currstatus",
+            "ela_status",
         ],
-        "school" | "district" | "county" => &[
+        "school" | "schools" | "district" | "county" => &[
             "dim_schools",
             "school_summary",
             "mart_cde_school_accountability",
             "school_name",
+            "school_id",
             "county_name",
             "district_name",
         ],
@@ -340,12 +352,12 @@ pub fn score_tables_bm25(question: &str, catalog: &SchemaCatalog) -> Vec<(String
                 .unwrap_or(0);
             let is_anchor = top_anchors.contains(&t_name);
             let mut fk_boost = if shared_count > 0 && !is_anchor {
-                0.4 * (shared_count as f64)
+                1.5 * (shared_count as f64)
             } else {
                 0.0
             };
             if shared_count > 0 && (t_name.contains(".dim_") || t_name.starts_with("dim_")) {
-                fk_boost += 0.5;
+                fk_boost += 2.5;
             }
             (t_name, ((base_score + fk_boost) * 10000.0).round() / 10000.0)
         })
@@ -397,6 +409,10 @@ pub fn format_pruned_ddl_ordered(pruned: &[(String, Vec<TableColumn>)]) -> Strin
                         .map(|s| format!("'{s}'"))
                         .collect();
                     base.push_str(&format!(" [e.g. {}]", samples.join(", ")));
+                }
+                let desc = c.description.trim();
+                if !desc.is_empty() {
+                    base.push_str(&format!(" ({desc})"));
                 }
                 base
             })
