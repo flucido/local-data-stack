@@ -1,5 +1,6 @@
-use crate::agent_loop::{run_two_hop_agent_loop, LocalSlmBackend};
+use crate::agent_loop::{run_two_hop_agent_loop_with_ontology, LocalSlmBackend};
 use crate::medallion::{BronzeAttendanceInput, FilterSpec, MedallionEngine};
+use crate::ontology_pruner::OntologyPack;
 use crate::schema_pruner::{
     compile_hop1_gbnf, compile_hop2_gbnf, format_pruned_ddl_ordered, select_top_k_tables_ordered,
     SchemaCatalog,
@@ -61,6 +62,15 @@ pub fn handle_ipc_message(
     engine: &Arc<MedallionEngine>,
     catalog: &SchemaCatalog,
 ) -> Value {
+    handle_ipc_message_with_ontology(raw_json, engine, catalog, None)
+}
+
+pub fn handle_ipc_message_with_ontology(
+    raw_json: &str,
+    engine: &Arc<MedallionEngine>,
+    catalog: &SchemaCatalog,
+    ontology_pack: Option<&OntologyPack>,
+) -> Value {
     let parsed_val: Value = match serde_json::from_str(raw_json) {
         Ok(v) => v,
         Err(e) => {
@@ -96,13 +106,14 @@ pub fn handle_ipc_message(
             max_retries,
         } => {
             let slm = LocalSlmBackend::from_env();
-            match run_two_hop_agent_loop(
+            match run_two_hop_agent_loop_with_ontology(
                 &prompt,
                 engine,
                 catalog,
                 &slm,
                 top_k.unwrap_or(5).clamp(1, 12),
                 max_retries.unwrap_or(2).min(4),
+                ontology_pack,
             ) {
                 Ok(trace) => {
                     let mut val =

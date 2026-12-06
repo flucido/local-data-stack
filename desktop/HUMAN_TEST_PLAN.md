@@ -2,7 +2,8 @@
 
 A repeatable, scored manual test script for the native desktop app's **model-backed query
 engine**: you type plain-English questions, the two-hop agent loop generates SQL with the
-local LFM3 model, executes it against DuckDB, and renders a Generative UI workspace.
+local fine-tuned Qwen2.5-Coder-14B model, validates it through the Rust ontology/FERPA guards,
+executes it against DuckDB, and renders a Generative UI workspace.
 
 - **Who runs it**: a human at the app window (black-box; no devtools needed).
 - **How long**: core run ≈ 15–20 minutes.
@@ -33,38 +34,43 @@ holdout questions.
 
 ```
 Question typed → window.sendRustRpc({cmd: "run_prompt"})
-  → BM25 top-5 schema pruning (20-table catalog from training/training_schema.json;
+  → Concept-first ontology packing (schema/ontology_bundle.json in-memory FTS5)
+    with BM25 top-5 fallback (12-table catalog from training/training_schema.json;
     categorical/year columns grounded with live DuckDB sample values)
   → Hop 1: model emits JSON tool call execute_duckdb_query (GBNF-constrained)
-  → DuckDB executes (in-memory medallion engine; up to 2 self-healing retries)
+  → Pre-tool SQL AST guard (sql_guard.rs) → DuckDB executes → Post-tool Arrow guard (post_tool_guard.rs)
+    (up to 2 self-healing retries on OntologyGuardError or DuckDB BinderError)
   → Hop 2: model emits render_workspace_ui with 1–4 components bound to result columns
   → arrow:// stream → workspace renders
 ```
 
 - **Model server**: `llama-server` on `127.0.0.1:8080` serving
-  `models/lfed-lfm3-1.7b-two-hop-Q8_0.gguf` (full fine-tune of LFM3-1.7B on 3,000
-  two-hop K-12 trajectories; temperature 0, GBNF grammar, 384-token budget per hop).
+  `models/lfed-qwen2.5-coder-14b-two-hop-Q4_K_M.gguf` (calibrated Qwen2.5-Coder-14B Q4_K_M
+  trained on 3,227 guard-aware two-hop K-12 trajectories; temperature 0, GBNF grammar,
+  `-c 4096 -ngl 99 -fa on` so the 8.4 GB model + KV cache fits comfortably on 16 GB Apple Silicon).
 - **Zero Network Egress**: only loopback plain-HTTP endpoints are accepted. Anything
   else (https, non-loopback host) falls back to the keyword-stub backend and the Demo Mode badge.
-- **Local data reality**: the catalog advertises 20 tables (`main_core`,
-  `main_analytics`, `main_staging`). The in-memory engine materializes the bronze sample
-  (8 students, 16 school-summary rows, 10 equity rows, 7 accountability rows) plus
-  privacy-filtered copies of populated warehouse tables. SQL that references a
-  catalog table which is not materialized locally will fail with a Binder/Catalog
-  error — **that is a legitimate outcome to record, not a setup problem**.
+- **Local data reality**: the catalog exposes 12 warehouse tables (`main_core`,
+  `main_analytics`; `main_staging` and `main_privacy_sensitive` are excluded). The in-memory
+  engine materializes privacy-filtered copies of the populated DuckDB warehouse tables (when
+  `oss_framework/data/analytics.duckdb` is present) plus the Bronze SQLite sample.
+- **Ontology guardrails**: enabled by default from `schema/ontology_bundle.json`
+  (override via `LFED_ONTOLOGY_BUNDLE` or opt out for A/B comparison with
+  `LFED_DISABLE_ONTOLOGY=1`).
 
-**Baseline expectations.** The in-process holdout eval of this model family (30
-questions, bf16, `training/holdout_results.json`): 4/30 SQL executed first-pass,
-4/30 after self-healing, 5 hard errors, 25/30 valid Hop-2 UI layouts. Expect a realistic
-mix of clean answers, retries, and visible failures. The point is to measure the
-desktop-integrated reality, not to demand all-pass.
+**Baseline expectations.** The 30-question live Metal A/B eval of this 14B Q4_K_M checkpoint
+with ontology guardrails achieved **10/30 execution match** (**10/27 = 37.0%** vs **4/27 = 14.8%**
+baseline excluding the pre-declared semantic-ambiguity class), **3/30 self-healed recoveries**,
+**0/27 pre-tool or post-tool privacy breaches**, and **27/27 (100%) valid Hop-2 UI layouts**.
+Expect clean answers on standard aggregates, CDE marts, and multi-table joins, with occasional
+self-healing retries visible via elevated latency.
 
 ## Setup (unscored checklist)
 
 ```bash
 # 1. Start the model server (from repo root)
-llama-server -m models/lfed-lfm3-1.7b-two-hop-Q8_0.gguf \
-  --host 127.0.0.1 --port 8080 -c 8192 -ngl 99 --alias lfed-two-hop
+llama-server -m models/lfed-qwen2.5-coder-14b-two-hop-Q4_K_M.gguf \
+  --host 127.0.0.1 --port 8080 -c 4096 -ngl 99 -fa on --alias lfed-two-hop
 
 # 2. Confirm it is healthy
 curl -sf http://127.0.0.1:8080/health && echo " ok"
@@ -140,8 +146,7 @@ workspace before scoring.
 #### B3 — Multi-year trend
 - **Type:** `How has chronic absenteeism changed from 2021-22 to 2023-24?`
 - **Exercises:** temporal comparison across academic years.
-- **Likely SQL:** year-filtered aggregate on `main_analytics.mart_cde_school_accountability`
-  or `main_staging.stg_cde__chronic_absenteeism`.
+- **Likely SQL:** year-filtered aggregate (`AVG(ca_chronic_absent_rate_pct)` + `GROUP BY academic_year`) on `main_analytics.mart_cde_school_accountability`.
 - **Expect:** a time-series chart with `academic_year` on the X axis.
 
 #### B4 — Categorical bucketing
@@ -297,8 +302,8 @@ Copy this into `desktop/test-runs/YYYY-MM-DD-<tester>.md` and fill it in during 
 # Desktop human test run — YYYY-MM-DD
 
 - Tester: <name>
-- Model: models/lfed-lfm3-1.7b-two-hop-Q8_0.gguf
-- llama-server: <version> — flags: -c 8192 -ngl 99 (port 8080)
+- Model: models/lfed-qwen2.5-coder-14b-two-hop-Q4_K_M.gguf
+- llama-server: <version> — flags: -c 4096 -ngl 99 -fa on (port 8080)
 - App commit: <git rev-parse --short HEAD>
 - Mode confirmed real (A3): yes/no
 

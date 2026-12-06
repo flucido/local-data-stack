@@ -1,12 +1,13 @@
 use anyhow::Result;
 use local_data_stack_desktop::ipc::{
-    build_webview_html_from_dist, handle_arrow_protocol_request, handle_ipc_message,
+    build_webview_html_from_dist, handle_arrow_protocol_request, handle_ipc_message_with_ontology,
     is_allowed_webview_navigation,
 };
 use local_data_stack_desktop::medallion::MedallionEngine;
+use local_data_stack_desktop::ontology_pruner::OntologyPack;
 use local_data_stack_desktop::schema_pruner::load_unified_schema;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -24,6 +25,31 @@ fn resolve_repo_root() -> PathBuf {
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest.parent().unwrap_or(&manifest).to_path_buf()
+}
+
+fn load_optional_ontology_pack(repo_root: &Path) -> Option<OntologyPack> {
+    if let Ok(disabled) = env::var("LFED_DISABLE_ONTOLOGY") {
+        let lower = disabled.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "1" | "true" | "yes") {
+            return None;
+        }
+    }
+    let bundle_path = env::var("LFED_ONTOLOGY_BUNDLE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| repo_root.join("schema").join("ontology_bundle.json"));
+    if !bundle_path.exists() {
+        return None;
+    }
+    match OntologyPack::open(&bundle_path) {
+        Ok(pack) => Some(pack),
+        Err(err) => {
+            eprintln!(
+                "Warning: failed to load ontology bundle {}: {err:#}",
+                bundle_path.display()
+            );
+            None
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -46,6 +72,8 @@ fn main() -> Result<()> {
     )?);
     engine.enrich_schema_catalog(&mut catalog);
     let catalog = Arc::new(catalog);
+    let ontology_pack: Option<Arc<OntologyPack>> =
+        load_optional_ontology_pack(&repo_root).map(Arc::new);
 
     if args.iter().any(|a| a == "--headless-self-test") {
         let entry = engine
@@ -54,12 +82,17 @@ fn main() -> Result<()> {
                 Some("q_self_test".to_string()),
             )
             .map_err(|e| anyhow::anyhow!("{:?}", e))?;
+        let ontology_status = match ontology_pack.as_deref() {
+            Some(pack) => format!("{} (k>={})", pack.bundle_version(), pack.k_anonymity_min()),
+            None => "disabled".to_string(),
+        };
         println!(
-            "Headless self-test OK: query_id={}, rows={}, arrow_ipc_bytes={}, schema_tables={}",
+            "Headless self-test OK: query_id={}, rows={}, arrow_ipc_bytes={}, schema_tables={}, ontology={}",
             entry.query_id,
             entry.summary.row_count,
             entry.arrow_ipc_bytes.len(),
-            catalog.len()
+            catalog.len(),
+            ontology_status
         );
         return Ok(());
     }
@@ -75,6 +108,7 @@ fn main() -> Result<()> {
     let engine_for_arrow = Arc::clone(&engine);
     let engine_for_ipc = Arc::clone(&engine);
     let catalog_for_ipc = Arc::clone(&catalog);
+    let ontology_for_ipc = ontology_pack.clone();
 
     let ui_dist_dir = repo_root.join("desktop").join("ui").join("dist");
     let html_content = build_webview_html_from_dist(&ui_dist_dir);
@@ -88,10 +122,16 @@ fn main() -> Result<()> {
             let body_bytes = req.body().as_bytes().to_vec();
             let engine = Arc::clone(&engine_for_ipc);
             let catalog = Arc::clone(&catalog_for_ipc);
+            let ontology = ontology_for_ipc.clone();
             let proxy = proxy.clone();
             std::thread::spawn(move || {
                 let body_str = String::from_utf8_lossy(&body_bytes);
-                let resp_val = handle_ipc_message(&body_str, &engine, &catalog);
+                let resp_val = handle_ipc_message_with_ontology(
+                    &body_str,
+                    &engine,
+                    &catalog,
+                    ontology.as_deref(),
+                );
                 if let Ok(resp_json) = serde_json::to_string(&resp_val) {
                     let _ = proxy.send_event(UserEvent::IpcResponse(resp_json));
                 }
