@@ -111,32 +111,34 @@ def export_view_to_parquet(
         logger.info(f"[DRY RUN] Would export {row_count} rows from {view_name}")
         return {"status": "dry_run", "row_count": row_count}
 
-    # Export to Parquet in a single query pass and read row_count from parquet_metadata
+    # Export to Parquet atomically via a staging temp path so a mid-write
+    # failure never deletes or corrupts live Rill files (M-3).
+    tmp_path = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
     try:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         import shutil
 
-        if output_path.exists():
-            if output_path.is_dir():
-                shutil.rmtree(output_path)
+        if tmp_path.exists():
+            if tmp_path.is_dir():
+                shutil.rmtree(tmp_path)
             else:
-                output_path.unlink()
+                tmp_path.unlink()
 
         partition_cols = get_partition_columns(view_name)
         partition_clause = f", PARTITION_BY ({', '.join(partition_cols)})" if partition_cols else ""
-        escaped_out = str(output_path).replace("'", "''")
+        escaped_tmp = str(tmp_path).replace("'", "''")
 
         copy_sql = f"""
         COPY (SELECT * FROM {view_name})
-        TO '{escaped_out}'
+        TO '{escaped_tmp}'
         (FORMAT PARQUET, COMPRESSION ZSTD{partition_clause})
         """
         con.execute(copy_sql)
 
         meta_glob = (
-            str(output_path / "**" / "*.parquet").replace("'", "''")
-            if output_path.is_dir()
-            else escaped_out
+            str(tmp_path / "**" / "*.parquet").replace("'", "''")
+            if tmp_path.is_dir()
+            else escaped_tmp
         )
         row_count = int(
             con.execute(
@@ -147,12 +149,24 @@ def export_view_to_parquet(
         )
 
         if row_count == 0:
-            if output_path.is_dir():
-                shutil.rmtree(output_path)
-            elif output_path.exists():
-                output_path.unlink()
+            if tmp_path.is_dir():
+                shutil.rmtree(tmp_path)
+            elif tmp_path.exists():
+                tmp_path.unlink()
             logger.warning(f"View {view_name} is empty (0 rows)")
             return {"status": "skipped", "reason": "empty_view", "row_count": 0}
+
+        if tmp_path.is_dir():
+            if output_path.exists():
+                if output_path.is_dir():
+                    shutil.rmtree(output_path)
+                else:
+                    output_path.unlink()
+            os.replace(tmp_path, output_path)
+        else:
+            if output_path.is_dir():
+                shutil.rmtree(output_path)
+            os.replace(tmp_path, output_path)
 
         if output_path.is_dir():
             file_size_mb = sum(f.stat().st_size for f in output_path.rglob("*.parquet")) / (
@@ -173,6 +187,14 @@ def export_view_to_parquet(
     except Exception as e:
         logger.error(f"Failed to export {view_name}: {e}")
         return {"status": "error", "error": str(e)}
+    finally:
+        if tmp_path.exists():
+            import shutil
+
+            if tmp_path.is_dir():
+                shutil.rmtree(tmp_path, ignore_errors=True)
+            else:
+                tmp_path.unlink(missing_ok=True)
 
 
 def export_all_views(dry_run: bool = False, filter_view: str | None = None) -> dict[str, Any]:

@@ -577,3 +577,66 @@ def test_ml5_select_1_earns_no_guard_bonus(matched_ctx):
     )
     assert clean_first == base
     assert repair == base
+
+
+def test_wave4_post_tool_rate_out_of_bounds_earns_no_guard_bonus(matched_ctx):
+    """Wave 4 H2: SQL that passes pre-tool validate_hop1_sql but emits an
+    out-of-bounds rate (>1.0 on unit=rate_0_1) fails validate_result_rows and
+    must never earn GUARD_CLEAN_FIRST_BONUS or GUARD_REPAIR_BONUS."""
+    inflated_sql = (
+        "SELECT school_id, ROUND(AVG(absence_rate) * 100.0, 2) AS avg_absence_rate "
+        f"FROM {FACT_TABLE} WHERE academic_year = '2023-2024' "
+        "GROUP BY school_id HAVING COUNT(DISTINCT student_id_hash) >= 5 "
+        "ORDER BY school_id"
+    )
+    assert validate_hop1_sql(inflated_sql, matched_ctx).is_valid
+    base = score_hop1_completion(_envelope(inflated_sql))
+    assert base == 1.5
+    clean_first = score_hop1_completion(
+        _envelope(inflated_sql),
+        guard_ctx=_guard_ctx(matched_ctx, "matched", 0, 3, False),
+    )
+    repair = score_hop1_completion(
+        _envelope(inflated_sql),
+        guard_ctx=_guard_ctx(matched_ctx, "matched", 1, 3, True),
+    )
+    final_exhaust = score_hop1_completion(
+        _envelope(inflated_sql),
+        guard_ctx=_guard_ctx(matched_ctx, "matched", 2, 3, True),
+    )
+    assert clean_first == base
+    assert repair == base
+    assert final_exhaust == GUARD_EXHAUSTION_PENALTY
+
+
+def test_wave4_hop2_column_types_rejects_varchar_measure():
+    """Wave 4 H2: score_hop2_completion forwards column_types to validate_hop2_call
+    so binding a VARCHAR column to a numeric chart measure scores -1.0."""
+    from training.reward_fn import score_hop2_completion
+
+    bad_bar = json.dumps(
+        {
+            "tool": "render_workspace_ui",
+            "arguments": {
+                "title": "By School",
+                "narrative_summary": "School comparison.",
+                "components": [
+                    {
+                        "component": "CategoryBarChart",
+                        "title": "Schools",
+                        "category_column": "school_id",
+                        "value_column": "school_name",
+                    }
+                ],
+            },
+        }
+    )
+    assert (
+        score_hop2_completion(
+            bad_bar,
+            output_columns=["school_id", "school_name", "avg_gpa"],
+            row_count=5,
+            column_types={"school_id": "VARCHAR", "school_name": "VARCHAR", "avg_gpa": "DOUBLE"},
+        )
+        == -1.0
+    )

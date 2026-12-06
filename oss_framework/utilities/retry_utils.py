@@ -74,13 +74,16 @@ def retry_with_backoff(
     """
 
     def retry_error_callback(retry_state):
-        """Called when max retries exceeded"""
+        """Log and re-raise when max retries are exceeded (M-5)."""
+        exc = retry_state.outcome.exception()
         logger.error(
             "max_retries_exceeded",
             attempt=retry_state.attempt_number,
-            error=str(retry_state.outcome.exception()),
+            error=str(exc),
             function=retry_state.fn.__name__,
         )
+        if exc is not None:
+            raise exc
 
     return retry(
         stop=stop_after_attempt(max_attempts),

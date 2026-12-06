@@ -5,12 +5,13 @@
 {{ config(
     materialized='table',
     schema='scoring',
-    unique_key='student_id_hash',
+    unique_key=['student_id_hash', 'academic_year'],
     tags=['scoring', 'risk', 'academic']
 ) }}
 
 SELECT
     aaf.student_id_hash,
+    aaf.academic_year,
     aaf.school_id,
     aaf.grade_level,
 

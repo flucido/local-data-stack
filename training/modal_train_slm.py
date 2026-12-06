@@ -35,8 +35,10 @@ Follows all operational rules from `hackathonDocs/TRAINING_PLAYBOOK.md` and the 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -138,6 +140,7 @@ train_image = (
         # states — the dependency the reward's import footprint defers.
         "sqlglot>=29",
     )
+    .env({"ACCELERATE_LOG_LEVEL": "error"})
     .add_local_dir(
         str(PROJECT_ROOT / "training"),
         remote_path="/root/project/training",
@@ -717,6 +720,29 @@ def run_execution_guided_grpo_pass(
 
     conn = get_reward_conn()
     device = next(model.parameters()).device
+
+    active_adapter = getattr(model, "active_adapter", "default")
+    if isinstance(active_adapter, list | tuple):
+        active_adapter = active_adapter[0] if active_adapter else "default"
+    ref_adapter_name = "_sft_ref"
+    ref_adapter_loaded = False
+    if (
+        kl_beta > 0.0
+        and hasattr(model, "save_pretrained")
+        and hasattr(model, "load_adapter")
+        and hasattr(model, "set_adapter")
+    ):
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="grpo_sft_ref_") as tmp_ref_dir:
+            ref_sub = Path(tmp_ref_dir)
+            model.save_pretrained(str(ref_sub), safe_serialization=True)
+            sub_dir = ref_sub / str(active_adapter)
+            load_dir = str(sub_dir if (sub_dir / "adapter_config.json").exists() else ref_sub)
+            model.load_adapter(load_dir, adapter_name=ref_adapter_name, is_trainable=False)
+            model.set_adapter(active_adapter)
+            ref_adapter_loaded = True
+
     # LoRA-only scope (Task 13): a peft-wrapped model freezes the base, so
     # the requires_grad-filtered set is exactly the LoRA parameters. A plain
     # (non-peft) model keeps today's full-parameter behavior — every param
@@ -736,105 +762,173 @@ def run_execution_guided_grpo_pass(
     total_rollouts = 0
     updated_groups = 0
 
-    for step_idx, state in enumerate(prompt_states, 1):
-        prompt_str = state.prompt_str
+    try:
+        for step_idx, state in enumerate(prompt_states, 1):
+            prompt_str = state.prompt_str
 
-        prompt_ids = tokenizer.encode(prompt_str, return_tensors="pt").to(device)
-        prompt_len = prompt_ids.shape[1]
+            prompt_ids = tokenizer.encode(prompt_str, return_tensors="pt").to(device)
+            prompt_len = prompt_ids.shape[1]
 
-        # 1. Sample G rollouts
-        model.eval()
-        with torch.no_grad():
-            gen_out = model.generate(
-                input_ids=prompt_ids.repeat(group_size, 1),
-                attention_mask=torch.ones(
-                    (group_size, prompt_len), dtype=torch.long, device=device
-                ),
-                max_new_tokens=max_new_tokens,
-                do_sample=True,
-                temperature=0.7,
-                top_p=0.95,
-                pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
-                eos_token_id=eos_ids if eos_ids else tokenizer.eos_token_id,
+            # 1. Sample G rollouts (temporarily enable KV cache for O(T) generation)
+            model.eval()
+            model_cfg = getattr(model, "config", None)
+            prev_use_cache = (
+                getattr(model_cfg, "use_cache", None) if model_cfg is not None else None
             )
+            if model_cfg is not None:
+                model_cfg.use_cache = True
+            try:
+                with torch.no_grad():
+                    gen_out = model.generate(
+                        input_ids=prompt_ids.repeat(group_size, 1),
+                        attention_mask=torch.ones(
+                            (group_size, prompt_len), dtype=torch.long, device=device
+                        ),
+                        max_new_tokens=max_new_tokens,
+                        do_sample=True,
+                        temperature=0.7,
+                        top_p=0.95,
+                        pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+                        eos_token_id=eos_ids if eos_ids else tokenizer.eos_token_id,
+                    )
+            finally:
+                if model_cfg is not None and prev_use_cache is not None:
+                    model_cfg.use_cache = prev_use_cache
 
-        rewards: list[float] = []
-        for g_idx in range(group_size):
-            comp_ids = gen_out[g_idx, prompt_len:]
-            comp_text = tokenizer.decode(comp_ids, skip_special_tokens=False)
-            if "<|im_end|>" in comp_text:
-                comp_text = comp_text.split("<|im_end|>")[0]
-            if state.state_kind == HOP2_POST_SUCCESS:
-                r = score_hop2_completion(
-                    comp_text,
-                    output_columns=state.output_columns or [],
-                    row_count=state.row_count,
-                    column_types=state.column_types,
-                )
-            else:
-                r = score_hop1_completion(
-                    comp_text, gold_sql=state.gold_sql, conn=conn, guard_ctx=state.guard_ctx
-                )
-            rewards.append(r)
-            total_reward += r
-            total_rollouts += 1
+            rewards: list[float] = []
+            for g_idx in range(group_size):
+                comp_ids = gen_out[g_idx, prompt_len:]
+                comp_text = tokenizer.decode(comp_ids, skip_special_tokens=False)
+                if "<|im_end|>" in comp_text:
+                    comp_text = comp_text.split("<|im_end|>")[0]
+                if state.state_kind == HOP2_POST_SUCCESS:
+                    r = score_hop2_completion(
+                        comp_text,
+                        output_columns=state.output_columns or [],
+                        row_count=state.row_count,
+                        column_types=state.column_types,
+                    )
+                else:
+                    r = score_hop1_completion(
+                        comp_text, gold_sql=state.gold_sql, conn=conn, guard_ctx=state.guard_ctx
+                    )
+                rewards.append(r)
+                total_reward += r
+                total_rollouts += 1
 
-        r_tensor = torch.tensor(rewards, dtype=torch.float32, device=device)
-        r_std = float(r_tensor.std().item())
-        if r_std < 1e-4:
-            continue
+            r_tensor = torch.tensor(rewards, dtype=torch.float32, device=device)
+            r_std = float(r_tensor.std().item())
+            if r_std < 1e-4:
+                continue
 
-        advantages = (r_tensor - r_tensor.mean()) / (r_std + 1e-4)
+            advantages = (r_tensor - r_tensor.mean()) / (r_std + 1e-4)
 
-        # 2. Policy gradient step on rollout completions weighted by group-relative advantage
-        model.train()
-        optimizer.zero_grad()
-        pad_id = (
-            tokenizer.pad_token_id
-            if tokenizer.pad_token_id is not None
-            else (tokenizer.eos_token_id or 0)
-        )
-        target_ids = gen_out[:, prompt_len:]
-        target_mask = _completion_token_mask(target_ids, eos_ids, pad_id)
-        prompt_mask = torch.ones((group_size, prompt_len), dtype=torch.long, device=device)
-        attn_mask = torch.cat([prompt_mask, target_mask.long()], dim=1)
+            # 2. Policy gradient step on rollout completions weighted by group-relative advantage
+            model.train()
+            optimizer.zero_grad()
+            pad_id = (
+                tokenizer.pad_token_id
+                if tokenizer.pad_token_id is not None
+                else (tokenizer.eos_token_id or 0)
+            )
+            target_ids = gen_out[:, prompt_len:]
+            target_mask = _completion_token_mask(target_ids, eos_ids, pad_id)
+            prompt_mask = torch.ones((group_size, prompt_len), dtype=torch.long, device=device)
+            attn_mask = torch.cat([prompt_mask, target_mask.long()], dim=1)
 
-        outputs = model(input_ids=gen_out, attention_mask=attn_mask)
-        logits = outputs.logits[:, prompt_len - 1 : -1, :]
+            outputs = model(input_ids=gen_out, attention_mask=attn_mask)
+            logits = outputs.logits[:, prompt_len - 1 : -1, :]
 
-        log_probs = torch.log_softmax(logits.float(), dim=-1)
-        token_log_probs = log_probs.gather(dim=-1, index=target_ids.unsqueeze(-1)).squeeze(-1)
-        denom = target_mask.sum(dim=-1).clamp(min=1.0)
-        seq_log_probs = (token_log_probs * target_mask).sum(dim=-1) / denom
+            log_probs = torch.log_softmax(logits.float(), dim=-1)
+            token_log_probs = log_probs.gather(dim=-1, index=target_ids.unsqueeze(-1)).squeeze(-1)
+            denom = target_mask.sum(dim=-1).clamp(min=1.0)
+            seq_log_probs = (token_log_probs * target_mask).sum(dim=-1) / denom
 
-        pg_loss = -(advantages.detach() * seq_log_probs).mean()
-        if kl_beta > 0.0 and hasattr(model, "disable_adapter"):
-            with torch.no_grad(), model.disable_adapter():
-                ref_outputs = model(input_ids=gen_out, attention_mask=attn_mask)
+            pg_loss = -(advantages.detach() * seq_log_probs).mean()
+            if kl_beta > 0.0 and (ref_adapter_loaded or hasattr(model, "disable_adapter")):
+                if ref_adapter_loaded:
+                    with torch.no_grad():
+                        model.set_adapter(ref_adapter_name)
+                        try:
+                            ref_outputs = model(input_ids=gen_out, attention_mask=attn_mask)
+                        finally:
+                            model.set_adapter(active_adapter)
+                else:
+                    with torch.no_grad(), model.disable_adapter():
+                        ref_outputs = model(input_ids=gen_out, attention_mask=attn_mask)
                 ref_logits = ref_outputs.logits[:, prompt_len - 1 : -1, :]
                 ref_log_probs = torch.log_softmax(ref_logits.float(), dim=-1)
                 ref_token_lp = ref_log_probs.gather(dim=-1, index=target_ids.unsqueeze(-1)).squeeze(
                     -1
                 )
-            approx_kl = ((token_log_probs - ref_token_lp) * target_mask).sum(dim=-1) / denom
-            pg_loss = pg_loss + kl_beta * approx_kl.mean()
-        pg_loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
-        updated_groups += 1
+                # Schulman k3 KL estimator: non-negative and pathwise-differentiable
+                log_ratio = (ref_token_lp - token_log_probs).clamp(min=-20.0, max=20.0)
+                per_token_kl = torch.exp(log_ratio) - log_ratio - 1.0
+                approx_kl = (per_token_kl * target_mask).sum(dim=-1) / denom
+                pg_loss = pg_loss + kl_beta * approx_kl.mean()
+            pg_loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            updated_groups += 1
 
-        if step_idx % 16 == 0:
-            avg_r = total_reward / max(1, total_rollouts)
-            print(
-                f"  [GRPO {step_idx}/{len(prompt_states)}] avg_reward={avg_r:.3f} "
-                f"updated_groups={updated_groups} last_rewards={[round(x, 2) for x in rewards]}"
-            )
+            if step_idx % 16 == 0:
+                avg_r = total_reward / max(1, total_rollouts)
+                print(
+                    f"  [GRPO {step_idx}/{len(prompt_states)}] avg_reward={avg_r:.3f} "
+                    f"updated_groups={updated_groups} last_rewards={[round(x, 2) for x in rewards]}"
+                )
+    finally:
+        if ref_adapter_loaded:
+            model.set_adapter(active_adapter)
+            if hasattr(model, "delete_adapter"):
+                model.delete_adapter(ref_adapter_name)
 
     return {
         "grpo_avg_reward": round(total_reward / max(1, total_rollouts), 4),
         "grpo_updated_groups": updated_groups,
         "grpo_total_rollouts": total_rollouts,
     }
+
+
+def _sanitize_saved_adapter_metadata(adapter_dir: Path, base_model_id: str) -> None:
+    """Ensure saved `adapter_config.json` and `README.md` record the Hub
+    `base_model_id` rather than a local Hugging Face cache snapshot path.
+
+    Loading a base model from `snapshot_download(...)` sets `model.name_or_path`
+    to `/root/.cache/huggingface/hub/...`, which `peft.save_pretrained()` copies
+    into `adapter_config.json` and the generated `README.md` YAML frontmatter;
+    HF Hub's `/api/validate-yaml` endpoint rejects local paths with HTTP 400.
+    """
+    cfg_path = adapter_dir / "adapter_config.json"
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if cfg.get("base_model_name_or_path") != base_model_id:
+            cfg["base_model_name_or_path"] = base_model_id
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    readme_path = adapter_dir / "README.md"
+    if readme_path.exists():
+        text = readme_path.read_text(encoding="utf-8")
+        # Rewrite YAML frontmatter `base_model:` and `base_model:adapter:` entries
+        # that contain a local filesystem path (e.g. `/root/.cache/...`).
+        updated = re.sub(
+            r"(base_model:\s*)/[^\s\n]+",
+            rf"\g<1>{base_model_id}",
+            text,
+        )
+        updated = re.sub(
+            r"(base_model:adapter:)/[^\s\n]+",
+            rf"\g<1>{base_model_id}",
+            updated,
+        )
+        updated = re.sub(
+            r"(^\s*-\s*)/[^\s\n]*(?:huggingface|snapshots)[^\s\n]*",
+            rf"\g<1>{base_model_id}",
+            updated,
+            flags=re.MULTILINE,
+        )
+        if updated != text:
+            readme_path.write_text(updated, encoding="utf-8")
 
 
 @app.function(
@@ -853,7 +947,7 @@ def train_two_hop(
     learning_rate: float = 1e-4,
     max_seq_length: int = 3072,
     grpo_prompts: int = 96,
-    dataset_path: str = "/vol/lfm3_two_hop_3k.jsonl",
+    dataset_path: str = "/vol/guard_aware_train.jsonl",
     push_to_hf: bool = True,
 ) -> dict[str, Any]:
     """Run LoRA r64 SFT + Execution-Guided GRPO on one spike branch.
@@ -864,6 +958,12 @@ def train_two_hop(
     code path). The published artifact is the peft LoRA adapter; the
     export script merges it into the base before quantizing.
     """
+    # Modal's gVisor runtime reports `uname -r = 4.19.0`, which triggers a
+    # harmless false-positive warning in `accelerate.utils.other` on single-GPU
+    # runs. Silence it before importing transformers/accelerate.
+    os.environ.setdefault("ACCELERATE_LOG_LEVEL", "error")
+    logging.getLogger("accelerate.utils.other").setLevel(logging.ERROR)
+
     import torch
     from datasets import Dataset
     from huggingface_hub import HfApi, snapshot_download
@@ -933,13 +1033,33 @@ def train_two_hop(
     volume.reload()
     resolved_dataset_path = Path(dataset_path)
     if not resolved_dataset_path.exists():
-        raise FileNotFoundError(f"Expected training dataset at {resolved_dataset_path}")
+        raise FileNotFoundError(
+            f"Expected training dataset at {resolved_dataset_path}. "
+            "Assemble the guard-aware dataset with training/assemble_dataset.py and "
+            "upload it to the Modal volume (e.g. `modal volume put lfed-training-data "
+            "guard_aware_train.jsonl /guard_aware_train.jsonl`)."
+        )
 
     raw_rows: list[dict[str, Any]] = []
     with resolved_dataset_path.open("r", encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 raw_rows.append(json.loads(line))
+
+    from collections import Counter as _Counter
+
+    split_counts = dict(_Counter(r.get("split", "unknown") for r in raw_rows))
+    stratum_counts = dict(_Counter(r.get("stratum", "missing") for r in raw_rows))
+    metrics_card_count = sum(
+        1
+        for r in raw_rows
+        if r.get("messages") and "[METRICS]" in str(r["messages"][0].get("content", ""))
+    )
+    print(
+        f"📦 Loaded {len(raw_rows)} rows from {resolved_dataset_path} | "
+        f"splits={split_counts} | strata={stratum_counts} | "
+        f"metrics_cards={metrics_card_count}"
+    )
 
     # Question-grouped stratified 95/5 split across A/B/C/D (ML-3) so eval_ds
     # spans every split, no question leaks across train/eval, and GRPO trains
@@ -1033,11 +1153,15 @@ def train_two_hop(
     local_save_dir.mkdir(parents=True, exist_ok=True)
 
     model.config.use_cache = True
+    model.config._name_or_path = branch_cfg.base_model_id
+    for peft_cfg in getattr(model, "peft_config", {}).values():
+        peft_cfg.base_model_name_or_path = branch_cfg.base_model_id
     # A peft model's save_pretrained writes the adapter (adapter_model.safetensors
     # + adapter_config.json carrying the base checkpoint id) — exactly the
     # artifact the export script merges before quantizing.
     model.save_pretrained(str(local_save_dir), safe_serialization=True)
     tokenizer.save_pretrained(str(local_save_dir))
+    _sanitize_saved_adapter_metadata(local_save_dir, branch_cfg.base_model_id)
 
     vol_ckpt_dir = Path(f"/vol/checkpoints/{branch}-two-hop-adapter")
     if vol_ckpt_dir.exists():

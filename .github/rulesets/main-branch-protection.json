@@ -30,13 +30,22 @@
         "strict_required_status_checks_policy": true,
         "required_status_checks": [
           {
-            "context": "contract-tests"
+            "context": "secrets-scan"
           },
           {
-            "context": "test (3.12)"
+            "context": "python-lint-and-test (3.12)"
           },
           {
-            "context": "test (3.13)"
+            "context": "python-lint-and-test (3.13)"
+          },
+          {
+            "context": "desktop-ui-test"
+          },
+          {
+            "context": "desktop-rust-test"
+          },
+          {
+            "context": "dbt-smoke-test"
           }
         ]
       }

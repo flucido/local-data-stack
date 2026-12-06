@@ -39,7 +39,7 @@
             2
           ],
           "title": "Medium Risk Count",
-          "query": "SELECT COUNT(*) as count\n                            FROM main_analytics.v_wellbeing_risk_profiles\n                            WHERE wellbeing_risk_level = 'Medium'",
+          "query": "SELECT COUNT(*) as count\n                            FROM main_analytics.v_wellbeing_risk_profiles\n                            WHERE wellbeing_risk_level = 'Moderate'",
           "visualization_type": "number",
           "settings": {
             "color": "#FB8C00"

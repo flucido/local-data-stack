@@ -394,7 +394,7 @@ EXCEL_RFEP_PATH=./path/to/rfep_data.png
 
 **Solution**: Install dependencies
 ```bash
-pip install -r oss_framework/requirements.txt
+uv sync  # or: pip install -e .
 ```
 
 ### Issue: "DuckDB: Permission denied"

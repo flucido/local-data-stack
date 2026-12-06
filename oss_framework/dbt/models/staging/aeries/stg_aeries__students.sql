@@ -9,11 +9,10 @@
 {% set raw_cols = (adapter.get_columns_in_relation(source('raw', 'raw_students')) | map(attribute='name') | map('lower') | list) if execute else [] %}
 
 SELECT
-    -- Identifiers (will be hashed in privacy layer)
+    -- Identifiers (will be hashed in privacy layer; plaintext name/DOB stay in
+    -- raw_students only so main_staging never stores direct PII and Stage 3
+    -- priv_pii_lookup_table remains idempotent without ALTER TABLE DROP COLUMN)
     CAST(s.student_id AS VARCHAR) as student_id_raw,
-    CAST(s.first_name AS VARCHAR) as first_name_raw,
-    CAST(s.last_name AS VARCHAR) as last_name_raw,
-    CAST(NULLIF(CAST(s.date_of_birth AS VARCHAR), '') AS DATE) as date_of_birth_raw,
     -- Demographics
     CAST(s.gender AS VARCHAR) as gender,
     CAST(s.ethnicity AS VARCHAR) as ethnicity,
@@ -63,7 +62,11 @@ SELECT
         '2024-2025'
     ) as academic_year,
     -- Calculated demographics
+    {% if 'date_of_birth' in raw_cols %}
     TRY_CAST(DATE_PART('year', AGE(CURRENT_DATE, TRY_CAST(NULLIF(CAST(s.date_of_birth AS VARCHAR), '') AS DATE))) AS INTEGER) as age,
+    {% else %}
+    CAST(NULL AS INTEGER) as age,
+    {% endif %}
     CASE
         WHEN TRY_CAST(s.grade_level AS INTEGER) BETWEEN 1 AND 5 THEN 'Elementary'
         WHEN TRY_CAST(s.grade_level AS INTEGER) BETWEEN 6 AND 8 THEN 'Middle'
@@ -87,7 +90,15 @@ SELECT
     TRY_CAST(NULLIF(CAST(s.enrollment_date AS VARCHAR), '') AS DATE) as enrollment_date,
     {% if 'withdrawal_date' in raw_cols %}TRY_CAST(NULLIF(CAST(s.withdrawal_date AS VARCHAR), '') AS DATE){% else %}CAST(NULL AS DATE){% endif %} as withdrawal_date,
     -- Calculated enrollment status
-    true as is_currently_enrolled,
+    ({% if 'withdrawal_date' in raw_cols %}TRY_CAST(NULLIF(CAST(s.withdrawal_date AS VARCHAR), '') AS DATE) IS NULL{% else %}TRUE{% endif %}) as is_currently_enrolled,
     CURRENT_TIMESTAMP as dbt_load_timestamp,
     '{{ run_started_at }}' as dbt_run_timestamp
 FROM {{ source('raw', 'raw_students') }} s
+WHERE s.student_id IS NOT NULL
+QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY student_id_raw, academic_year
+    ORDER BY
+        {% if 'updated_at' in raw_cols %}s.updated_at DESC NULLS LAST,{% endif %}
+        {% if 'created_at' in raw_cols %}s.created_at DESC NULLS LAST,{% endif %}
+        student_id_raw
+) = 1

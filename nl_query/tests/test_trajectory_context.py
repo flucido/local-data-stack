@@ -581,7 +581,7 @@ REPAIRED_FAITHFUL_SQL = (
 #   stable across connections, and the tool summary is byte-compared
 #   in-test); it also makes the question follow-up-able, so the
 #   coverage trajectory fills Split C.
-RESTRATIFIED_QUESTION = "Show chronic absenteeism risk levels and average risk scores by school."
+RESTRATIFIED_QUESTION = "Show chronic absenteeism warning buckets by cohort across schools."
 RESTRATIFIED_FAITHFUL_SQL = (
     "SELECT risk_level, COUNT(*) AS student_count, "
     "ROUND(AVG(chronic_absenteeism_risk_score), 2) AS avg_risk_score "
@@ -620,7 +620,7 @@ FALLBACK_POOL_QUESTIONS = [
 ]
 RESTRATIFIED_POOL_QUESTIONS = [
     RESTRATIFIED_QUESTION,
-    "Show chronic absence risk score averages by risk level for all schools.",
+    "Show chronic absence warning counts across all schools.",
 ]
 MATCHED_CLEAN_POOL_SQL = (
     "SELECT school_name, ca_chronic_absent_rate_pct "
@@ -1032,3 +1032,80 @@ def test_cli_push_uploads_to_the_explicit_publish_repo(tmp_path, monkeypatch):
     assert recorded["upload_file"]["path_or_fileobj"] == str(out_path)
     assert json.dumps(recorded).count("lfed-lfm3") == 0
     assert out_path.read_text(encoding="utf-8") == json.dumps(trajectories[0]) + "\n"
+
+
+def test_sanitize_k12_candidate_filters_poisoned_pairs_and_spurious_limit10():
+    """sanitize_k12_candidate drops main_staging, standalone mart school_id,
+    Style-B reporting_category codes, and inverted SE=SED pairs, and strips
+    unprompted trailing LIMIT 10 while keeping explicit top-N LIMIT 10."""
+    sanitize = modal_generate.sanitize_k12_candidate
+
+    # 1. Blocked staging tables rejected
+    assert (
+        sanitize(
+            "Show suspension counts by school",
+            "SELECT school_name, total_suspensions FROM main_staging.stg_cde__suspension",
+        )
+        is None
+    )
+
+    # 2. NULL school_id on standalone mart_cde_school_accountability rejected
+    assert (
+        sanitize(
+            "Show chronic absenteeism by school",
+            "SELECT school_id, ca_chronic_absent_rate_pct "
+            "FROM main_analytics.mart_cde_school_accountability",
+        )
+        is None
+    )
+
+    # 3. Style-B codes rejected; valid Style-A codes kept
+    assert (
+        sanitize(
+            "Show chronic absenteeism for English Learners",
+            "SELECT school_name, ca_chronic_absent_rate_pct "
+            "FROM main_analytics.mart_cde_school_accountability WHERE reporting_category = 'EL'",
+        )
+        is None
+    )
+    assert (
+        sanitize(
+            "Show chronic absenteeism for English Learners",
+            "SELECT school_name, ca_chronic_absent_rate_pct "
+            "FROM main_analytics.mart_cde_school_accountability WHERE reporting_category = 'SE'",
+        )
+        is not None
+    )
+
+    # 4. Inverted legacy SE = Socioeconomically Disadvantaged rejected; SS kept
+    assert (
+        sanitize(
+            "Show suspension rate for socioeconomically disadvantaged students",
+            "SELECT school_name, su_suspension_rate_pct "
+            "FROM main_analytics.mart_cde_school_accountability WHERE reporting_category = 'SE'",
+        )
+        is None
+    )
+    assert (
+        sanitize(
+            "Show suspension rate for socioeconomically disadvantaged students",
+            "SELECT school_name, su_suspension_rate_pct "
+            "FROM main_analytics.mart_cde_school_accountability WHERE reporting_category = 'SS'",
+        )
+        is not None
+    )
+
+    # 5. Unprompted trailing LIMIT 10 stripped; top-N cue preserves LIMIT 10
+    stripped = sanitize(
+        "What is the average chronic absenteeism rate by county in 2023-24?",
+        "SELECT county_name, ROUND(AVG(ca_chronic_absent_rate_pct), 2) "
+        "FROM main_analytics.mart_cde_school_accountability GROUP BY county_name LIMIT 10",
+    )
+    assert stripped is not None and "LIMIT 10" not in stripped
+
+    kept = sanitize(
+        "Which districts had the highest free meal eligibility percentage in 2023-24?",
+        "SELECT district_name, ROUND(AVG(frpm_free_pct_k12), 2) "
+        "FROM main_analytics.mart_cde_school_accountability GROUP BY district_name LIMIT 10",
+    )
+    assert kept is not None and kept.endswith("LIMIT 10")

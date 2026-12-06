@@ -16,17 +16,17 @@ SELECT
     -- Group sizes
     COUNT(DISTINCT student_id_hash) AS student_count,
 
-    -- Demographics breakdown (suppress subgroup counts < 5)
-    CASE WHEN SUM(CASE WHEN special_education_flag THEN 1 ELSE 0 END) >= 5
+    -- Demographics breakdown (two-sided k >= 5 subgroup + complement suppression)
+    CASE WHEN SUM(CASE WHEN special_education_flag THEN 1 ELSE 0 END) >= 5 AND (COUNT(*) - SUM(CASE WHEN special_education_flag THEN 1 ELSE 0 END)) NOT BETWEEN 1 AND 4
          THEN SUM(CASE WHEN special_education_flag THEN 1 ELSE 0 END)
          ELSE NULL END AS special_ed_count,
-    CASE WHEN SUM(CASE WHEN free_reduced_lunch_flag THEN 1 ELSE 0 END) >= 5
+    CASE WHEN SUM(CASE WHEN free_reduced_lunch_flag THEN 1 ELSE 0 END) >= 5 AND (COUNT(*) - SUM(CASE WHEN free_reduced_lunch_flag THEN 1 ELSE 0 END)) NOT BETWEEN 1 AND 4
          THEN SUM(CASE WHEN free_reduced_lunch_flag THEN 1 ELSE 0 END)
          ELSE NULL END AS frl_count,
-    CASE WHEN SUM(CASE WHEN ell_status THEN 1 ELSE 0 END) >= 5
+    CASE WHEN SUM(CASE WHEN ell_status THEN 1 ELSE 0 END) >= 5 AND (COUNT(*) - SUM(CASE WHEN ell_status THEN 1 ELSE 0 END)) NOT BETWEEN 1 AND 4
          THEN SUM(CASE WHEN ell_status THEN 1 ELSE 0 END)
          ELSE NULL END AS ell_count,
-    CASE WHEN SUM(CASE WHEN homeless_flag THEN 1 ELSE 0 END) >= 5
+    CASE WHEN SUM(CASE WHEN homeless_flag THEN 1 ELSE 0 END) >= 5 AND (COUNT(*) - SUM(CASE WHEN homeless_flag THEN 1 ELSE 0 END)) NOT BETWEEN 1 AND 4
          THEN SUM(CASE WHEN homeless_flag THEN 1 ELSE 0 END)
          ELSE NULL END AS homeless_count,
 
@@ -35,11 +35,21 @@ SELECT
     ROUND(100.0 * SUM(CASE WHEN attendance_rate >= 90 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_good_attendance,
     ROUND(AVG(days_absent), 1) AS avg_days_absent,
 
-    -- Discipline outcomes
+    -- Discipline outcomes (suppress small-cell suspension rate when 1..4 students or complement)
     SUM(discipline_incident_count) AS incident_count,
     ROUND(AVG(discipline_incidents), 2) AS avg_discipline_incidents,
-    ROUND(100.0 * SUM(CASE WHEN discipline_incidents = 0 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_no_discipline,
-    ROUND(100.0 * SUM(CASE WHEN suspension_count > 0 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pct_suspended,
+    CASE
+        WHEN SUM(CASE WHEN discipline_incidents = 0 THEN 1 ELSE 0 END) BETWEEN 1 AND 4
+          OR (COUNT(*) - SUM(CASE WHEN discipline_incidents = 0 THEN 1 ELSE 0 END)) BETWEEN 1 AND 4
+            THEN NULL
+        ELSE ROUND(100.0 * SUM(CASE WHEN discipline_incidents = 0 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+    END AS pct_no_discipline,
+    CASE
+        WHEN SUM(CASE WHEN suspension_count > 0 THEN 1 ELSE 0 END) BETWEEN 1 AND 4
+          OR (COUNT(*) - SUM(CASE WHEN suspension_count > 0 THEN 1 ELSE 0 END)) BETWEEN 1 AND 4
+            THEN NULL
+        ELSE ROUND(100.0 * SUM(CASE WHEN suspension_count > 0 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+    END AS pct_suspended,
 
     -- Academic outcomes
     ROUND(AVG(avg_gpa), 2) AS avg_gpa,

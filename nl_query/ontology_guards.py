@@ -210,6 +210,23 @@ def validate_hop1_sql(
         )
         return GuardResult(is_valid=False, violations=violations)
 
+    _disallowed_query_nodes = tuple(
+        cls
+        for name in ("Pivot", "Unpivot", "Summarize", "Describe", "Show", "Command")
+        if (cls := getattr(exp, name, None)) is not None
+    )
+    if _disallowed_query_nodes:
+        bad_node = statement.find(*_disallowed_query_nodes)
+        if bad_node is not None:
+            violations.append(
+                GuardViolation(
+                    kind="non_read_only_statement",
+                    message=f"Disallowed query construct: {type(bad_node).__name__}",
+                    repair_hint="Use standard SELECT queries against listed warehouse tables only.",
+                )
+            )
+            return GuardResult(is_valid=False, violations=violations)
+
     # Active subgraph: the packed columns' tables plus the fallback-mode
     # extras; restricted-column map keyed by bare name (AND across
     # same-named columns) exactly like the Rust.
@@ -238,7 +255,36 @@ def validate_hop1_sql(
 
     for select in all_selects:
         _check_tables(select, allowed_tables, cte_names, violations)
-        _check_projections(select, col_select_ok, violations)
+
+    # Propagate restricted-column taint across CTE/derived-table aliases so
+    # `SELECT t.sid FROM (SELECT student_id_hash AS sid ...)` cannot launder a
+    # restricted column past outer projection checks.
+    effective_col_select_ok = _propagate_restricted_aliases(all_selects, col_select_ok)
+    outer_select_ids = {id(s) for s in outer_selects}
+    outer_safe_agg_cols = _collect_outer_safe_agg_cols(outer_selects)
+    outer_aggregates = _outer_is_aggregating(outer_selects)
+
+    for select in all_selects:
+        if id(select) in outer_select_ids:
+            _check_projections(select, effective_col_select_ok, violations)
+        else:
+            _check_inner_projections(
+                select,
+                effective_col_select_ok,
+                outer_safe_agg_cols,
+                outer_aggregates,
+                violations,
+            )
+
+    # Catch any exp.Table nested outside standard Select FROM/JOIN slots.
+    existing_unauth_msgs = {v.message for v in violations if v.kind == "unauthorized_table"}
+    for tbl in statement.find_all(exp.Table):
+        extra_v: list[GuardViolation] = []
+        _validate_table_factor(tbl, allowed_tables, cte_names, extra_v)
+        for v in extra_v:
+            if v.message not in existing_unauth_msgs:
+                existing_unauth_msgs.add(v.message)
+                violations.append(v)
 
     # Identify CTEs actually reachable from the outer query body so unused
     # decoy CTEs cannot satisfy required_filters or k-anonymity demands.
@@ -262,6 +308,8 @@ def validate_hop1_sql(
     scoped_concepts = _scoped_concepts(ctx.matched_concepts, referenced)
 
     _check_required_filters(sql, active_selects, scoped_concepts, violations)
+    _check_mart_grain_aggregation(outer_selects, referenced, violations)
+    _check_temporal_join_keys(statement, referenced, violations)
 
     needs_k = any(concept["requires_k_suppression"] for concept in scoped_concepts)
     if needs_k and not _statement_enforces_k_min(
@@ -463,13 +511,199 @@ def _table_func_name(func: exp.Expression) -> str:
     return type(func).__name__.lower()
 
 
+def _select_relation_bindings(select: exp.Select, col_select_ok: dict[str, bool]) -> set[str]:
+    """Aliases and bare table names bound in `select`'s own FROM/JOIN scope
+    (excluding names that are known selectable columns when not used as an alias)."""
+    bindings: set[str] = set()
+    explicit_aliases: set[str] = set()
+    factors: list[exp.Expression] = []
+    from_clause = select.args.get("from_")
+    if isinstance(from_clause, exp.From) and from_clause.this is not None:
+        factors.append(from_clause.this)
+    for join in select.args.get("joins") or []:
+        if join.this is not None:
+            factors.append(join.this)
+    for factor in factors:
+        alias = str(factor.alias or "").strip().lower()
+        if alias:
+            explicit_aliases.add(alias)
+        if isinstance(factor, exp.Table) and isinstance(factor.this, exp.Identifier):
+            tname = factor.name.lower()
+            if tname and tname not in col_select_ok:
+                bindings.add(tname)
+    return bindings | explicit_aliases
+
+
+def _is_filter_semijoin_select(select: exp.Select) -> bool:
+    """True when `select` is a boolean semi-join subquery inside `IN (SELECT ...)`
+    or `EXISTS (SELECT ...)` — it filters rows and never returns columns."""
+    parent = select.parent
+    if isinstance(parent, exp.Subquery):
+        grandparent = parent.parent
+        if isinstance(grandparent, exp.In | exp.Exists):
+            return True
+    if isinstance(parent, exp.In | exp.Exists):
+        return True
+    return False
+
+
+def _expr_tainted_by_restricted(
+    expr: exp.Expression,
+    col_select_ok: dict[str, bool],
+) -> bool:
+    """True if `expr` references a restricted column outside safe non-window aggregates."""
+
+    def _walk(node: exp.Expression | None, *, in_window: bool = False) -> bool:
+        if node is None or isinstance(node, exp.Subquery | exp.Select):
+            return False
+        if isinstance(node, exp.Window):
+            return any(_walk(child, in_window=True) for child in node.iter_expressions())
+        if not in_window and isinstance(node, _SAFE_CARDINALITY_AGGS):
+            return False
+        if isinstance(node, exp.Column):
+            col_name = node.name.lower()
+            return bool(col_name) and col_select_ok.get(col_name) is False
+        return any(_walk(child, in_window=in_window) for child in node.iter_expressions())
+
+    return _walk(expr)
+
+
+def _propagate_restricted_aliases(
+    all_selects: list[exp.Select],
+    col_select_ok: dict[str, bool],
+) -> dict[str, bool]:
+    """Propagate restricted-column taint through aliases in inner selects/CTEs."""
+    effective = dict(col_select_ok)
+    for _ in range(5):
+        changed = False
+        for select in all_selects:
+            for item in select.expressions:
+                if not isinstance(item, exp.Alias):
+                    continue
+                alias_name = str(item.alias or "").strip().lower()
+                if not alias_name or not effective.get(alias_name, True):
+                    continue
+                if _expr_tainted_by_restricted(item.this, effective):
+                    effective[alias_name] = False
+                    changed = True
+        if not changed:
+            break
+    return effective
+
+
+def _collect_outer_safe_agg_cols(outer_selects: list[exp.Select]) -> set[str]:
+    """Bare column names consumed inside safe non-window cardinality aggregates
+    (COUNT / APPROX_COUNT_DISTINCT) in the outer query's SELECT or HAVING clauses."""
+    id_aggs = tuple(
+        cls for name in ("Count", "ApproxDistinct") if (cls := getattr(exp, name, None)) is not None
+    )
+    agg_cols: set[str] = set()
+
+    def _walk(node: exp.Expression | None, *, in_window: bool = False) -> None:
+        if node is None or isinstance(node, exp.Subquery | exp.Select):
+            return
+        if isinstance(node, exp.Window):
+            for child in node.iter_expressions():
+                _walk(child, in_window=True)
+            return
+        if not in_window and isinstance(node, id_aggs):
+            for col in node.find_all(exp.Column):
+                name = col.name.lower()
+                if name:
+                    agg_cols.add(name)
+            return
+        for child in node.iter_expressions():
+            _walk(child, in_window=in_window)
+
+    for select in outer_selects:
+        for expr in select.expressions:
+            _walk(expr)
+        having = select.args.get("having")
+        if having is not None:
+            _walk(having)
+    return agg_cols
+
+
+def _outer_is_aggregating(outer_selects: list[exp.Select]) -> bool:
+    """True when every outer SELECT aggregates rows (GROUP BY or safe aggregate
+    expression such as COUNT(*), AVG(...), SUM(...))."""
+    if not outer_selects:
+        return False
+    for select in outer_selects:
+        if select.args.get("group") is not None:
+            continue
+        has_agg = any(expr.find(_SAFE_CARDINALITY_AGGS) is not None for expr in select.expressions)
+        if not has_agg:
+            return False
+    return True
+
+
+def _select_group_by_cols(select: exp.Select) -> set[str]:
+    """Bare lowercase column names referenced in `select`'s GROUP BY clause."""
+    group = select.args.get("group")
+    if group is None:
+        return set()
+    return {col.name.lower() for col in group.find_all(exp.Column) if col.name}
+
+
+def _check_inner_projections(
+    select: exp.Select,
+    col_select_ok: dict[str, bool],
+    outer_safe_agg_cols: set[str],
+    outer_aggregates: bool,
+    violations: list[GuardViolation],
+) -> None:
+    """Check projections on CTEs / derived tables / subqueries.
+
+    - Wildcards (`SELECT *`, `COLUMNS(...)`) are always blocked.
+    - Semi-join filter subqueries (`WHERE x IN (SELECT student_id_hash ...)`,
+      `EXISTS (...)`) never project result columns and are permitted.
+    - A bare/aliased restricted column passed up from an inner derived table or
+      CTE solely so the outer query can compute `COUNT(DISTINCT ...)` — or as
+      the `GROUP BY` grain key of a per-student CTE whose outer query aggregates
+      rows (e.g. `COUNT(*) ... GROUP BY tier`) — is permitted. The outer query's
+      `_check_projections` (with tainted-alias propagation) still blocks any
+      direct or laundered projection of restricted columns.
+    """
+    relation_bindings = _select_relation_bindings(select, col_select_ok)
+    is_semijoin = _is_filter_semijoin_select(select)
+    inner_group_cols = _select_group_by_cols(select) if outer_aggregates else set()
+    for item in select.expressions:
+        expr = item.this if isinstance(item, exp.Alias) else item
+        if _is_wildcard_projection(expr):
+            violations.append(
+                GuardViolation(
+                    kind="wildcard_projection_blocked",
+                    message="SELECT * is blocked to prevent leaking non-selectable columns.",
+                    repair_hint="Explicitly list only permitted columns in the SELECT clause.",
+                )
+            )
+            continue
+        if is_semijoin:
+            continue
+        # Allow intermediate restricted key handoff when consumed by an outer
+        # COUNT/APPROX_COUNT_DISTINCT or used solely as the inner GROUP BY grain
+        # key beneath an aggregating outer query.
+        if isinstance(expr, exp.Column):
+            raw_col = expr.name.lower()
+            projected_name = (
+                str(item.alias or "").strip().lower() if isinstance(item, exp.Alias) else raw_col
+            )
+            if projected_name and projected_name in outer_safe_agg_cols:
+                continue
+            if outer_aggregates and raw_col and raw_col in inner_group_cols:
+                continue
+        _check_direct_column_projection(expr, col_select_ok, relation_bindings, violations)
+
+
 def _check_projections(
     select: exp.Select,
     col_select_ok: dict[str, bool],
     violations: list[GuardViolation],
 ) -> None:
-    """SELECT * (and alias.*) is blocked; direct columns hit the
-    bare-name restricted check (Rust check_projections)."""
+    """SELECT * (and alias.* / COLUMNS(...)) is blocked; direct or struct-wrapped
+    restricted columns hit the bare-name restricted check (Rust check_projections)."""
+    relation_bindings = _select_relation_bindings(select, col_select_ok)
     for item in select.expressions:
         expr = item.this if isinstance(item, exp.Alias) else item
         if _is_wildcard_projection(expr):
@@ -481,37 +715,89 @@ def _check_projections(
                 )
             )
         else:
-            _check_direct_column_projection(expr, col_select_ok, violations)
+            _check_direct_column_projection(expr, col_select_ok, relation_bindings, violations)
 
 
 def _is_wildcard_projection(expr: exp.Expression) -> bool:
-    """A bare Star or a Column whose sole part is a Star (alias.*)."""
+    """A bare Star, alias.*, or DuckDB COLUMNS(...) dynamic projection."""
     if isinstance(expr, exp.Star):
         return True
-    return isinstance(expr, exp.Column) and isinstance(expr.this, exp.Star)
+    if isinstance(expr, exp.Column) and isinstance(expr.this, exp.Star):
+        return True
+    cols_cls = getattr(exp, "Columns", None)
+    if cols_cls is not None and (isinstance(expr, cols_cls) or expr.find(cols_cls) is not None):
+        return True
+    return False
+
+
+_SAFE_CARDINALITY_AGGS: tuple[type[exp.Expression], ...] = tuple(
+    cls
+    for name in ("Count", "ApproxDistinct", "Sum", "Avg")
+    if (cls := getattr(exp, name, None)) is not None
+)
 
 
 def _check_direct_column_projection(
     expr: exp.Expression,
     col_select_ok: dict[str, bool],
+    relation_bindings: set[str],
     violations: list[GuardViolation],
 ) -> None:
-    """Block a restricted/hashed column projected directly or wrapped in
-    non-aggregate expressions (COALESCE, UPPER, CAST, concatenation, CASE).
+    """Block a restricted/hashed column projected directly, via whole-row table
+    struct reference (`SELECT stu`, `to_json(stu)`), via window functions, via
+    value-returning aggregates (`STRING_AGG`, `ARRAY_AGG`, `MIN`, `MAX`, `ANY_VALUE`),
+    or wrapped in non-aggregate expressions (COALESCE, UPPER, CAST, CASE).
 
-    References enclosed inside an aggregate function (COUNT, SUM, AVG, ...)
-    are permitted; inner subqueries are checked separately when their Select
-    nodes are walked.
+    Only true numeric/cardinality aggregates (`COUNT`, `APPROX_COUNT_DISTINCT`,
+    `SUM`, `AVG`) outside `OVER (...)` windows are exempted.
     """
     seen: set[str] = set()
+    wildcard_flagged = False
 
-    def _walk(node: exp.Expression | None) -> None:
-        if node is None or isinstance(node, exp.AggFunc | exp.Subquery | exp.Select):
+    def _walk(node: exp.Expression | None, *, in_window: bool = False) -> None:
+        nonlocal wildcard_flagged
+        if node is None or isinstance(node, exp.Subquery | exp.Select):
+            return
+        if isinstance(node, exp.Window):
+            for child in node.iter_expressions():
+                _walk(child, in_window=True)
+            return
+        if not in_window and isinstance(node, _SAFE_CARDINALITY_AGGS):
+            return
+        if isinstance(node, exp.Star):
+            if not wildcard_flagged:
+                wildcard_flagged = True
+                violations.append(
+                    GuardViolation(
+                        kind="wildcard_projection_blocked",
+                        message="Wildcard expression is blocked to prevent leaking non-selectable columns.",
+                        repair_hint="Explicitly list only permitted columns in the SELECT clause.",
+                    )
+                )
             return
         if isinstance(node, exp.Column):
             if isinstance(node.this, exp.Star):
+                if not wildcard_flagged:
+                    wildcard_flagged = True
+                    violations.append(
+                        GuardViolation(
+                            kind="wildcard_projection_blocked",
+                            message="SELECT * is blocked to prevent leaking non-selectable columns.",
+                            repair_hint="Explicitly list only permitted columns in the SELECT clause.",
+                        )
+                    )
                 return
             name = node.name.lower()
+            if not node.table and name in relation_bindings and f"__rel__:{name}" not in seen:
+                seen.add(f"__rel__:{name}")
+                violations.append(
+                    GuardViolation(
+                        kind="restricted_column_projection",
+                        message=f"Whole-row projection of table/alias `{name}` is blocked.",
+                        repair_hint="Explicitly list only permitted columns in the SELECT clause.",
+                    )
+                )
+                return
             if col_select_ok.get(name) is False and name not in seen:
                 seen.add(name)
                 if node.table:
@@ -532,9 +818,160 @@ def _check_direct_column_projection(
                 )
             return
         for child in node.iter_expressions():
-            _walk(child)
+            _walk(child, in_window=in_window)
 
     _walk(expr)
+
+
+_MART_SCHOOL_GRAIN_COLS: frozenset[str] = frozenset(
+    {"school_name", "cds_code", "school_code", "school_id"}
+)
+_MART_COARSE_DIM_COLS: frozenset[str] = frozenset(
+    {
+        "academic_year",
+        "reporting_category",
+        "reporting_category_label",
+        "district_name",
+        "county_name",
+        "aggregate_level",
+        "aggregate_level_label",
+    }
+)
+_MART_METRIC_PREFIXES: tuple[str, ...] = (
+    "ca_",
+    "su_",
+    "ex_",
+    "en_",
+    "ar_",
+    "hs_",
+    "frpm_",
+    "sbac_",
+    "elpac_",
+    "ela_curr",
+    "rs_",
+)
+
+
+_DEMOGRAPHICS_CELL_COLS: frozenset[str] = frozenset(
+    {"gender", "ethnicity", "primary_race", "school_id"}
+)
+_DEMOGRAPHICS_METRIC_COLS: frozenset[str] = frozenset(
+    {"student_count", "active_count", "avg_age", "min_age", "max_age", "active_rate"}
+)
+_ACADEMIC_YEAR_TABLES: frozenset[str] = frozenset(
+    {"dim_students", "fact_attendance", "fact_discipline"}
+)
+
+
+def _check_mart_grain_aggregation(
+    outer_selects: list[exp.Select],
+    referenced: set[str],
+    violations: list[GuardViolation],
+) -> None:
+    """Catch unaggregated fanout queries over multi-grain summary tables:
+    `mart_cde_school_accountability` (school × year × reporting_category) and
+    `dim_student_demographics` (grade × school × gender × race × flags).
+    """
+    agg_types = tuple(
+        cls
+        for name in ("AggFunc", "Count", "ApproxDistinct", "Sum", "Avg", "Min", "Max", "Window")
+        if (cls := getattr(exp, name, None)) is not None
+    )
+
+    if any(t.endswith("mart_cde_school_accountability") for t in referenced):
+        for select in outer_selects:
+            if select.args.get("group") is not None or select.args.get("distinct") is not None:
+                continue
+            if any(expr.find(agg_types) is not None for expr in select.expressions):
+                continue
+            projected_cols = {
+                col.name.lower()
+                for expr in select.expressions
+                for col in expr.find_all(exp.Column)
+                if col.name
+            }
+            if projected_cols & _MART_SCHOOL_GRAIN_COLS:
+                continue
+            has_coarse_dim = bool(projected_cols & _MART_COARSE_DIM_COLS)
+            has_metric = any(col.startswith(_MART_METRIC_PREFIXES) for col in projected_cols)
+            if has_coarse_dim and has_metric:
+                violations.append(
+                    GuardViolation(
+                        kind="unaggregated_mart_grain",
+                        message=(
+                            "Table `main_analytics.mart_cde_school_accountability` has "
+                            "school-level grain (1 row per school x academic_year x "
+                            "reporting_category), so selecting coarse dimensions without "
+                            "`school_name`/`cds_code` requires aggregation."
+                        ),
+                        repair_hint=(
+                            "Wrap numeric metrics in AVG(...) or SUM(...) (e.g. "
+                            "ROUND(AVG(ca_chronic_absent_rate_pct), 2)) and add GROUP BY "
+                            "for every non-aggregated SELECT column (with aggregate_level = 'S')."
+                        ),
+                    )
+                )
+                return
+
+    if any(t.endswith("dim_student_demographics") for t in referenced):
+        for select in outer_selects:
+            if select.args.get("group") is not None or select.args.get("distinct") is not None:
+                continue
+            if any(expr.find(agg_types) is not None for expr in select.expressions):
+                continue
+            projected_cols = {
+                col.name.lower()
+                for expr in select.expressions
+                for col in expr.find_all(exp.Column)
+                if col.name
+            }
+            if projected_cols & _DEMOGRAPHICS_CELL_COLS:
+                continue
+            if "grade_level" in projected_cols and (projected_cols & _DEMOGRAPHICS_METRIC_COLS):
+                violations.append(
+                    GuardViolation(
+                        kind="unaggregated_mart_grain",
+                        message=(
+                            "Table `main_core.dim_student_demographics` has one row per "
+                            "demographic cross-tab cell (grade x school x gender x race x flags), "
+                            "so summarizing by `grade_level` requires aggregation."
+                        ),
+                        repair_hint=(
+                            "Aggregate counts with SUM(student_count) and ages with "
+                            "ROUND(AVG(avg_age), 2), and add GROUP BY grade_level ORDER BY grade_level ASC."
+                        ),
+                    )
+                )
+                return
+
+
+def _check_temporal_join_keys(
+    statement: exp.Expression,
+    referenced: set[str],
+    violations: list[GuardViolation],
+) -> None:
+    """Catch cross-year fanout when joining `fact_academic_records` (`school_year`)
+    to multi-year student tables (`dim_students`, `fact_attendance`, `fact_discipline`,
+    which use `academic_year`) without matching or filtering on `school_year`."""
+    bare_refs = {t.rsplit(".", 1)[-1].lower() for t in referenced}
+    if "fact_academic_records" not in bare_refs or not (bare_refs & _ACADEMIC_YEAR_TABLES):
+        return
+    all_cols = {col.name.lower() for col in statement.find_all(exp.Column) if col.name}
+    if "academic_year" in all_cols and "school_year" not in all_cols:
+        violations.append(
+            GuardViolation(
+                kind="missing_temporal_join_key",
+                message=(
+                    "Joining `main_core.fact_academic_records` (`school_year`) to a multi-year "
+                    "student table (`academic_year`) without matching `school_year = academic_year` "
+                    "mixes grades from multiple academic years."
+                ),
+                repair_hint=(
+                    "Join on BOTH student_id_hash AND year (`ar.school_year = s.academic_year`) "
+                    "and filter `ar.school_year = 'YYYY-YYYY'`."
+                ),
+            )
+        )
 
 
 def _check_required_filters(
@@ -569,11 +1006,16 @@ def _check_required_filters(
     canonical_preds = {
         norm for pred in conjunctive_preds if (norm := _canonical_predicate(pred)) is not None
     }
-    stripped_sql = _normalize_whitespace(_SQL_COMMENT_RE.sub(" ", sql))
+    rendered_conjuncts: set[str] = set()
+    for pred in conjunctive_preds:
+        unwrapped = pred
+        while isinstance(unwrapped, exp.Paren):
+            unwrapped = unwrapped.this
+        rendered_conjuncts.add(_normalize_whitespace(unwrapped.sql(dialect="duckdb")))
 
     for concept in concepts:
         for required_filter in concept["required_filters"]:
-            if not _required_filter_satisfied(required_filter, canonical_preds, stripped_sql):
+            if not _required_filter_satisfied(required_filter, canonical_preds, rendered_conjuncts):
                 violations.append(
                     GuardViolation(
                         kind="missing_required_filter",
@@ -670,7 +1112,7 @@ def _is_int_str(text: str) -> bool:
 def _required_filter_satisfied(
     required_filter: str,
     canonical_preds: set[tuple[str, str, str]],
-    stripped_sql: str,
+    rendered_conjuncts: set[str],
 ) -> bool:
     try:
         parsed = sqlglot.parse_one(required_filter, dialect="duckdb")
@@ -687,8 +1129,17 @@ def _required_filter_satisfied(
         if op == "=" and val in ("0", "false"):
             return (col, "=", "0") in canonical_preds or (col, "=", "false") in canonical_preds
         return False
-    # Complex filter fallback (e.g., IN (...) or IS NOT NULL): comment-stripped match.
-    return _normalize_whitespace(required_filter) in stripped_sql
+    # Complex filter fallback (e.g., IN (...) or IS NOT NULL): must match an actual
+    # conjunctive WHERE/INNER-JOIN predicate, never a string literal or OR branch.
+    if parsed is not None:
+        unwrapped = parsed
+        while isinstance(unwrapped, exp.Paren):
+            unwrapped = unwrapped.this
+        norm_parsed = _normalize_whitespace(unwrapped.sql(dialect="duckdb"))
+        if norm_parsed in rendered_conjuncts:
+            return True
+    norm_raw = _normalize_whitespace(required_filter)
+    return norm_raw in rendered_conjuncts
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -829,13 +1280,20 @@ def _expr_enforces_k_min(expr: exp.Expression | None, k_min: int) -> bool:
     return False
 
 
+_SAFE_COUNT_WRAPPERS: tuple[type[exp.Expression], ...] = tuple(
+    cls for name in ("Min", "Max", "Least") if (cls := getattr(exp, name, None)) is not None
+)
+
+
 def _is_count_fn(expr: exp.Expression | None) -> bool:
-    """Rust is_count_fn parity: COUNT(...), or any function whose
-    positional arguments include one (MAX(COUNT(x)) counts)."""
-    if isinstance(expr, exp.Count):
+    """COUNT(...), APPROX_COUNT_DISTINCT(...), or MIN/MAX/LEAST over count
+    expressions (rejects tautological wrappers like GREATEST(5, COUNT(*)) or
+    COALESCE(5, COUNT(*)))."""
+    if isinstance(expr, exp.Count | exp.ApproxDistinct):
         return True
-    if isinstance(expr, exp.Func):
-        return any(_is_count_fn(arg) for arg in _positional_args(expr))
+    if isinstance(expr, _SAFE_COUNT_WRAPPERS):
+        args = _positional_args(expr)
+        return bool(args) and all(_is_count_fn(arg) for arg in args)
     return False
 
 
@@ -1119,7 +1577,7 @@ def _scoped_concepts_for_rows(ctx: PackedContext, query_tables: list[str] | None
     tables exactly the way the pre-tool allowlist resolves bare table
     references.
     """
-    if query_tables is None:
+    if not query_tables:
         return list(ctx.matched_concepts)
     concept_tables = _concept_tables(ctx.matched_concepts)
     tables: set[str] = set()

@@ -63,6 +63,8 @@ def sync_stage1_raw_views_to_duckdb(
     con = duckdb.connect(str(db_file))
     try:
         quoted_ds = f'"{dataset_name.replace(chr(34), chr(34) * 2)}"'
+        quoted_staging_ds = f'"{dataset_name.replace(chr(34), chr(34) * 2)}_staging"'
+        con.execute(f"DROP SCHEMA IF EXISTS {quoted_staging_ds} CASCADE")
         con.execute(f"CREATE SCHEMA IF NOT EXISTS {quoted_ds}")
 
         for tbl in RAW_TABLES:

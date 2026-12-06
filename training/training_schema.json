@@ -39,7 +39,13 @@
       },
       {
         "name": "primary_race",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "Hispanic/Latino",
+          "White",
+          "Asian",
+          "Black"
+        ]
       },
       {
         "name": "is_multi_racial",
@@ -55,7 +61,13 @@
       },
       {
         "name": "academic_year",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "2021-2022",
+          "2022-2023",
+          "2023-2024",
+          "2024-2025"
+        ]
       },
       {
         "name": "home_language",
@@ -277,7 +289,13 @@
       },
       {
         "name": "academic_year",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "2021-2022",
+          "2022-2023",
+          "2023-2024",
+          "2024-2025"
+        ]
       },
       {
         "name": "days_enrolled",
@@ -383,7 +401,13 @@
       },
       {
         "name": "academic_year",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "2021-2022",
+          "2022-2023",
+          "2023-2024",
+          "2024-2025"
+        ]
       },
       {
         "name": "incident_date",
@@ -391,11 +415,22 @@
       },
       {
         "name": "incident_type",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "Defiance",
+          "Fighting",
+          "Bullying",
+          "Harassment"
+        ]
       },
       {
         "name": "severity",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "Minor",
+          "Moderate",
+          "Serious"
+        ]
       },
       {
         "name": "resolution",
@@ -453,7 +488,14 @@
       },
       {
         "name": "school_year",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "description": "join to dim_students.academic_year / fact_attendance.academic_year",
+        "sample_values": [
+          "2021-2022",
+          "2022-2023",
+          "2023-2024",
+          "2024-2025"
+        ]
       },
       {
         "name": "grade",
@@ -533,19 +575,45 @@
       },
       {
         "name": "academic_year",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "2021-22",
+          "2022-23",
+          "2023-24",
+          "2024-25"
+        ]
       },
       {
         "name": "reporting_category",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "TA",
+          "SE",
+          "SS",
+          "SD",
+          "SH",
+          "SF",
+          "RA",
+          "RB",
+          "RH",
+          "RW"
+        ],
+        "description": "CDE Style-A code: TA=All, SE=EL, SS=SED, SD=SWD, SH=Homeless, SF=Foster, RA=Asian, RB=Black, RH=Hispanic, RW=White"
       },
       {
         "name": "reporting_category_label",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "Total (All Students)",
+          "English Learners",
+          "Socioeconomically Disadvantaged",
+          "Hispanic or Latino"
+        ]
       },
       {
         "name": "school_id",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "description": "SIS school ID (NULL for CDE-only rows; use school_name or cds_code)"
       },
       {
         "name": "school_name",
@@ -661,11 +729,13 @@
       },
       {
         "name": "hs_cumulative_enrollment",
-        "type": "INTEGER"
+        "type": "INTEGER",
+        "description": "total school enrollment, NOT homeless count — use hs_homeless_count"
       },
       {
         "name": "hs_homeless_count",
-        "type": "INTEGER"
+        "type": "INTEGER",
+        "description": "homeless student count (use instead of hs_cumulative_enrollment)"
       },
       {
         "name": "hs_doubled_up_pct",
@@ -793,7 +863,10 @@
       },
       {
         "name": "aggregate_level",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "S"
+        ]
       },
       {
         "name": "aggregate_level_label",
@@ -803,7 +876,13 @@
     "main_analytics.equity_by_race": [
       {
         "name": "primary_race",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "Hispanic/Latino",
+          "White",
+          "Asian",
+          "Black"
+        ]
       },
       {
         "name": "is_multi_racial",
@@ -883,7 +962,13 @@
       },
       {
         "name": "academic_year",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "2021-2022",
+          "2022-2023",
+          "2023-2024",
+          "2024-2025"
+        ]
       },
       {
         "name": "incident_count",
@@ -961,7 +1046,13 @@
       },
       {
         "name": "academic_year",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "2021-2022",
+          "2022-2023",
+          "2023-2024",
+          "2024-2025"
+        ]
       },
       {
         "name": "school_name",
@@ -991,7 +1082,13 @@
       },
       {
         "name": "academic_year",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "2021-2022",
+          "2022-2023",
+          "2023-2024",
+          "2024-2025"
+        ]
       },
       {
         "name": "gender",
@@ -1055,7 +1152,12 @@
       },
       {
         "name": "risk_level",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "Low",
+          "Moderate",
+          "High"
+        ]
       },
       {
         "name": "_loaded_at",
@@ -1065,7 +1167,13 @@
     "main_analytics.v_equity_outcomes_by_demographics": [
       {
         "name": "race_ethnicity",
-        "type": "VARCHAR"
+        "type": "VARCHAR",
+        "sample_values": [
+          "Hispanic/Latino",
+          "White",
+          "Asian",
+          "Black"
+        ]
       },
       {
         "name": "english_learner",

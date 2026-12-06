@@ -77,11 +77,14 @@ SELECT
     academic_risk_score,
     COALESCE(high_risk_domain_count, 0) AS high_risk_domain_count,
 
-    -- Composite well-being risk score
-    ROUND(
-        ((attendance_risk_score + discipline_risk_score + academic_risk_score) / 3.0) *
-        (1.0 + GREATEST(COALESCE(high_risk_domain_count, 0) - 1, 0) * 0.25),
-        1
+    -- Composite well-being risk score (capped at 100.0, M-6)
+    LEAST(
+        100.0,
+        ROUND(
+            ((attendance_risk_score + discipline_risk_score + academic_risk_score) / 3.0) *
+            (1.0 + GREATEST(COALESCE(high_risk_domain_count, 0) - 1, 0) * 0.25),
+            1
+        )
     ) AS wellbeing_risk_score,
 
     -- Risk level classification

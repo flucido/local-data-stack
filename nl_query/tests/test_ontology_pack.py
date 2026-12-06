@@ -638,3 +638,64 @@ def test_m1_token_dedup_and_distinctive_acronym_hits(tmp_path):
         dfs = pack.pack_for_query("Show DFS by county")
         assert dfs.fallback is False
         assert any(c["id"] == "metric.cde_ela" for c in dfs.matched_concepts)
+
+
+def test_non_cde_attendance_el_and_school_summary_questions_do_not_false_match(tmp_path):
+    """Regression: student attendance rate, English Learner demographic filters,
+    and school+schools singular/plural pairs must not falsely lock onto CDE
+    dashboard concepts; cross-domain GPA + discipline keeps fact_academic_records."""
+    with OntologyPack(_compile_certified(tmp_path)) as pack:
+        # Student attendance rate & EL demographics fall back cleanly to BM25
+        for q in (
+            "For English Learners, what's the relationship between attendance rate and GPA in 2023-2024?",
+            "Categorize students by attendance rate: 'Severe' (<80%), 'At Risk' (80-90%), 'Satisfactory' (>90%) for 2023-2024",
+            "Compare average GPA and percentage with good attendance by race/ethnicity for English Learners",
+            "Compare school-level average GPA, attendance rate, and high-risk percentage across all schools in school_summary",
+        ):
+            ctx = pack.pack_for_query(q)
+            assert (
+                ctx.fallback is True
+            ), f"Unexpected concept match for {q!r}: {ctx.matched_concepts}"
+
+        # Real ELPI/ELPAC progress questions still match metric.cde_elpi
+        elpi_q = pack.pack_for_query("Show English Learner progress by school")
+        assert elpi_q.fallback is False
+        assert any(c["id"] == "metric.cde_elpi" for c in elpi_q.matched_concepts)
+
+        # Cross-domain GPA + discipline includes curated fact_academic_records
+        cross = pack.pack_for_query(
+            "What is the average GPA for students with 3 or more discipline incidents in 2023-2024?",
+            pruned_tables=["main_core.fact_discipline", "main_core.fact_academic_records"],
+        )
+        assert cross.fallback is False
+        assert "main_core.fact_academic_records" in {c["table_name"] for c in cross.columns}
+
+
+def test_risk_view_questions_fall_back_instead_of_locking_onto_cde_chronic_mart(tmp_path):
+    """Questions explicitly asking for EWS chronic absenteeism risk scores/levels
+    must fall back to BM25 (`v_chronic_absenteeism_risk`) rather than locking onto
+    `metric.cde_chronic_absenteeism`."""
+    with OntologyPack(_compile_certified(tmp_path)) as pack:
+        h21 = pack.pack_for_query(
+            "Show student count and average chronic absenteeism risk score by risk level in 2023-2024"
+        )
+        assert h21.fallback is True
+        assert h21.matched_concepts == []
+
+        # Standard CDE chronic absenteeism questions still match the certified metric
+        cde_ca = pack.pack_for_query("Show chronic absenteeism rate by school in 2023-24")
+        assert cde_ca.fallback is False
+        assert any(c["id"] == "metric.cde_chronic_absenteeism" for c in cde_ca.matched_concepts)
+
+        # Student-level attendance rate filtered by suspension must not falsely
+        # lock onto mart-only metric.cde_suspension via the word "rate" in "attendance rate"
+        a01 = pack.pack_for_query(
+            "What's the average attendance rate for students with at least one suspension in 2023-2024?"
+        )
+        assert a01.fallback is True
+        assert a01.matched_concepts == []
+
+        # Genuine CDE suspension rate questions still match metric.cde_suspension
+        cde_su = pack.pack_for_query("Show suspension rate by school in 2023-24")
+        assert cde_su.fallback is False
+        assert any(c["id"] == "metric.cde_suspension" for c in cde_su.matched_concepts)

@@ -1,7 +1,8 @@
 use crate::agent_loop::{run_two_hop_agent_loop, LocalSlmBackend};
 use crate::medallion::{BronzeAttendanceInput, FilterSpec, MedallionEngine};
 use crate::schema_pruner::{
-    compile_hop1_gbnf, compile_hop2_gbnf, format_pruned_ddl, select_top_k_tables, SchemaCatalog,
+    compile_hop1_gbnf, compile_hop2_gbnf, format_pruned_ddl_ordered, select_top_k_tables_ordered,
+    SchemaCatalog,
 };
 use http::{Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,10 @@ pub enum IpcCommand {
     OverrideSchoolName {
         school_id: String,
         override_school_name: String,
+    },
+    ExportCsv {
+        filename: String,
+        csv_content: String,
     },
 }
 
@@ -96,8 +101,8 @@ pub fn handle_ipc_message(
                 engine,
                 catalog,
                 &slm,
-                top_k.unwrap_or(5),
-                max_retries.unwrap_or(2),
+                top_k.unwrap_or(5).clamp(1, 12),
+                max_retries.unwrap_or(2).min(4),
             ) {
                 Ok(trace) => {
                     let mut val =
@@ -118,16 +123,17 @@ pub fn handle_ipc_message(
 
         IpcCommand::GetSchemaCatalog { question, top_k } => {
             let k = top_k.unwrap_or(5);
-            let selected = if let Some(q) = question.as_deref() {
+            let ordered = if let Some(q) = question.as_deref() {
                 if !q.trim().is_empty() {
-                    select_top_k_tables(q, catalog, k)
+                    select_top_k_tables_ordered(q, catalog, k)
                 } else {
-                    catalog.clone()
+                    catalog.iter().map(|(t, c)| (t.clone(), c.clone())).collect()
                 }
             } else {
-                catalog.clone()
+                catalog.iter().map(|(t, c)| (t.clone(), c.clone())).collect()
             };
-            let ddl = format_pruned_ddl(&selected);
+            let ddl = format_pruned_ddl_ordered(&ordered);
+            let selected: SchemaCatalog = ordered.into_iter().collect();
             json!({
                 "status": "ok",
                 "table_count": selected.len(),
@@ -216,6 +222,21 @@ pub fn handle_ipc_message(
                 "message": e.to_string()
             }),
         },
+
+        IpcCommand::ExportCsv {
+            filename,
+            csv_content,
+        } => match write_sanitized_csv_export(&filename, &csv_content) {
+            Ok(saved_path) => json!({
+                "status": "ok",
+                "saved_path": saved_path.to_string_lossy()
+            }),
+            Err(e) => json!({
+                "status": "error",
+                "error_type": "CsvExportError",
+                "message": e
+            }),
+        },
     };
 
     if let (Some(req_id), Some(obj)) = (request_id, resp.as_object_mut()) {
@@ -244,6 +265,44 @@ pub fn parse_arrow_query_id(uri_str: &str) -> String {
         .to_string()
 }
 
+fn write_sanitized_csv_export(
+    filename: &str,
+    csv_content: &str,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let safe_stem: String = filename
+        .trim()
+        .trim_end_matches(".csv")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(48)
+        .collect();
+    let stem = if safe_stem.is_empty() {
+        "school_data_export"
+    } else {
+        safe_stem.as_str()
+    };
+    let target_dir = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .map(|h| h.join("Downloads"))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let out_path = target_dir.join(format!("{stem}.csv"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    use std::io::Write;
+    let mut f = opts
+        .open(&out_path)
+        .map_err(|e| format!("Failed to open export file: {e}"))?;
+    f.write_all(csv_content.as_bytes())
+        .map_err(|e| format!("Failed to write export CSV: {e}"))?;
+    Ok(out_path)
+}
+
 pub fn handle_arrow_protocol_request(
     request: Request<Vec<u8>>,
     engine: &Arc<MedallionEngine>,
@@ -253,11 +312,14 @@ pub fn handle_arrow_protocol_request(
         Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "application/vnd.apache.arrow.stream")
+            .header("X-Content-Type-Options", "nosniff")
             .header("Access-Control-Allow-Origin", "null")
             .header("X-Query-Id", entry.query_id)
             .header("X-Row-Count", entry.summary.row_count.to_string())
             .body(Cow::Owned((*entry.arrow_ipc_bytes).clone()))
-            .unwrap()
+            .unwrap_or_else(|_| {
+                Response::new(Cow::Borrowed(b"Invalid Arrow response headers" as &[u8]))
+            })
     } else {
         let body = serde_json::to_vec(&json!({
             "status": "error",
@@ -268,9 +330,10 @@ pub fn handle_arrow_protocol_request(
         Response::builder()
             .status(StatusCode::NOT_FOUND)
             .header("Content-Type", "application/json")
+            .header("X-Content-Type-Options", "nosniff")
             .header("Access-Control-Allow-Origin", "null")
             .body(Cow::Owned(body))
-            .unwrap()
+            .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"{}" as &[u8])))
     }
 }
 
@@ -304,6 +367,21 @@ pub fn is_allowed_webview_navigation(uri: &str) -> bool {
     )
 }
 
+fn escape_closing_tag_ci(input: &str, tag_name: &str) -> String {
+    let needle = format!("</{}", tag_name.to_ascii_lowercase());
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut last = 0usize;
+    for (idx, _) in lower.match_indices(&needle) {
+        out.push_str(&input[last..idx]);
+        out.push_str("<\\/");
+        out.push_str(&input[idx + 2..idx + needle.len()]);
+        last = idx + needle.len();
+    }
+    out.push_str(&input[last..]);
+    out
+}
+
 pub fn build_webview_html_from_dist(ui_dist_dir: &std::path::Path) -> String {
     let assets_dir = ui_dist_dir.join("assets");
     if let Ok(entries) = std::fs::read_dir(&assets_dir) {
@@ -317,11 +395,12 @@ pub fn build_webview_html_from_dist(ui_dist_dir: &std::path::Path) -> String {
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                 if ext == "css" {
                     if let Ok(c) = std::fs::read_to_string(&path) {
-                        css_bundle.push_str(&c);
+                        css_bundle.push_str(&escape_closing_tag_ci(&c, "style"));
+                        css_bundle.push('\n');
                     }
                 } else if ext == "js" {
                     if let Ok(j) = std::fs::read_to_string(&path) {
-                        let escaped = j.replace("</script", "<\\/script");
+                        let escaped = escape_closing_tag_ci(&j, "script");
                         js_bundle.push_str(&escaped);
                         js_bundle.push('\n');
                     }
@@ -423,17 +502,19 @@ pub fn default_bootstrap_html() -> &'static str {
       const requestId = cmdObj.request_id || ('req_' + Math.random().toString(36).slice(2));
       const msg = Object.assign({}, cmdObj, { request_id: requestId });
       return new Promise((resolve, reject) => {
+        if (!(window.ipc && window.ipc.postMessage)) {
+          reject(new Error('Desktop IPC bridge is not available.'));
+          return;
+        }
         const timer = setTimeout(() => {
           delete window.__ipcCallbacks[requestId];
-          reject(new Error('Desktop query timed out after 30 seconds.'));
-        }, 30000);
+          reject(new Error('Desktop query timed out after 90 seconds.'));
+        }, 90000);
         window.__ipcCallbacks[requestId] = function(payload) {
           clearTimeout(timer);
           resolve(payload);
         };
-        if (window.ipc && window.ipc.postMessage) {
-          window.ipc.postMessage(JSON.stringify(msg));
-        }
+        window.ipc.postMessage(JSON.stringify(msg));
       });
     };
 

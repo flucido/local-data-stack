@@ -99,7 +99,7 @@ models:
       +format: 'parquet'
 # Variable defaults
 vars:
-  salt_pii: "{{ env_var('PII_SALT') }}"
+  # salt_pii is read at runtime via Python UDF pii_hmac_sha256_env so env_var('PII_SALT') is never cached in target/partial_parse.msgpack
   attendance_risk_threshold: 85
   chronic_absence_threshold: 10
 

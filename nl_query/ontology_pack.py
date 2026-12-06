@@ -72,6 +72,8 @@ import math
 import os
 import sqlite3
 import tempfile
+import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -117,6 +119,11 @@ FTS_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
+# Tokens that may corroborate a domain-specific hit (e.g. "absence" + "rate",
+# "suspensions" + "schools") but must never qualify a concept purely on their
+# own (e.g. "school" + "rate" matching "out-of-school suspension rate").
+GENERIC_CORROBORATOR_TOKENS: frozenset[str] = frozenset({"school", "schools", "rate", "rates"})
+
 # A concept qualifies only with this many distinct question-token hits
 # against its FTS text (porter-stemmed on both sides), OR a single hit on
 # a distinctive K-12 accountability acronym below.
@@ -138,6 +145,14 @@ MAX_ANCHORS_PER_COL = 8
 SCHOOL_DIM_TABLE = "main_core.dim_school"
 SCHOOL_DIM_PREFIX = "dim_school"
 SCHOOL_KEYWORDS = ("school", "campus", "site", "elementary", "middle", "high")
+ACADEMIC_TABLE = "main_core.fact_academic_records"
+ACADEMIC_KEYWORDS = ("gpa", "grade", "grades", "course", "courses", "failing", "honor roll")
+# Predictive risk-scoring views (v_chronic_absenteeism_risk, v_wellbeing_risk_profiles)
+# are analytics views, not CDE Dashboard accountability indicators.
+RISK_VIEW_PHRASES = ("risk score", "risk level", "risk profile", "risk tier", "high-risk")
+CHRONIC_ABSENT_CONCEPT_IDS = frozenset(
+    {"metric.cde_chronic_absenteeism", "metric.chronic_absenteeism_student_level"}
+)
 
 
 # ── Packed result (the contract consumed by the guards and harness) ────
@@ -184,13 +199,17 @@ def _content_tokens(user_query: str) -> list[str]:
             current = []
     if current:
         tokens.append("".join(current))
-    return list(
+    raw = list(
         dict.fromkeys(
             token.lower()
             for token in tokens
             if len(token) >= 2 and token.lower() not in FTS_STOPWORDS
         )
     )
+    # Collapse singular/plural pairs (e.g. "school" + "schools") so the same
+    # porter stem cannot count twice toward MIN_TOKEN_OVERLAPS.
+    seen = set(raw)
+    return [t for t in raw if not (len(t) > 3 and t.endswith("s") and t[:-1] in seen)]
 
 
 def build_fts5_or_query(user_query: str) -> str | None:
@@ -333,6 +352,26 @@ CREATE TABLE joins (
 """
 
 
+_BUNDLE_INIT_LOCK = threading.Lock()
+
+
+def _is_matching_sqlite_bundle(candidate: Path, expected_sha: str, expected_ts: str) -> bool:
+    if not candidate.exists():
+        return False
+    try:
+        check = sqlite3.connect(f"file:{quote(str(candidate))}?mode=ro", uri=True)
+        try:
+            meta = dict(check.execute("SELECT key, value FROM meta").fetchall())
+        finally:
+            check.close()
+        return (
+            meta.get("source_sha256", "") == expected_sha
+            and meta.get("compiled_at_utc", "") == expected_ts
+        )
+    except sqlite3.DatabaseError:
+        return False
+
+
 def _write_sqlite_from_bundle_dict(bundle: dict[str, Any], db_path: Path) -> Path:
     """Materialize a compiled ontology_bundle.json dict into a SQLite FTS5 DB.
 
@@ -340,9 +379,10 @@ def _write_sqlite_from_bundle_dict(bundle: dict[str, Any], db_path: Path) -> Pat
     temp-dir cache keyed by source_sha256 if db_path.parent is read-only.
     """
     target = db_path
+    uniq = f"{os.getpid()}.{uuid.uuid4().hex}"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target.with_suffix(f".db.{os.getpid()}.tmp")
+        tmp_path = target.with_suffix(f".db.{uniq}.tmp")
         tmp_path.touch()
         tmp_path.unlink()
     except OSError:
@@ -350,7 +390,7 @@ def _write_sqlite_from_bundle_dict(bundle: dict[str, Any], db_path: Path) -> Pat
         cache_dir = Path(tempfile.gettempdir()) / "lfed_ontology_bundles"
         cache_dir.mkdir(parents=True, exist_ok=True)
         target = cache_dir / f"{db_path.stem}_{sha}.db"
-        tmp_path = target.with_suffix(f".db.{os.getpid()}.tmp")
+        tmp_path = target.with_suffix(f".db.{uniq}.tmp")
 
     if tmp_path.exists():
         tmp_path.unlink()
@@ -472,22 +512,18 @@ def ensure_sqlite_bundle(bundle_path: str | Path) -> Path:
     expected_sha = str(bundle.get("source_sha256") or "")
     expected_ts = str(bundle.get("compiled_at_utc") or "")
 
-    if db_path.exists():
-        try:
-            check = sqlite3.connect(f"file:{quote(str(db_path))}?mode=ro", uri=True)
-            try:
-                meta = dict(check.execute("SELECT key, value FROM meta").fetchall())
-            finally:
-                check.close()
-            if (
-                meta.get("source_sha256", "") == expected_sha
-                and meta.get("compiled_at_utc", "") == expected_ts
-            ):
-                return db_path
-        except sqlite3.DatabaseError:
-            pass
-
-    return _write_sqlite_from_bundle_dict(bundle, db_path)
+    with _BUNDLE_INIT_LOCK:
+        if _is_matching_sqlite_bundle(db_path, expected_sha, expected_ts):
+            return db_path
+        sha_prefix = (expected_sha or "nosha")[:16]
+        cached_db = (
+            Path(tempfile.gettempdir())
+            / "lfed_ontology_bundles"
+            / f"{db_path.stem}_{sha_prefix}.db"
+        )
+        if _is_matching_sqlite_bundle(cached_db, expected_sha, expected_ts):
+            return cached_db
+        return _write_sqlite_from_bundle_dict(bundle, db_path)
 
 
 # ── The packer ──────────────────────────────────────────────────────────
@@ -547,16 +583,24 @@ class OntologyPack:
             bundle_tables = {
                 row[0] for row in conn.execute("SELECT DISTINCT table_name FROM columns")
             }
+            self._bundle_tables = bundle_tables
             self._school_dim_tables = resolve_school_dim(bundle_tables)
         except sqlite3.DatabaseError:
             conn.close()
             raise
         self._conn = conn
         self._db_path = resolved_path
+        self._lock = threading.Lock()
 
     def close(self) -> None:
         """Close the underlying read-only SQLite connection."""
-        if getattr(self, "_conn", None) is not None:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(self, "_conn", None) is not None:
+                    self._conn.close()
+                    self._conn = None
+        elif getattr(self, "_conn", None) is not None:
             self._conn.close()
             self._conn = None
 
@@ -597,32 +641,43 @@ class OntologyPack:
         the packer cannot know what the model saw. The matched path
         ignores pruned_tables (its active set comes from the concepts).
         """
-        concepts, used_concepts = self._select_concepts(question, BUDGET_CONCEPTS)
-        if not concepts:
-            return PackedContext(
-                bundle_version=self._bundle_version,
-                k_anonymity_min=self._k_anonymity_min,
-                matched_concepts=[],
-                joins=[],
-                columns=self._fallback_columns(pruned_tables),
-                prompt_block="",
-                estimated_tokens=0,
-                fallback=True,
-            )
+        with self._lock:
+            concepts, used_concepts = self._select_concepts(question, BUDGET_CONCEPTS)
+            if not concepts:
+                return PackedContext(
+                    bundle_version=self._bundle_version,
+                    k_anonymity_min=self._k_anonymity_min,
+                    matched_concepts=[],
+                    joins=[],
+                    columns=self._fallback_columns(pruned_tables),
+                    prompt_block="",
+                    estimated_tokens=0,
+                    fallback=True,
+                )
 
-        total_tokens = used_concepts
+            total_tokens = used_concepts
 
-        active_tables = {table for c in concepts for table in c["required_tables"]}
-        if mentions_school(question):
-            active_tables.update(self._school_dim_tables)
+            active_tables = {table for c in concepts for table in c["required_tables"]}
+            if mentions_school(question):
+                active_tables.update(self._school_dim_tables)
+            # Cross-domain companion: when a question spans a certified metric
+            # plus student GPA/course outcomes (e.g. a04/c10) and BM25 pruned
+            # the curated academic table, keep it in the active subgraph.
+            if pruned_tables and ACADEMIC_TABLE in self._bundle_tables:
+                q_lower = question.lower()
+                pruned_lower = {str(t).lower() for t in pruned_tables}
+                if ACADEMIC_TABLE in pruned_lower and any(
+                    kw in q_lower for kw in ACADEMIC_KEYWORDS
+                ):
+                    active_tables.add(ACADEMIC_TABLE)
 
-        joins, used_joins = self._select_joins(active_tables, BUDGET_JOINS)
-        total_tokens += used_joins
-        active_tables.update(j["left_table"] for j in joins)
-        active_tables.update(j["right_table"] for j in joins)
+            joins, used_joins = self._select_joins(active_tables, BUDGET_JOINS)
+            total_tokens += used_joins
+            active_tables.update(j["left_table"] for j in joins)
+            active_tables.update(j["right_table"] for j in joins)
 
-        columns, used_columns = self._select_columns(active_tables, concepts, BUDGET_COLUMNS)
-        total_tokens += used_columns
+            columns, used_columns = self._select_columns(active_tables, concepts, BUDGET_COLUMNS)
+            total_tokens += used_columns
 
         footer = (
             "[RULES]\n- DuckDB SQL only. Suppress groups with "
@@ -699,17 +754,33 @@ class OntologyPack:
             return [], 0
 
         overlap_counts: dict[str, int] = {}
+        specific_hits: set[str] = set()
         acronym_hits: set[str] = set()
         for token in _content_tokens(question):
             for (concept_id,) in self._conn.execute(self._TOKEN_SQL, (f'"{token}"',)):
                 overlap_counts[concept_id] = overlap_counts.get(concept_id, 0) + 1
+                if token not in GENERIC_CORROBORATOR_TOKENS:
+                    specific_hits.add(concept_id)
                 if token in DISTINCTIVE_ACRONYM_TOKENS:
                     acronym_hits.add(concept_id)
         qualified = {
             concept_id
             for concept_id, hits in overlap_counts.items()
-            if hits >= MIN_TOKEN_OVERLAPS or concept_id in acronym_hits
+            if (hits >= MIN_TOKEN_OVERLAPS and concept_id in specific_hits)
+            or concept_id in acronym_hits
         }
+        q_lower = question.lower()
+        if any(phrase in q_lower for phrase in RISK_VIEW_PHRASES):
+            qualified -= CHRONIC_ABSENT_CONCEPT_IDS
+        # Do not let the word "rate" from "attendance rate" corroborate the
+        # CDE mart-only suspension-rate concept on a student-level attendance
+        # query that never asks for a suspension rate (e.g. a01).
+        if (
+            "attendance rate" in q_lower
+            and "suspension rate" not in q_lower
+            and "suspensions" not in q_lower
+        ):
+            qualified.discard("metric.cde_suspension")
         if not qualified:
             return [], 0
 

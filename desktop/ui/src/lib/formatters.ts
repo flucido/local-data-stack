@@ -21,7 +21,15 @@ const decimalFormatter = new Intl.NumberFormat("en-US", {
  * is expressed as a 0..1 ratio (`max(|col|) <= 1.0`) or an already-scaled
  * 0..100 percentage (`max(|col|) > 1.0`).
  */
-export function detectColumnIsRatio(values: unknown[]): boolean {
+const ALREADY_PERCENT_COL_RE = /(?:^pct_|_pct$|_percent$|_pct_)/i;
+
+export function detectColumnIsRatio(
+  values: unknown[],
+  columnName?: string
+): boolean {
+  if (columnName && ALREADY_PERCENT_COL_RE.test(columnName)) {
+    return false;
+  }
   let maxAbs = 0;
   let seenNumeric = false;
   for (const v of values) {

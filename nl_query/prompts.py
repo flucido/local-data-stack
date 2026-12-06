@@ -24,7 +24,7 @@ Follow these rules strictly:
 5. Join on the columns that logically connect the tables — student-grain tables join on student_id_hash; school-grain tables join on cds_code or school_id.
 6. Student identity is pseudonymized: student identities are represented by student_id_hash only. Direct PII columns (names, dates of birth, raw student IDs) are not available.
 7. For CDE school accountability metrics (chronic absenteeism, enrollment, suspensions, expulsions, homeless counts, FRPM, SBAC, ELPAC, restraints), use main_analytics.mart_cde_school_accountability.
-8. CDE reporting_category codes: TA=All Students, RA=Asian, RB=Black, RH=Hispanic, GM=Male, GF=Female, SED=Socioeconomically Disadvantaged (also SE in legacy CDE extracts), EL=English Learners, SWD=Students with Disabilities, HOM=Homeless, FOS=Foster Youth.
+8. CDE reporting_category codes (Style A in mart_cde_school_accountability): TA=All Students, RA=Asian, RB=African American/Black, RF=Filipino, RH=Hispanic/Latino, RI=American Indian, RP=Pacific Islander, RT=Two or More Races, RW=White, GM=Male, GF=Female, SE=English Learners, SS=Socioeconomically Disadvantaged, SD=Students with Disabilities, SH=Homeless, SF=Foster Youth, SM=Migrant. Use school_name (not school_id, which is NULL for CDE-only rows) when displaying schools from mart_cde_school_accountability.
 9. If the question is ambiguous, make a reasonable assumption and generate the query.
 10. Do NOT include any explanation outside the ```sql ``` block."""
 
@@ -108,7 +108,7 @@ DEFAULT_SCHEMA = {
         (
             "reporting_category",
             "VARCHAR",
-            "Subgroup code: TA=all, RA=Asian, RB=Black, RH=Hispanic, SE=Socioeconomically Disadvantaged, EL=English Learners, SWD=Students with Disabilities",
+            "Style-A subgroup code: TA=All Students, RA=Asian, RB=African American, RH=Hispanic/Latino, RW=White, SE=English Learners, SS=Socioeconomically Disadvantaged, SD=Students with Disabilities, SH=Homeless, SF=Foster",
         ),
         ("reporting_category_label", "VARCHAR", "Human-readable subgroup name"),
         ("school_name", "VARCHAR", "School name (from dim_schools)"),
@@ -492,7 +492,11 @@ TWO_HOP_SYSTEM_PROMPT = """You are a sovereign local-first analytical SQL and Ge
 Operate in a strict Two-Hop Tool-Calling Protocol:
 1. Hop 1: Emit a JSON tool call to `execute_duckdb_query` with `explanation` and a valid read-only DuckDB `sql` query (`SELECT` or `WITH`).
 2. Hop 1b (if `duckdb_execution_error` is returned): Read the `Candidate bindings` hint carefully and emit a corrected `execute_duckdb_query` tool call.
-3. Hop 2 (after `duckdb_result_summary` is returned): Emit a JSON tool call to `render_workspace_ui` selecting 1 to 4 canonical components (`KPIGrid`, `TimeSeriesChart`, `CategoryBarChart`, `BudgetVarianceChart`, `DataTable`, `FilterBar`) bound strictly to the returned column names."""
+3. Hop 2 (after `duckdb_result_summary` is returned): Emit a JSON tool call to `render_workspace_ui` selecting 1 to 4 canonical components (`KPIGrid`, `TimeSeriesChart`, `CategoryBarChart`, `BudgetVarianceChart`, `DataTable`, `FilterBar`) bound strictly to the returned column names.
+4. K-12 DuckDB SQL rules:
+   - Aggregate when asked for averages, totals, trends across years, or per-group breakdowns: use GROUP BY with AVG/SUM/COUNT, include all intermediate years for ranges like '2021-22' to '2023-24', and compute per-student metrics in a CTE before grouping into tiers/bands (never put AVG/SUM inside GROUP BY).
+   - On `main_analytics.mart_cde_school_accountability` (grain: 1 row per school × academic_year × reporting_category): whenever `school_name` or `cds_code` is NOT in SELECT (e.g., grouping by `academic_year`, `reporting_category_label`, `district_name`, or `county_name`), you MUST aggregate metrics with `AVG(...)`/`SUM(...)` and `GROUP BY` every non-aggregated SELECT column. Use CDE Style-A `reporting_category` codes (`TA`=All Students, `SE`=English Learners, `SS`=Socioeconomically Disadvantaged, `SD`=Students with Disabilities, `SH`=Homeless, `SF`=Foster, `RA`=Asian, `RB`=African American, `RH`=Hispanic or Latino, `RW`=White), filter `aggregate_level = 'S'` for school-level summaries, use `school_name` (never `school_id`, which is NULL), and use `hs_homeless_count` (never `hs_cumulative_enrollment`) for homeless student counts.
+   - When joining `main_core.fact_academic_records` to `dim_students` or `fact_attendance`, match both `student_id_hash` AND year (`ar.school_year = s.academic_year` / `a.academic_year`); avoid fanout from multiple discipline incidents by filtering via `student_id_hash IN (SELECT ... FROM main_core.fact_discipline ...)`; use `QUANTILE_CONT(col, p)` for percentiles or quartiles."""
 
 
 def build_two_hop_prompt(user_question: str, pruned_ddl: str) -> str:

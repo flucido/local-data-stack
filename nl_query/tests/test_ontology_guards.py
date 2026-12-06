@@ -997,3 +997,232 @@ def test_hop2_empty_concept_allowlist_skips_metric_check():
     ok, errors = validate_hop2_genui({"archetype": "TimeSeriesChart"}, ctx)
     assert ok is True
     assert errors == []
+
+
+def test_wave1_blocks_pivot_columns_agg_window_tautology_and_empty_tables():
+    """Regression suite for Wave 1 (C2/L2): PIVOT/SUMMARIZE/UNPIVOT, COLUMNS(),
+    whole-row alias struct refs, STRING_AGG/MIN/window over restricted cols,
+    GREATEST(5, COUNT(*)) tautologies, and empty query_tables post-tool scope."""
+    for non_ro in (
+        "SELECT column_name FROM (SUMMARIZE main_staging.stg_finance)",
+        f"SELECT val FROM (UNPIVOT {FACT_TABLE} ON student_id_hash INTO NAME col VALUE val)",
+        f"SELECT * FROM (PIVOT {FACT_TABLE} ON school_code USING COUNT(*))",
+    ):
+        res = validate_hop1_sql(non_ro, COMPANION_CTX)
+        assert not res.is_valid, non_ro
+        assert "non_read_only_statement" in [v.kind for v in res.violations]
+
+    for col_star in (
+        f"SELECT COLUMNS('.*') FROM {FACT_TABLE} WHERE eligible_days >= 31 GROUP BY school_code {COMPANION_K_HAVING}",
+        f"SELECT to_json(COLUMNS('.*')) FROM {FACT_TABLE} WHERE eligible_days >= 31 GROUP BY school_code {COMPANION_K_HAVING}",
+    ):
+        res = validate_hop1_sql(col_star, COMPANION_CTX)
+        assert not res.is_valid, col_star
+        assert "wildcard_projection_blocked" in [v.kind for v in res.violations]
+
+    for leak_expr in (
+        "att",
+        "to_json(att)",
+        "STRING_AGG(student_id_hash, ',')",
+        "ARRAY_AGG(student_id_hash)",
+        "MIN(student_id_hash)",
+        "FIRST_VALUE(student_id_hash) OVER ()",
+    ):
+        res = validate_hop1_sql(
+            f"SELECT {leak_expr} AS leaked FROM {FACT_TABLE} AS att "
+            f"WHERE eligible_days >= 31 GROUP BY school_code {COMPANION_K_HAVING}",
+            COMPANION_CTX,
+        )
+        assert not res.is_valid, leak_expr
+        assert "restricted_column_projection" in [v.kind for v in res.violations], leak_expr
+
+    for tautology in (
+        "HAVING GREATEST(5, COUNT(DISTINCT student_id_hash)) >= 5",
+        "HAVING COALESCE(5, COUNT(*)) >= 5",
+    ):
+        res = validate_hop1_sql(
+            f"SELECT school_code, COUNT(DISTINCT student_id_hash) AS n FROM {FACT_TABLE} "
+            f"WHERE eligible_days >= 31 GROUP BY school_code {tautology}",
+            COMPANION_CTX,
+        )
+        assert not res.is_valid, tautology
+        assert "missing_k_anonymity_suppression" in [v.kind for v in res.violations]
+
+    # Empty query_tables=[] must degrade fail-closed (same as None), never disabling post-tool checks
+    post_res = validate_result_rows(
+        pd.DataFrame({"student_count": [2], "absence_rate": [145.0]}),
+        POST_CTX,
+        query_tables=[],
+    )
+    assert not post_res.is_valid
+    assert {v.kind for v in post_res.violations} == {"k_anonymity_breach", "rate_out_of_bounds"}
+
+    # Complex required_filters must not be satisfied by string literals or OR tautologies
+    complex_concept = _concept(
+        "metric.complex_filter",
+        "Complex Filter Metric",
+        "COUNT(*)",
+        [FACT_TABLE],
+        ["school_code IN ('S1', 'S2')"],
+        False,
+        "count",
+    )
+    complex_ctx = _packed([complex_concept], FACT_COLUMNS)
+    literal_bypass = validate_hop1_sql(
+        f"SELECT 'school_code IN (''S1'', ''S2'')' AS msg, COUNT(*) AS n FROM {FACT_TABLE}",
+        complex_ctx,
+    )
+    assert not literal_bypass.is_valid
+    or_bypass = validate_hop1_sql(
+        f"SELECT COUNT(*) AS n FROM {FACT_TABLE} WHERE school_code IN ('S1', 'S2') OR 1 = 1",
+        complex_ctx,
+    )
+    assert not or_bypass.is_valid
+    valid_complex = validate_hop1_sql(
+        f"SELECT COUNT(*) AS n FROM {FACT_TABLE} WHERE school_code IN ('S1', 'S2')",
+        complex_ctx,
+    )
+    assert valid_complex.is_valid
+
+
+def test_inner_restricted_key_allowed_for_outer_count_and_semijoin_while_blocking_laundering():
+    """Derived tables and CTEs handing off `student_id_hash` solely for outer
+    COUNT/COUNT(DISTINCT) or semi-join filtering pass; alias laundering and
+    unaggregated inner projections remain blocked."""
+    fallback_fact_ctx = _packed([], FACT_COLUMNS)
+    extras = [FACT_TABLE]
+
+    # c08 pattern: derived table passes student_id_hash to outer COUNT(student_id_hash)
+    c08 = validate_hop1_sql(
+        f"SELECT risk_band, COUNT(student_id_hash) AS student_count "
+        f"FROM (SELECT student_id_hash, CASE WHEN attendance_rate < 0.8 THEN 'Severe' "
+        f"ELSE 'OK' END AS risk_band FROM {FACT_TABLE}) t GROUP BY risk_band",
+        fallback_fact_ctx,
+        extra_allowed_tables=extras,
+    )
+    assert c08.is_valid, c08.to_slm_feedback()
+
+    # c09 pattern: CTE passes student_id_hash to outer COUNT(DISTINCT student_id_hash)
+    c09 = validate_hop1_sql(
+        f"WITH per_student AS (SELECT student_id_hash, AVG(attendance_rate) AS r "
+        f"FROM {FACT_TABLE} GROUP BY student_id_hash) "
+        f"SELECT CASE WHEN r >= 0.9 THEN 'High' ELSE 'Low' END AS band, "
+        f"COUNT(DISTINCT student_id_hash) AS n FROM per_student GROUP BY band",
+        fallback_fact_ctx,
+        extra_allowed_tables=extras,
+    )
+    assert c09.is_valid, c09.to_slm_feedback()
+
+    # c09 COUNT(*) pattern: per-student CTE grouped by student_id_hash under outer COUNT(*)
+    c09_star = validate_hop1_sql(
+        f"WITH per_student AS (SELECT student_id_hash, AVG(attendance_rate) AS r "
+        f"FROM {FACT_TABLE} GROUP BY student_id_hash) "
+        f"SELECT CASE WHEN r >= 0.9 THEN 'High' ELSE 'Low' END AS band, "
+        f"COUNT(*) AS n FROM per_student GROUP BY band",
+        fallback_fact_ctx,
+        extra_allowed_tables=extras,
+    )
+    assert c09_star.is_valid, c09_star.to_slm_feedback()
+
+    # a01/a04 pattern: WHERE student_id_hash IN (SELECT student_id_hash ...)
+    semijoin = validate_hop1_sql(
+        f"SELECT ROUND(AVG(attendance_rate), 4) AS avg_att FROM {FACT_TABLE} "
+        f"WHERE student_id_hash IN (SELECT student_id_hash FROM {FACT_TABLE} "
+        f"WHERE eligible_days >= 31)",
+        fallback_fact_ctx,
+        extra_allowed_tables=extras,
+    )
+    assert semijoin.is_valid, semijoin.to_slm_feedback()
+
+    # Alias laundering: SELECT t.sid FROM (SELECT student_id_hash AS sid ...) t MUST fail
+    launder = validate_hop1_sql(
+        f"SELECT t.sid FROM (SELECT student_id_hash AS sid FROM {FACT_TABLE}) t",
+        fallback_fact_ctx,
+        extra_allowed_tables=extras,
+    )
+    assert not launder.is_valid
+    assert "restricted_column_projection" in [v.kind for v in launder.violations]
+
+    # Unused restricted projection in a CTE NOT aggregated by outer COUNT MUST fail
+    unused = validate_hop1_sql(
+        f"WITH leaked AS (SELECT student_id_hash, school_code FROM {FACT_TABLE}) "
+        f"SELECT school_code FROM leaked",
+        fallback_fact_ctx,
+        extra_allowed_tables=extras,
+    )
+    assert not unused.is_valid
+    assert "restricted_column_projection" in [v.kind for v in unused.violations]
+
+
+def test_mart_grain_guard_blocks_unaggregated_coarse_dimensions_and_allows_school_or_grouped():
+    """Selecting coarse dimensions + CDE metrics from mart_cde_school_accountability
+    without school_name/cds_code and without GROUP BY/aggregation trips
+    `unaggregated_mart_grain`, while aggregated or school-level queries pass."""
+    unagg = validate_hop1_sql(
+        f"SELECT academic_year, reporting_category_label, ca_chronic_absent_rate_pct "
+        f"FROM {MART_TABLE} WHERE reporting_category IN ('SE', 'SS') AND aggregate_level = 'S'",
+        MART_CTX,
+    )
+    assert not unagg.is_valid
+    assert "unaggregated_mart_grain" in [v.kind for v in unagg.violations]
+
+    agg = validate_hop1_sql(
+        f"SELECT academic_year, reporting_category_label, "
+        f"ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_ca "
+        f"FROM {MART_TABLE} WHERE reporting_category IN ('SE', 'SS') AND aggregate_level = 'S' "
+        f"GROUP BY academic_year, reporting_category_label",
+        MART_CTX,
+    )
+    assert agg.is_valid, agg.to_slm_feedback()
+
+    school_grain = validate_hop1_sql(
+        f"SELECT school_name, ca_chronic_absent_rate_pct FROM {MART_TABLE} "
+        f"WHERE academic_year = '2023-24' AND reporting_category = 'TA' AND aggregate_level = 'S'",
+        MART_CTX,
+    )
+    assert school_grain.is_valid, school_grain.to_slm_feedback()
+
+    # dim_student_demographics unaggregated by grade_level fails; grouped passes
+    demo_extras = ["main_core.dim_student_demographics"]
+    demo_unagg = validate_hop1_sql(
+        "SELECT grade_level, active_count, avg_age FROM main_core.dim_student_demographics",
+        _packed([], []),
+        extra_allowed_tables=demo_extras,
+    )
+    assert not demo_unagg.is_valid
+    assert "unaggregated_mart_grain" in [v.kind for v in demo_unagg.violations]
+
+    demo_agg = validate_hop1_sql(
+        "SELECT grade_level, SUM(student_count) AS n, ROUND(AVG(avg_age), 2) AS mean_age "
+        "FROM main_core.dim_student_demographics GROUP BY grade_level",
+        _packed([], []),
+        extra_allowed_tables=demo_extras,
+    )
+    assert demo_agg.is_valid, demo_agg.to_slm_feedback()
+
+
+def test_temporal_join_guard_requires_school_year_when_joining_academic_records_to_student_tables():
+    """Joining fact_academic_records (`school_year`) to dim_students (`academic_year`)
+    without matching `school_year` trips `missing_temporal_join_key`."""
+    extras = ["main_core.fact_academic_records", "main_core.dim_students"]
+    bad = validate_hop1_sql(
+        "SELECT s.primary_race, AVG(ar.gpa_points) AS avg_gpa "
+        "FROM main_core.fact_academic_records ar "
+        "JOIN main_core.dim_students s ON ar.student_id_hash = s.student_id_hash "
+        "WHERE s.academic_year = '2023-2024' GROUP BY s.primary_race",
+        _packed([], []),
+        extra_allowed_tables=extras,
+    )
+    assert not bad.is_valid
+    assert "missing_temporal_join_key" in [v.kind for v in bad.violations]
+
+    good = validate_hop1_sql(
+        "SELECT s.primary_race, ROUND(AVG(ar.gpa_points), 2) AS avg_gpa "
+        "FROM main_core.fact_academic_records ar "
+        "JOIN main_core.dim_students s ON ar.student_id_hash = s.student_id_hash "
+        "AND ar.school_year = s.academic_year "
+        "WHERE ar.school_year = '2023-2024' GROUP BY s.primary_race",
+        _packed([], []),
+        extra_allowed_tables=extras,
+    )
+    assert good.is_valid, good.to_slm_feedback()

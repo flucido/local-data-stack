@@ -134,7 +134,7 @@ DOMAIN_SYNONYMS: dict[str, list[str]] = {
     ],
     "disadvantaged": [
         "reporting_category",
-        "se",
+        "ss",
         "economically_disadvantaged",
         "free_reduced_lunch_flag",
     ],
@@ -144,6 +144,7 @@ DOMAIN_SYNONYMS: dict[str, list[str]] = {
         "homeless_student_enrollment",
         "hs_homeless_count",
         "homeless_count",
+        "sh",
     ],
     "shelter": [
         "stg_cde__homeless_enrollment",
@@ -151,7 +152,7 @@ DOMAIN_SYNONYMS: dict[str, list[str]] = {
         "hs_shelters_pct",
         "temporarily_doubled_up",
     ],
-    "foster": ["foster_care_flag", "reporting_category", "fos"],
+    "foster": ["foster_care_flag", "reporting_category", "sf"],
     "hispanic": [
         "reporting_category",
         "ethnicity",
@@ -192,7 +193,7 @@ DOMAIN_SYNONYMS: dict[str, list[str]] = {
         "ell_status",
         "home_language",
         "reporting_category",
-        "el",
+        "se",
         "english_learner",
         "pct_ell",
         "dim_students",
@@ -211,11 +212,22 @@ DOMAIN_SYNONYMS: dict[str, list[str]] = {
         "special_education",
         "pct_special_ed",
         "special_ed_count",
-        "swd",
+        "sd",
     ],
-    "disability": ["special_education_flag", "reporting_category", "swd"],
-    "disabilities": ["special_education_flag", "reporting_category", "swd"],
-    "gpa": ["fact_academic_records", "gpa_points", "grade", "course_id", "is_passing", "avg_gpa"],
+    "disability": ["special_education_flag", "reporting_category", "sd"],
+    "disabilities": ["special_education_flag", "reporting_category", "sd"],
+    "gpa": [
+        "fact_academic_records",
+        "fact_academic_records",
+        "gpa_points",
+        "school_year",
+        "course_id",
+        "is_passing",
+        "avg_gpa",
+    ],
+    "academic": ["fact_academic_records", "gpa_points", "school_year", "course_id"],
+    "school": ["dim_schools", "school_name", "school_id", "school_summary"],
+    "schools": ["dim_schools", "school_name", "school_id", "school_summary"],
     "grade": ["grade_level", "fact_academic_records", "gpa_points", "dim_students"],
     "course": ["fact_academic_records", "course_id", "section_id", "credit_earned", "is_passing"],
     "failing": ["fact_academic_records", "gpa_points", "is_passing", "pct_below_c"],
@@ -424,9 +436,9 @@ def score_tables_bm25(
     final_scores: dict[str, float] = {}
     for t_name, base_score in raw_scores.items():
         shared = anchor_keys & table_join_keys.get(t_name, set())
-        fk_boost = 0.4 * len(shared) if shared and t_name not in top_anchors else 0.0
+        fk_boost = 1.5 * len(shared) if shared and t_name not in top_anchors else 0.0
         if shared and (".dim_" in t_name or t_name.startswith("dim_")):
-            fk_boost += 0.5
+            fk_boost += 2.5
         final_scores[t_name] = round(base_score + fk_boost, 4)
 
     return sorted(final_scores.items(), key=lambda x: (-x[1], x[0]))
@@ -496,6 +508,9 @@ def format_pruned_ddl(pruned_schema: dict[str, Any]) -> str:
             if samples:
                 sample_str = ", ".join(repr(s) for s in samples[:4])
                 base += f" [e.g. {sample_str}]"
+            desc = str(c.get("description") or "").strip()
+            if desc:
+                base += f" ({desc})"
             col_parts.append(base)
         lines.append(f"{idx}. {table_name}: {', '.join(col_parts)}")
     return "\n".join(lines)

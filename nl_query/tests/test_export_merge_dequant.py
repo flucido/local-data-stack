@@ -250,6 +250,34 @@ def test_copy_base_aux_files_never_overwrites_merged_artifacts(tmp_path):
     assert (merged / "tokenizer_config.json").read_text(encoding="utf-8") == "MERGED-OWN"
 
 
+def test_copy_adapter_aux_files_prefers_adapter_tokenizer_and_skips_weights(tmp_path):
+    base = _make_base_dir(tmp_path)
+    (base / "pytorch_model.bin.index.json").write_text("{}", encoding="utf-8")
+    (base / "quantization_config.json").write_text("{}", encoding="utf-8")
+
+    adapter = tmp_path / "adapter_src"
+    adapter.mkdir()
+    (adapter / "chat_template.jinja").write_text("ADAPTER-TEMPLATE", encoding="utf-8")
+    (adapter / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (adapter / "adapter_model.safetensors").write_bytes(b"\x00" * 8)
+    (adapter / "README.md").write_text("card", encoding="utf-8")
+
+    merged = tmp_path / "merged-bf16"
+    merged.mkdir()
+    (merged / "config.json").write_text('{"dtype": "bfloat16"}', encoding="utf-8")
+
+    modal_export_gguf._copy_adapter_aux_files(adapter, merged)
+    modal_export_gguf._copy_base_aux_files(base, merged)
+
+    shipped = {p.name for p in merged.iterdir()}
+    assert (merged / "chat_template.jinja").read_text(encoding="utf-8") == "ADAPTER-TEMPLATE"
+    assert "adapter_config.json" not in shipped
+    assert "adapter_model.safetensors" not in shipped
+    assert "README.md" not in shipped
+    assert "pytorch_model.bin.index.json" not in shipped
+    assert "quantization_config.json" not in shipped
+
+
 def test_export_timeout_covers_the_14b_cpu_imatrix():
     """Source-level resourcing pin: the export function's timeout must be
     ≥ 7h. Task 13's 4h was sized for the conversion stages; the 14B's

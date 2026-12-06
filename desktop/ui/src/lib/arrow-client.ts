@@ -1,8 +1,7 @@
-import { Table, tableFromArrays, tableFromIPC, tableToIPC } from "apache-arrow";
+import { DataType, tableFromArrays, tableFromIPC, tableToIPC } from "apache-arrow";
 
 export interface DecodedArrowDataset {
   queryId: string;
-  table: Table;
   columns: string[];
   rows: Record<string, unknown>[];
   byteLength: number;
@@ -10,8 +9,60 @@ export interface DecodedArrowDataset {
 }
 
 /**
- * Decode raw Apache Arrow IPC stream bytes directly into an Arrow Table
- * and lightweight row proxies in <5ms.
+ * Decode an Apache Arrow Decimal128 little-endian two's complement Uint32Array
+ * into a JS number scaled by 10^-scale.
+ */
+export function decodeArrowDecimal(
+  words: Uint32Array,
+  scale: number
+): number {
+  let acc = 0n;
+  for (let i = words.length - 1; i >= 0; i--) {
+    acc = (acc << 32n) | BigInt(words[i] >>> 0);
+  }
+  const bitWidth = BigInt(words.length * 32);
+  const signBit = 1n << (bitWidth - 1n);
+  if ((acc & signBit) !== 0n) {
+    acc -= 1n << bitWidth;
+  }
+  return Number(acc) / Math.pow(10, scale);
+}
+
+function normalizeArrowCell(val: unknown, fieldType: DataType): unknown {
+  if (val === null || val === undefined) {
+    return null;
+  }
+  if (DataType.isDecimal(fieldType)) {
+    if (val instanceof Uint32Array) {
+      return decodeArrowDecimal(val, fieldType.scale);
+    }
+    if (typeof val === "bigint") {
+      return Number(val) / Math.pow(10, fieldType.scale);
+    }
+  }
+  if (DataType.isDate(fieldType)) {
+    const dt = val instanceof Date ? val : new Date(Number(val));
+    if (!Number.isNaN(dt.getTime())) {
+      return dt.toISOString().slice(0, 10);
+    }
+  }
+  if (DataType.isTimestamp(fieldType)) {
+    const dt = val instanceof Date ? val : new Date(Number(val));
+    if (!Number.isNaN(dt.getTime())) {
+      return dt.toISOString();
+    }
+  }
+  if (typeof val === "bigint") {
+    return Number(val);
+  }
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    return val.toISOString().slice(0, 10);
+  }
+  return val;
+}
+
+/**
+ * Decode raw Apache Arrow IPC stream bytes directly into lightweight row objects in <5ms.
  */
 export function decodeArrowIPCStream(
   ipcBytes: Uint8Array,
@@ -19,24 +70,24 @@ export function decodeArrowIPCStream(
 ): DecodedArrowDataset {
   const start = performance.now();
   const table = tableFromIPC(ipcBytes);
-  const columns = table.schema.fields.map((f) => f.name);
+  const fields = table.schema.fields;
+  const columns = fields.map((f) => f.name);
   const rows: Record<string, unknown>[] = [];
 
   const numRows = table.numRows;
-  const colVectors = columns.map((name) => table.getChild(name));
+  const colVectors = fields.map((_, idx) => table.getChildAt(idx));
 
   for (let r = 0; r < numRows; r++) {
     const obj: Record<string, unknown> = {};
     for (let c = 0; c < columns.length; c++) {
-      const val = colVectors[c]?.get(r);
-      obj[columns[c]] = typeof val === "bigint" ? Number(val) : val;
+      const raw = colVectors[c]?.get(r);
+      obj[columns[c]] = normalizeArrowCell(raw, fields[c].type);
     }
     rows.push(obj);
   }
 
   return {
     queryId,
-    table,
     columns,
     rows,
     byteLength: ipcBytes.byteLength,
@@ -79,11 +130,19 @@ export async function fetchArrowDataset(
   fallbackRows?: Record<string, unknown>[],
   fallbackColumns?: string[]
 ): Promise<DecodedArrowDataset> {
+  const encodedId = encodeURIComponent(queryId);
   let response: Response | null = null;
   try {
-    response = await fetch(`arrow://${queryId}`);
+    response = await fetch(`arrow://${encodedId}`);
   } catch (err) {
-    if (fallbackRows === undefined && !(err instanceof TypeError)) {
+    if (err instanceof TypeError) {
+      try {
+        response = await fetch(`http://arrow.localhost/${encodedId}`);
+      } catch {
+        // Fall through to original error / fallbackRows handling below
+      }
+    }
+    if (response === null && fallbackRows === undefined) {
       throw err instanceof Error
         ? err
         : new Error(`Failed to fetch dataset for ${queryId}`);

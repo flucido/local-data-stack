@@ -369,10 +369,10 @@ sources:
           - name: _loaded_at
           - name: _source_file
 
-      - name: cde_assessment_caspp
+      - name: cde_sbac_caaspp
         description: |
           SBAC/CAASPP assessment scores from ZIP files (caret-delimited).
-          School × year × student_group × grade grain. 3.86M rows for 2022.
+          School × year × student_group × grade grain. 3.86M rows.
         columns:
           - name: county_code
           - name: district_code

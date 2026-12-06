@@ -33,6 +33,7 @@ enrollment_with_grades AS (
     SELECT
         ab.course_id,
         ab.school_id,
+        ab.school_year,
         ds.grade_level,
         ds.ell_program_flag AS english_learner,
         ds.special_education_flag AS special_education,
@@ -58,6 +59,7 @@ SELECT
     course_id,
     school_id,
     grade_level,
+    school_year,
     COUNT(DISTINCT student_id_hash) AS enrollment_count,
     COUNT(DISTINCT student_id_hash) AS student_count,
     ROUND(AVG(grade_numeric), 2) AS avg_grade_numeric,
@@ -69,9 +71,10 @@ SELECT
         100.0 * SUM(grade_a_or_b) / NULLIF(COUNT(*), 0),
         2
     ) AS pct_a_b_grades,
-    -- Disaggregated by subgroup (k >= 5 suppression)
+    -- Disaggregated by subgroup (two-sided k >= 5 DISTINCT students suppression, M-2)
     CASE
-        WHEN SUM(CASE WHEN english_learner THEN 1 ELSE 0 END) >= 5 THEN ROUND(
+        WHEN COUNT(DISTINCT CASE WHEN english_learner THEN student_id_hash END) >= 5
+         AND COUNT(DISTINCT CASE WHEN NOT COALESCE(english_learner, FALSE) THEN student_id_hash END) NOT BETWEEN 1 AND 4 THEN ROUND(
             100.0 * SUM(CASE WHEN english_learner THEN passed ELSE 0 END) /
             NULLIF(SUM(CASE WHEN english_learner THEN 1 ELSE 0 END), 0),
             2
@@ -79,7 +82,8 @@ SELECT
         ELSE NULL
     END AS pct_passed_ell,
     CASE
-        WHEN SUM(CASE WHEN special_education THEN 1 ELSE 0 END) >= 5 THEN ROUND(
+        WHEN COUNT(DISTINCT CASE WHEN special_education THEN student_id_hash END) >= 5
+         AND COUNT(DISTINCT CASE WHEN NOT COALESCE(special_education, FALSE) THEN student_id_hash END) NOT BETWEEN 1 AND 4 THEN ROUND(
             100.0 * SUM(CASE WHEN special_education THEN passed ELSE 0 END) /
             NULLIF(SUM(CASE WHEN special_education THEN 1 ELSE 0 END), 0),
             2
@@ -87,7 +91,8 @@ SELECT
         ELSE NULL
     END AS pct_passed_sped,
     CASE
-        WHEN SUM(CASE WHEN free_reduced_lunch THEN 1 ELSE 0 END) >= 5 THEN ROUND(
+        WHEN COUNT(DISTINCT CASE WHEN free_reduced_lunch THEN student_id_hash END) >= 5
+         AND COUNT(DISTINCT CASE WHEN NOT COALESCE(free_reduced_lunch, FALSE) THEN student_id_hash END) NOT BETWEEN 1 AND 4 THEN ROUND(
             100.0 * SUM(CASE WHEN free_reduced_lunch THEN passed ELSE 0 END) /
             NULLIF(SUM(CASE WHEN free_reduced_lunch THEN 1 ELSE 0 END), 0),
             2
@@ -97,5 +102,5 @@ SELECT
     term,
     CURRENT_TIMESTAMP AS _loaded_at
 FROM enrollment_with_grades
-GROUP BY 1, 2, 3, term
+GROUP BY 1, 2, 3, school_year, term
 HAVING COUNT(DISTINCT student_id_hash) >= 5

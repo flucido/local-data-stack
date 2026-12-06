@@ -368,7 +368,6 @@ metrics:
       - chronic absence
       - chronic absenteeism rate
       - chronically absent
-      - attendance rate
     sql_expr: "AVG(ca_chronic_absent_rate_pct)"
     required_tables:
       - main_analytics.mart_cde_school_accountability
@@ -421,14 +420,13 @@ metrics:
 
   - id: metric.cde_elpi
     kind: metric
-    label: English Learner Progress Indicator
+    label: ELPI (EL Progress Indicator)
     synonyms:
       - ELPI
-      - English Learner Progress
+      - ELPAC
       - ELPAC progress
       - EL progress
-      - ELPAC
-      - english learners making progress
+      - learner progress
     # ELPI status rate = % of ELs who progressed >= 1 level OR maintained
     # Performance Level 4 (the rill cde_elpac.yaml numerator definition).
     # Reconstructed from the mart's stored component percentages, which
@@ -530,3 +528,13 @@ relationships:
     right: main_core.dim_schools
     sql: "aca.school_id = sch.school_id"
     cardinality: many_to_one
+
+  - left: main_core.fact_discipline
+    right: main_core.fact_academic_records
+    sql: "dis.student_id_hash = aca.student_id_hash AND dis.academic_year = aca.school_year"
+    cardinality: many_to_many
+
+  - left: main_core.fact_attendance
+    right: main_core.fact_academic_records
+    sql: "att.student_id_hash = aca.student_id_hash AND att.academic_year = aca.school_year"
+    cardinality: many_to_many

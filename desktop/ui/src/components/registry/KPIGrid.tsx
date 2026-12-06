@@ -40,15 +40,22 @@ export const KPIGrid: React.FC<ComponentProps> = ({ spec, rows }) => {
         {spec.metrics.map((m, idx) => {
           const rawVal = firstRow[m.value_column];
           const isRatioScale = detectColumnIsRatio(
-            rows.map((r) => r[m.value_column])
+            rows.map((r) => r[m.value_column]),
+            m.value_column
           );
-          const deltaVal = m.delta_column
-            ? Number(firstRow[m.delta_column])
-            : undefined;
-          const hasDelta = deltaVal !== undefined && !Number.isNaN(deltaVal);
+          const rawDelta = m.delta_column ? firstRow[m.delta_column] : undefined;
+          const deltaVal =
+            rawDelta !== null && rawDelta !== undefined && rawDelta !== ""
+              ? Number(rawDelta)
+              : undefined;
+          const hasDelta = deltaVal !== undefined && Number.isFinite(deltaVal);
           const isIncrease = hasDelta && deltaVal >= 0;
           const adverse = isAdverseMetric(m.label, m.value_column);
           const isFavorable = adverse ? !isIncrease : isIncrease;
+          const displayDelta =
+            hasDelta && m.value_format === "percent" && isRatioScale && Math.abs(deltaVal) <= 1.0
+              ? deltaVal * 100
+              : deltaVal;
 
           return (
             <article key={`${m.value_column}-${idx}`} className="kpi-card">
@@ -67,7 +74,9 @@ export const KPIGrid: React.FC<ComponentProps> = ({ spec, rows }) => {
                     }`}
                   >
                     {isIncrease ? "+" : ""}
-                    {deltaVal.toFixed(1)}%
+                    {m.value_format === "percent" && displayDelta !== undefined
+                      ? `${displayDelta.toFixed(1)}%`
+                      : formatMetricValue(deltaVal, m.value_format, false)}
                   </span>
                 ) : null}
               </div>

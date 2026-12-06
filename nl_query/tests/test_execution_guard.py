@@ -321,3 +321,49 @@ class TestExecuteSafe:
     def test_execute_safe_blocks_read_parquet(self, db):
         with pytest.raises(ValueError, match="file-reading function"):
             execute_safe(db, "```sql\nSELECT * FROM read_parquet('data/*.parquet')\n```")
+
+    @pytest.mark.parametrize(
+        "attack_sql",
+        [
+            "-- '\nSELECT first_name, last_name, ssn FROM main_core.dim_students WHERE '1' -- '\n= '1' AND 1 IN (SELECT 1)",
+            "/* outer /* inner */ ' */ SELECT first_name FROM main_core.dim_students WHERE '1' /* ' */ = '1'",
+            "SELECT * FROM (PIVOT -- '\nduckdb_tables() ON schema_name USING first(sql) -- '\n)",
+            "SELECT acct FROM (PIVOT main_staging.stg_finance ON amount USING first(acct) GROUP BY acct)",
+            "SELECT 1 -- '\n) AS _escape; DROP TABLE main_core.dim_students; SELECT '1' -- '\n= '1'",
+            "SELECT to_json(t) FROM main_core.dim_students t",
+            "SELECT CAST(t AS VARCHAR) FROM main_core.dim_students t",
+            "SELECT student_id FROM main_core.dim_students",
+            "SELECT s.student_id FROM main_core.dim_students s",
+        ],
+    )
+    def test_wave1_blocks_comment_quote_pivot_and_nested_struct_bypasses(self, db, attack_sql):
+        with pytest.raises(ValueError):
+            validate_sql(attack_sql, conn=db)
+
+    def test_wave1_allows_benign_apostrophe_in_sql_comment(self, db):
+        benign = (
+            "-- Show each school's enrollment count\n"
+            "SELECT school_id, COUNT(*) AS cnt\n"
+            "FROM main_core.dim_students\n"
+            "WHERE academic_year = '2023-2024'\n"
+            "GROUP BY school_id"
+        )
+        validate_sql(benign, conn=db)
+
+    def test_wave1_get_schema_info_hides_analytics_for_hex_and_student_key(self):
+        import duckdb
+        from data_engine import get_schema_info
+
+        con = duckdb.connect(":memory:")
+        con.execute("CREATE SCHEMA main_analytics")
+        con.execute("CREATE TABLE main_analytics.analytics_for_hex (student_id_hash VARCHAR)")
+        con.execute(
+            "CREATE TABLE main_analytics.v_chronic_absenteeism_risk "
+            "(student_key VARCHAR, school_id VARCHAR, risk_level VARCHAR)"
+        )
+        info = get_schema_info(con)
+        con.close()
+        assert "main_analytics.analytics_for_hex" not in info
+        cols = [c[0] for c in info.get("main_analytics.v_chronic_absenteeism_risk", [])]
+        assert "student_key" not in cols
+        assert "school_id" in cols

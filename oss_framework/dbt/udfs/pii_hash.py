@@ -29,6 +29,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import hmac
+import os
 
 _PLACEHOLDER_SALTS = {
     "replace_with_your_secure_random_salt",
@@ -41,6 +42,19 @@ _PLACEHOLDER_SALTS = {
 }
 
 
+def _validate_salt(salt: str) -> str:
+    if (
+        not isinstance(salt, str)
+        or len(salt) < 16
+        or salt.lower() in _PLACEHOLDER_SALTS
+        or salt.lower().startswith("replace_with_")
+    ):
+        raise ValueError(
+            "PII salt must be at least 16 characters and must not use a placeholder value."
+        )
+    return salt
+
+
 @functools.lru_cache(maxsize=65536)
 def pii_hmac_sha256(value: str | None, salt: str) -> str:
     """Return the HMAC-SHA256 hex digest of ``value`` using ``salt`` as key.
@@ -51,16 +65,21 @@ def pii_hmac_sha256(value: str | None, salt: str) -> str:
     salt is constant within a build and identifier cardinality is small —
     mirroring ``scripts/anonymize_aeries.py``.
     """
-    if (
-        len(salt) < 16
-        or salt.lower() in _PLACEHOLDER_SALTS
-        or salt.lower().startswith("replace_with_")
-    ):
-        raise ValueError(
-            "PII salt must be at least 16 characters and must not use a placeholder value."
-        )
+    _validate_salt(salt)
     return hmac.new(
         salt.encode("utf-8"),
         (value or "").encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
+
+
+def pii_hmac_sha256_env(value: str | None) -> str:
+    """Return the HMAC-SHA256 hex digest of ``value`` using ``os.environ['PII_SALT']``.
+
+    Reads ``PII_SALT`` inside Python so the secret salt never enters compiled
+    dbt SQL, ``target/manifest.json``, or ``logs/dbt.log`` (SEC-2).
+    """
+    salt = os.environ.get("PII_SALT", "")
+    if not salt:
+        raise ValueError("PII_SALT environment variable is required for PII hashing.")
+    return pii_hmac_sha256(value, salt)

@@ -107,9 +107,16 @@ def _install_modal_stub() -> None:
         def __init__(self) -> None:
             self.added_dirs: list[tuple[str, str | None]] = []
             self.pip_packages: list[str] = []
+            self.env_vars: dict[str, str] = {}
 
         def pip_install(self, *args, **kwargs):
             self.pip_packages.extend(str(arg) for arg in args)
+            return self
+
+        def env(self, vars_dict=None, **kwargs):
+            if isinstance(vars_dict, dict):
+                self.env_vars.update({str(k): str(v) for k, v in vars_dict.items()})
+            self.env_vars.update({str(k): str(v) for k, v in kwargs.items()})
             return self
 
         def add_local_dir(self, local_path, remote_path=None, *args, **kwargs):
@@ -1182,3 +1189,35 @@ def test_default_bundle_derives_from_the_resolved_root():
     src = (REPO_ROOT / "training" / "modal_train_slm.py").read_text(encoding="utf-8")
     assert "DEFAULT_ONTOLOGY_BUNDLE = PROJECT_ROOT /" in src
     assert "PROJECT_ROOT = _resolve_project_root(__file__)" in src
+
+
+def test_train_image_silences_accelerate_gvisor_warning_and_defaults_to_guard_aware_dataset():
+    """The Modal image sets ACCELERATE_LOG_LEVEL=error (silencing Modal gVisor's
+    false-positive kernel 4.19.0 warning) and defaults to the assembled guard-aware
+    dataset rather than the legacy LFM3-1.7B file."""
+    assert modal_train_slm.train_image.env_vars.get("ACCELERATE_LOG_LEVEL") == "error"
+    sig = inspect.signature(modal_train_slm.train_two_hop)
+    assert sig.parameters["dataset_path"].default == "/vol/guard_aware_train.jsonl"
+
+
+def test_sanitize_saved_adapter_metadata_rewrites_local_cache_paths(tmp_path):
+    """Saved adapter_config.json and README.md must record the Hub model id,
+    never a `/root/.cache/huggingface/hub/...` snapshot path."""
+    snap = "/root/.cache/huggingface/hub/models--unsloth--qwen2.5-coder-14b-instruct-bnb-4bit/snapshots/ecfc63c"
+    base_id = "unsloth/qwen2.5-coder-14b-instruct-bnb-4bit"
+    (tmp_path / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": snap, "r": 64}), encoding="utf-8"
+    )
+    (tmp_path / "README.md").write_text(
+        f"---\nbase_model: {snap}\ntags:\n- peft\n- base_model:adapter:{snap}\n---\n# Card\n",
+        encoding="utf-8",
+    )
+
+    modal_train_slm._sanitize_saved_adapter_metadata(tmp_path, base_id)
+
+    cfg = json.loads((tmp_path / "adapter_config.json").read_text(encoding="utf-8"))
+    assert cfg["base_model_name_or_path"] == base_id
+    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert snap not in readme
+    assert f"base_model: {base_id}" in readme
+    assert f"base_model:adapter:{base_id}" in readme
