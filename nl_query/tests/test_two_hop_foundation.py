@@ -233,6 +233,27 @@ def test_top_k_schema_pruner_k12_domains():
     # Full column lists are required (must match the training-time prompt format exactly).
     # 5 wide K-12 tables ≈ 4-5k chars; the real guarantee is top-k pruning, not column truncation.
     assert len(ddl_text) < 7000
+    assert "homeless student count" in ddl_text
+
+    # Multi-table student query retrieves all three star-schema tables (a03)
+    pruned_a03 = select_top_k_tables(
+        "For English Learners, what's the relationship between attendance rate and GPA in 2023-2024?",
+        schema,
+        k=5,
+    )
+    assert {
+        "main_core.fact_attendance",
+        "main_core.fact_academic_records",
+        "main_core.dim_students",
+    } <= set(pruned_a03)
+
+    # School-summary overview retrieves both school_summary and dim_schools (h27)
+    pruned_h27 = select_top_k_tables(
+        "Compare school-level average GPA, attendance rate, and high-risk percentage across all schools in school_summary",
+        schema,
+        k=5,
+    )
+    assert {"main_analytics.school_summary", "main_core.dim_schools"} <= set(pruned_h27)
 
 
 def test_training_tables_with_distractors_preserves_gold_tables():

@@ -489,6 +489,7 @@
       {
         "name": "school_year",
         "type": "VARCHAR",
+        "description": "join to dim_students.academic_year / fact_attendance.academic_year",
         "sample_values": [
           "2021-2022",
           "2022-2023",
@@ -728,11 +729,13 @@
       },
       {
         "name": "hs_cumulative_enrollment",
-        "type": "INTEGER"
+        "type": "INTEGER",
+        "description": "total school enrollment, NOT homeless count — use hs_homeless_count"
       },
       {
         "name": "hs_homeless_count",
-        "type": "INTEGER"
+        "type": "INTEGER",
+        "description": "homeless student count (use instead of hs_cumulative_enrollment)"
       },
       {
         "name": "hs_doubled_up_pct",

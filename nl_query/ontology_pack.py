@@ -772,6 +772,15 @@ class OntologyPack:
         q_lower = question.lower()
         if any(phrase in q_lower for phrase in RISK_VIEW_PHRASES):
             qualified -= CHRONIC_ABSENT_CONCEPT_IDS
+        # Do not let the word "rate" from "attendance rate" corroborate the
+        # CDE mart-only suspension-rate concept on a student-level attendance
+        # query that never asks for a suspension rate (e.g. a01).
+        if (
+            "attendance rate" in q_lower
+            and "suspension rate" not in q_lower
+            and "suspensions" not in q_lower
+        ):
+            qualified.discard("metric.cde_suspension")
         if not qualified:
             return [], 0
 

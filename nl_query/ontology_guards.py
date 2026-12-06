@@ -262,6 +262,7 @@ def validate_hop1_sql(
     effective_col_select_ok = _propagate_restricted_aliases(all_selects, col_select_ok)
     outer_select_ids = {id(s) for s in outer_selects}
     outer_safe_agg_cols = _collect_outer_safe_agg_cols(outer_selects)
+    outer_aggregates = _outer_is_aggregating(outer_selects)
 
     for select in all_selects:
         if id(select) in outer_select_ids:
@@ -271,6 +272,7 @@ def validate_hop1_sql(
                 select,
                 effective_col_select_ok,
                 outer_safe_agg_cols,
+                outer_aggregates,
                 violations,
             )
 
@@ -306,6 +308,8 @@ def validate_hop1_sql(
     scoped_concepts = _scoped_concepts(ctx.matched_concepts, referenced)
 
     _check_required_filters(sql, active_selects, scoped_concepts, violations)
+    _check_mart_grain_aggregation(outer_selects, referenced, violations)
+    _check_temporal_join_keys(statement, referenced, violations)
 
     needs_k = any(concept["requires_k_suppression"] for concept in scoped_concepts)
     if needs_k and not _statement_enforces_k_min(
@@ -620,10 +624,33 @@ def _collect_outer_safe_agg_cols(outer_selects: list[exp.Select]) -> set[str]:
     return agg_cols
 
 
+def _outer_is_aggregating(outer_selects: list[exp.Select]) -> bool:
+    """True when every outer SELECT aggregates rows (GROUP BY or safe aggregate
+    expression such as COUNT(*), AVG(...), SUM(...))."""
+    if not outer_selects:
+        return False
+    for select in outer_selects:
+        if select.args.get("group") is not None:
+            continue
+        has_agg = any(expr.find(_SAFE_CARDINALITY_AGGS) is not None for expr in select.expressions)
+        if not has_agg:
+            return False
+    return True
+
+
+def _select_group_by_cols(select: exp.Select) -> set[str]:
+    """Bare lowercase column names referenced in `select`'s GROUP BY clause."""
+    group = select.args.get("group")
+    if group is None:
+        return set()
+    return {col.name.lower() for col in group.find_all(exp.Column) if col.name}
+
+
 def _check_inner_projections(
     select: exp.Select,
     col_select_ok: dict[str, bool],
     outer_safe_agg_cols: set[str],
+    outer_aggregates: bool,
     violations: list[GuardViolation],
 ) -> None:
     """Check projections on CTEs / derived tables / subqueries.
@@ -632,12 +659,15 @@ def _check_inner_projections(
     - Semi-join filter subqueries (`WHERE x IN (SELECT student_id_hash ...)`,
       `EXISTS (...)`) never project result columns and are permitted.
     - A bare/aliased restricted column passed up from an inner derived table or
-      CTE solely so the outer query can compute `COUNT(DISTINCT ...)` is
-      permitted (the outer query's own `_check_projections` still blocks any
-      direct or laundered projection).
+      CTE solely so the outer query can compute `COUNT(DISTINCT ...)` — or as
+      the `GROUP BY` grain key of a per-student CTE whose outer query aggregates
+      rows (e.g. `COUNT(*) ... GROUP BY tier`) — is permitted. The outer query's
+      `_check_projections` (with tainted-alias propagation) still blocks any
+      direct or laundered projection of restricted columns.
     """
     relation_bindings = _select_relation_bindings(select, col_select_ok)
     is_semijoin = _is_filter_semijoin_select(select)
+    inner_group_cols = _select_group_by_cols(select) if outer_aggregates else set()
     for item in select.expressions:
         expr = item.this if isinstance(item, exp.Alias) else item
         if _is_wildcard_projection(expr):
@@ -651,16 +681,17 @@ def _check_inner_projections(
             continue
         if is_semijoin:
             continue
-        # If this inner projection is a simple restricted key column (possibly
-        # aliased) that is explicitly consumed inside an outer COUNT(...)
-        # aggregate, allow the intermediate key handoff.
+        # Allow intermediate restricted key handoff when consumed by an outer
+        # COUNT/APPROX_COUNT_DISTINCT or used solely as the inner GROUP BY grain
+        # key beneath an aggregating outer query.
         if isinstance(expr, exp.Column):
+            raw_col = expr.name.lower()
             projected_name = (
-                str(item.alias or "").strip().lower()
-                if isinstance(item, exp.Alias)
-                else expr.name.lower()
+                str(item.alias or "").strip().lower() if isinstance(item, exp.Alias) else raw_col
             )
             if projected_name and projected_name in outer_safe_agg_cols:
+                continue
+            if outer_aggregates and raw_col and raw_col in inner_group_cols:
                 continue
         _check_direct_column_projection(expr, col_select_ok, relation_bindings, violations)
 
@@ -790,6 +821,157 @@ def _check_direct_column_projection(
             _walk(child, in_window=in_window)
 
     _walk(expr)
+
+
+_MART_SCHOOL_GRAIN_COLS: frozenset[str] = frozenset(
+    {"school_name", "cds_code", "school_code", "school_id"}
+)
+_MART_COARSE_DIM_COLS: frozenset[str] = frozenset(
+    {
+        "academic_year",
+        "reporting_category",
+        "reporting_category_label",
+        "district_name",
+        "county_name",
+        "aggregate_level",
+        "aggregate_level_label",
+    }
+)
+_MART_METRIC_PREFIXES: tuple[str, ...] = (
+    "ca_",
+    "su_",
+    "ex_",
+    "en_",
+    "ar_",
+    "hs_",
+    "frpm_",
+    "sbac_",
+    "elpac_",
+    "ela_curr",
+    "rs_",
+)
+
+
+_DEMOGRAPHICS_CELL_COLS: frozenset[str] = frozenset(
+    {"gender", "ethnicity", "primary_race", "school_id"}
+)
+_DEMOGRAPHICS_METRIC_COLS: frozenset[str] = frozenset(
+    {"student_count", "active_count", "avg_age", "min_age", "max_age", "active_rate"}
+)
+_ACADEMIC_YEAR_TABLES: frozenset[str] = frozenset(
+    {"dim_students", "fact_attendance", "fact_discipline"}
+)
+
+
+def _check_mart_grain_aggregation(
+    outer_selects: list[exp.Select],
+    referenced: set[str],
+    violations: list[GuardViolation],
+) -> None:
+    """Catch unaggregated fanout queries over multi-grain summary tables:
+    `mart_cde_school_accountability` (school × year × reporting_category) and
+    `dim_student_demographics` (grade × school × gender × race × flags).
+    """
+    agg_types = tuple(
+        cls
+        for name in ("AggFunc", "Count", "ApproxDistinct", "Sum", "Avg", "Min", "Max", "Window")
+        if (cls := getattr(exp, name, None)) is not None
+    )
+
+    if any(t.endswith("mart_cde_school_accountability") for t in referenced):
+        for select in outer_selects:
+            if select.args.get("group") is not None or select.args.get("distinct") is not None:
+                continue
+            if any(expr.find(agg_types) is not None for expr in select.expressions):
+                continue
+            projected_cols = {
+                col.name.lower()
+                for expr in select.expressions
+                for col in expr.find_all(exp.Column)
+                if col.name
+            }
+            if projected_cols & _MART_SCHOOL_GRAIN_COLS:
+                continue
+            has_coarse_dim = bool(projected_cols & _MART_COARSE_DIM_COLS)
+            has_metric = any(col.startswith(_MART_METRIC_PREFIXES) for col in projected_cols)
+            if has_coarse_dim and has_metric:
+                violations.append(
+                    GuardViolation(
+                        kind="unaggregated_mart_grain",
+                        message=(
+                            "Table `main_analytics.mart_cde_school_accountability` has "
+                            "school-level grain (1 row per school x academic_year x "
+                            "reporting_category), so selecting coarse dimensions without "
+                            "`school_name`/`cds_code` requires aggregation."
+                        ),
+                        repair_hint=(
+                            "Wrap numeric metrics in AVG(...) or SUM(...) (e.g. "
+                            "ROUND(AVG(ca_chronic_absent_rate_pct), 2)) and add GROUP BY "
+                            "for every non-aggregated SELECT column (with aggregate_level = 'S')."
+                        ),
+                    )
+                )
+                return
+
+    if any(t.endswith("dim_student_demographics") for t in referenced):
+        for select in outer_selects:
+            if select.args.get("group") is not None or select.args.get("distinct") is not None:
+                continue
+            if any(expr.find(agg_types) is not None for expr in select.expressions):
+                continue
+            projected_cols = {
+                col.name.lower()
+                for expr in select.expressions
+                for col in expr.find_all(exp.Column)
+                if col.name
+            }
+            if projected_cols & _DEMOGRAPHICS_CELL_COLS:
+                continue
+            if "grade_level" in projected_cols and (projected_cols & _DEMOGRAPHICS_METRIC_COLS):
+                violations.append(
+                    GuardViolation(
+                        kind="unaggregated_mart_grain",
+                        message=(
+                            "Table `main_core.dim_student_demographics` has one row per "
+                            "demographic cross-tab cell (grade x school x gender x race x flags), "
+                            "so summarizing by `grade_level` requires aggregation."
+                        ),
+                        repair_hint=(
+                            "Aggregate counts with SUM(student_count) and ages with "
+                            "ROUND(AVG(avg_age), 2), and add GROUP BY grade_level ORDER BY grade_level ASC."
+                        ),
+                    )
+                )
+                return
+
+
+def _check_temporal_join_keys(
+    statement: exp.Expression,
+    referenced: set[str],
+    violations: list[GuardViolation],
+) -> None:
+    """Catch cross-year fanout when joining `fact_academic_records` (`school_year`)
+    to multi-year student tables (`dim_students`, `fact_attendance`, `fact_discipline`,
+    which use `academic_year`) without matching or filtering on `school_year`."""
+    bare_refs = {t.rsplit(".", 1)[-1].lower() for t in referenced}
+    if "fact_academic_records" not in bare_refs or not (bare_refs & _ACADEMIC_YEAR_TABLES):
+        return
+    all_cols = {col.name.lower() for col in statement.find_all(exp.Column) if col.name}
+    if "academic_year" in all_cols and "school_year" not in all_cols:
+        violations.append(
+            GuardViolation(
+                kind="missing_temporal_join_key",
+                message=(
+                    "Joining `main_core.fact_academic_records` (`school_year`) to a multi-year "
+                    "student table (`academic_year`) without matching `school_year = academic_year` "
+                    "mixes grades from multiple academic years."
+                ),
+                repair_hint=(
+                    "Join on BOTH student_id_hash AND year (`ar.school_year = s.academic_year`) "
+                    "and filter `ar.school_year = 'YYYY-YYYY'`."
+                ),
+            )
+        )
 
 
 def _check_required_filters(

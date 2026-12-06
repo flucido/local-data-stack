@@ -686,3 +686,16 @@ def test_risk_view_questions_fall_back_instead_of_locking_onto_cde_chronic_mart(
         cde_ca = pack.pack_for_query("Show chronic absenteeism rate by school in 2023-24")
         assert cde_ca.fallback is False
         assert any(c["id"] == "metric.cde_chronic_absenteeism" for c in cde_ca.matched_concepts)
+
+        # Student-level attendance rate filtered by suspension must not falsely
+        # lock onto mart-only metric.cde_suspension via the word "rate" in "attendance rate"
+        a01 = pack.pack_for_query(
+            "What's the average attendance rate for students with at least one suspension in 2023-2024?"
+        )
+        assert a01.fallback is True
+        assert a01.matched_concepts == []
+
+        # Genuine CDE suspension rate questions still match metric.cde_suspension
+        cde_su = pack.pack_for_query("Show suspension rate by school in 2023-24")
+        assert cde_su.fallback is False
+        assert any(c["id"] == "metric.cde_suspension" for c in cde_su.matched_concepts)
