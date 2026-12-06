@@ -310,6 +310,7 @@ def validate_hop1_sql(
     _check_required_filters(sql, active_selects, scoped_concepts, violations)
     _check_mart_grain_aggregation(outer_selects, referenced, violations)
     _check_temporal_join_keys(statement, referenced, violations)
+    _check_discipline_join_fanout(outer_selects, violations)
 
     needs_k = any(concept["requires_k_suppression"] for concept in scoped_concepts)
     if needs_k and not _statement_enforces_k_min(
@@ -483,11 +484,17 @@ def _validate_table_factor(
             table.rsplit(".", 1)[-1] == full_name for table in allowed_tables
         ):
             return
+        allowed_list = ", ".join(sorted(allowed_tables))
+        repair_hint = (
+            f"Use only permitted warehouse tables: {allowed_list}."
+            if allowed_list
+            else "Use only the tables listed under [TABLES]."
+        )
         violations.append(
             GuardViolation(
                 kind="unauthorized_table",
                 message=f"Table `{full_name}` is not in the active ontology subgraph.",
-                repair_hint="Use only the tables listed under [TABLES].",
+                repair_hint=repair_hint,
             )
         )
         return
@@ -861,6 +868,16 @@ _DEMOGRAPHICS_METRIC_COLS: frozenset[str] = frozenset(
 _ACADEMIC_YEAR_TABLES: frozenset[str] = frozenset(
     {"dim_students", "fact_attendance", "fact_discipline"}
 )
+_FANOUT_SENSITIVE_METRICS: frozenset[str] = frozenset(
+    {
+        "attendance_rate",
+        "absence_rate",
+        "days_absent",
+        "days_present",
+        "days_enrolled",
+        "gpa_points",
+    }
+)
 
 
 def _check_mart_grain_aggregation(
@@ -868,7 +885,8 @@ def _check_mart_grain_aggregation(
     referenced: set[str],
     violations: list[GuardViolation],
 ) -> None:
-    """Catch unaggregated fanout queries over multi-grain summary tables:
+    """Catch unaggregated fanout queries (including putting metric columns into
+    GROUP BY) over multi-grain summary tables:
     `mart_cde_school_accountability` (school × year × reporting_category) and
     `dim_student_demographics` (grade × school × gender × race × flags).
     """
@@ -880,9 +898,7 @@ def _check_mart_grain_aggregation(
 
     if any(t.endswith("mart_cde_school_accountability") for t in referenced):
         for select in outer_selects:
-            if select.args.get("group") is not None or select.args.get("distinct") is not None:
-                continue
-            if any(expr.find(agg_types) is not None for expr in select.expressions):
+            if select.args.get("distinct") is not None:
                 continue
             projected_cols = {
                 col.name.lower()
@@ -892,9 +908,16 @@ def _check_mart_grain_aggregation(
             }
             if projected_cols & _MART_SCHOOL_GRAIN_COLS:
                 continue
+            unagg_cols = {
+                col.name.lower()
+                for expr in select.expressions
+                if expr.find(agg_types) is None
+                for col in expr.find_all(exp.Column)
+                if col.name
+            }
             has_coarse_dim = bool(projected_cols & _MART_COARSE_DIM_COLS)
-            has_metric = any(col.startswith(_MART_METRIC_PREFIXES) for col in projected_cols)
-            if has_coarse_dim and has_metric:
+            has_unagg_metric = any(col.startswith(_MART_METRIC_PREFIXES) for col in unagg_cols)
+            if has_coarse_dim and has_unagg_metric:
                 violations.append(
                     GuardViolation(
                         kind="unaggregated_mart_grain",
@@ -902,12 +925,12 @@ def _check_mart_grain_aggregation(
                             "Table `main_analytics.mart_cde_school_accountability` has "
                             "school-level grain (1 row per school x academic_year x "
                             "reporting_category), so selecting coarse dimensions without "
-                            "`school_name`/`cds_code` requires aggregation."
+                            "`school_name`/`cds_code` requires aggregating all metric columns."
                         ),
                         repair_hint=(
-                            "Wrap numeric metrics in AVG(...) or SUM(...) (e.g. "
-                            "ROUND(AVG(ca_chronic_absent_rate_pct), 2)) and add GROUP BY "
-                            "for every non-aggregated SELECT column (with aggregate_level = 'S')."
+                            "Do NOT put metric columns in GROUP BY. Wrap numeric metrics in "
+                            "AVG(...) or SUM(...) (e.g. ROUND(AVG(ca_chronic_absent_rate_pct), 2)) "
+                            "and GROUP BY only the dimension columns (with aggregate_level = 'S')."
                         ),
                     )
                 )
@@ -915,9 +938,7 @@ def _check_mart_grain_aggregation(
 
     if any(t.endswith("dim_student_demographics") for t in referenced):
         for select in outer_selects:
-            if select.args.get("group") is not None or select.args.get("distinct") is not None:
-                continue
-            if any(expr.find(agg_types) is not None for expr in select.expressions):
+            if select.args.get("distinct") is not None:
                 continue
             projected_cols = {
                 col.name.lower()
@@ -927,22 +948,69 @@ def _check_mart_grain_aggregation(
             }
             if projected_cols & _DEMOGRAPHICS_CELL_COLS:
                 continue
-            if "grade_level" in projected_cols and (projected_cols & _DEMOGRAPHICS_METRIC_COLS):
+            unagg_cols = {
+                col.name.lower()
+                for expr in select.expressions
+                if expr.find(agg_types) is None
+                for col in expr.find_all(exp.Column)
+                if col.name
+            }
+            if "grade_level" in projected_cols and (unagg_cols & _DEMOGRAPHICS_METRIC_COLS):
                 violations.append(
                     GuardViolation(
                         kind="unaggregated_mart_grain",
                         message=(
                             "Table `main_core.dim_student_demographics` has one row per "
                             "demographic cross-tab cell (grade x school x gender x race x flags), "
-                            "so summarizing by `grade_level` requires aggregation."
+                            "so summarizing by `grade_level` requires aggregating every metric column."
                         ),
                         repair_hint=(
-                            "Aggregate counts with SUM(student_count) and ages with "
-                            "ROUND(AVG(avg_age), 2), and add GROUP BY grade_level ORDER BY grade_level ASC."
+                            "Do NOT put metric columns (`active_count`, `student_count`, `avg_age`) "
+                            "in GROUP BY. Aggregate counts with SUM(active_count) or "
+                            "SUM(student_count) and ages with ROUND(AVG(avg_age), 2), with "
+                            "GROUP BY grade_level ORDER BY grade_level ASC."
                         ),
                     )
                 )
                 return
+
+
+def _check_discipline_join_fanout(
+    outer_selects: list[exp.Select],
+    violations: list[GuardViolation],
+) -> None:
+    """Catch multi-incident row fanout when directly JOINing `fact_discipline`
+    to `fact_attendance` or `fact_academic_records` while aggregating attendance/GPA."""
+    agg_nodes = tuple(cls for name in ("Avg", "Sum") if (cls := getattr(exp, name, None)))
+    if not agg_nodes:
+        return
+    for select in outer_selects:
+        direct_tables = {name.rsplit(".", 1)[-1] for name, _ in _direct_from_join_names(select)}
+        if "fact_discipline" not in direct_tables:
+            continue
+        if not (direct_tables & {"fact_attendance", "fact_academic_records"}):
+            continue
+        for expr in select.expressions:
+            for agg in expr.find_all(agg_nodes):
+                cols = {col.name.lower() for col in agg.find_all(exp.Column) if col.name}
+                if cols & _FANOUT_SENSITIVE_METRICS:
+                    violations.append(
+                        GuardViolation(
+                            kind="discipline_join_fanout",
+                            message=(
+                                "Directly JOINing `main_core.fact_discipline` while averaging or "
+                                "summing attendance/GPA rows double-counts students who have "
+                                "multiple discipline incidents."
+                            ),
+                            repair_hint=(
+                                "Filter with a semi-join instead of JOINing fact_discipline "
+                                "directly: WHERE a.student_id_hash IN (SELECT DISTINCT "
+                                "student_id_hash FROM main_core.fact_discipline WHERE "
+                                "academic_year = 'YYYY-YYYY' AND suspension_days > 0)."
+                            ),
+                        )
+                    )
+                    return
 
 
 def _check_temporal_join_keys(

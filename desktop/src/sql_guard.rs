@@ -43,6 +43,7 @@ pub const REGISTERED_ARCHETYPES: &[&str] = &[
 /// Always-restricted student identifier / direct PII column names (even when
 /// aliased on a view or missing from `ctx.columns`).
 const ALWAYS_RESTRICTED_COLS: &[&str] = &[
+    "student_id_hash",
     "student_key",
     "student_id_raw",
     "student_id",
@@ -138,6 +139,15 @@ const DEMOGRAPHICS_METRIC_COLS: &[&str] = &[
 ];
 
 const ACADEMIC_YEAR_TABLES: &[&str] = &["dim_students", "fact_attendance", "fact_discipline"];
+
+const FANOUT_SENSITIVE_METRICS: &[&str] = &[
+    "attendance_rate",
+    "absence_rate",
+    "days_absent",
+    "days_present",
+    "days_enrolled",
+    "gpa_points",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GuardViolation {
@@ -425,6 +435,7 @@ pub fn validate_hop1_sql(
     check_required_filters(&active_selects, &scoped, &mut violations);
     check_mart_grain_aggregation(&outer_selects, &referenced, &mut violations);
     check_temporal_join_keys(root, &referenced, &mut violations);
+    check_discipline_join_fanout(&outer_selects, &mut violations);
 
     let needs_k = scoped.iter().any(|c| c.requires_k_suppression);
     if needs_k
@@ -854,10 +865,20 @@ fn validate_base_table(
     {
         return;
     }
+    let mut sorted_allowed: Vec<&str> = allowed_tables.iter().map(String::as_str).collect();
+    sorted_allowed.sort_unstable();
+    let repair_hint = if sorted_allowed.is_empty() {
+        "Use only the tables listed in the schema prompt.".to_string()
+    } else {
+        format!(
+            "Use only permitted warehouse tables: {}.",
+            sorted_allowed.join(", ")
+        )
+    };
     violations.push(GuardViolation {
         kind: "unauthorized_table".to_string(),
         message: format!("Table `{full_name}` is not in the active ontology subgraph."),
-        repair_hint: "Use only the tables listed under [TABLES].".to_string(),
+        repair_hint,
     });
 }
 
@@ -1455,6 +1476,16 @@ fn expr_has_any_agg_or_window(val: &Value) -> bool {
     }
 }
 
+fn collect_unaggregated_select_cols(items: &[Value]) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    for item in items {
+        if !expr_has_any_agg_or_window(item) {
+            collect_bare_column_names(item, &mut cols);
+        }
+    }
+    cols
+}
+
 fn check_mart_grain_aggregation(
     outer_selects: &[&Value],
     referenced: &HashSet<String>,
@@ -1465,19 +1496,12 @@ fn check_mart_grain_aggregation(
         .any(|t| t.ends_with("mart_cde_school_accountability"))
     {
         for select in outer_selects {
-            let has_group = select
-                .get("group_expressions")
-                .and_then(|v| v.as_array())
-                .is_some_and(|a| !a.is_empty());
-            if has_group || select_has_distinct(select) {
+            if select_has_distinct(select) {
                 continue;
             }
             let Some(items) = select.get("select_list").and_then(|v| v.as_array()) else {
                 continue;
             };
-            if items.iter().any(expr_has_any_agg_or_window) {
-                continue;
-            }
             let mut projected_cols = HashSet::new();
             for item in items {
                 collect_bare_column_names(item, &mut projected_cols);
@@ -1488,23 +1512,24 @@ fn check_mart_grain_aggregation(
             {
                 continue;
             }
+            let unagg_cols = collect_unaggregated_select_cols(items);
             let has_coarse_dim = MART_COARSE_DIM_COLS
                 .iter()
                 .any(|&c| projected_cols.contains(c));
-            let has_metric = projected_cols
+            let has_unagg_metric = unagg_cols
                 .iter()
                 .any(|c| MART_METRIC_PREFIXES.iter().any(|&p| c.starts_with(p)));
-            if has_coarse_dim && has_metric {
+            if has_coarse_dim && has_unagg_metric {
                 violations.push(GuardViolation {
                     kind: "unaggregated_mart_grain".to_string(),
                     message: "Table `main_analytics.mart_cde_school_accountability` has \
                               school-level grain (1 row per school x academic_year x \
                               reporting_category), so selecting coarse dimensions without \
-                              `school_name`/`cds_code` requires aggregation."
+                              `school_name`/`cds_code` requires aggregating all metric columns."
                         .to_string(),
-                    repair_hint: "Wrap numeric metrics in AVG(...) or SUM(...) (e.g. \
-                                  ROUND(AVG(ca_chronic_absent_rate_pct), 2)) and add GROUP BY \
-                                  for every non-aggregated SELECT column (with aggregate_level = 'S')."
+                    repair_hint: "Do NOT put metric columns in GROUP BY. Wrap numeric metrics \
+                                  in AVG(...) or SUM(...) (e.g. ROUND(AVG(ca_chronic_absent_rate_pct), 2)) \
+                                  and GROUP BY only the dimension columns (with aggregate_level = 'S')."
                         .to_string(),
                 });
                 break;
@@ -1517,19 +1542,12 @@ fn check_mart_grain_aggregation(
         .any(|t| t.ends_with("dim_student_demographics"))
     {
         for select in outer_selects {
-            let has_group = select
-                .get("group_expressions")
-                .and_then(|v| v.as_array())
-                .is_some_and(|a| !a.is_empty());
-            if has_group || select_has_distinct(select) {
+            if select_has_distinct(select) {
                 continue;
             }
             let Some(items) = select.get("select_list").and_then(|v| v.as_array()) else {
                 continue;
             };
-            if items.iter().any(expr_has_any_agg_or_window) {
-                continue;
-            }
             let mut projected_cols = HashSet::new();
             for item in items {
                 collect_bare_column_names(item, &mut projected_cols);
@@ -1540,25 +1558,92 @@ fn check_mart_grain_aggregation(
             {
                 continue;
             }
+            let unagg_cols = collect_unaggregated_select_cols(items);
             if projected_cols.contains("grade_level")
                 && DEMOGRAPHICS_METRIC_COLS
                     .iter()
-                    .any(|&c| projected_cols.contains(c))
+                    .any(|&c| unagg_cols.contains(c))
             {
                 violations.push(GuardViolation {
                     kind: "unaggregated_mart_grain".to_string(),
                     message: "Table `main_core.dim_student_demographics` has one row per \
                               demographic cross-tab cell (grade x school x gender x race x flags), \
-                              so summarizing by `grade_level` requires aggregation."
+                              so summarizing by `grade_level` requires aggregating every metric column."
                         .to_string(),
-                    repair_hint: "Aggregate counts with SUM(student_count) and ages with \
-                                  ROUND(AVG(avg_age), 2), and add GROUP BY grade_level ORDER BY \
-                                  grade_level ASC."
+                    repair_hint: "Do NOT put metric columns (`active_count`, `student_count`, \
+                                  `avg_age`) in GROUP BY. Aggregate counts with SUM(active_count) \
+                                  or SUM(student_count) and ages with ROUND(AVG(avg_age), 2), \
+                                  with GROUP BY grade_level ORDER BY grade_level ASC."
                         .to_string(),
                 });
                 break;
             }
         }
+    }
+}
+
+fn check_discipline_join_fanout(outer_selects: &[&Value], violations: &mut Vec<GuardViolation>) {
+    for select in outer_selects {
+        let direct_tables: HashSet<String> = direct_from_join_names(select)
+            .into_iter()
+            .filter_map(|(name, _)| name.rsplit('.').next().map(str::to_string))
+            .collect();
+        if !direct_tables.contains("fact_discipline") {
+            continue;
+        }
+        if !direct_tables.contains("fact_attendance")
+            && !direct_tables.contains("fact_academic_records")
+        {
+            continue;
+        }
+        let Some(items) = select.get("select_list").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let aggregates_sensitive = items.iter().any(expr_aggregates_fanout_metric);
+        if aggregates_sensitive {
+            violations.push(GuardViolation {
+                kind: "discipline_join_fanout".to_string(),
+                message: "Directly JOINing `main_core.fact_discipline` while averaging or summing \
+                          attendance/GPA rows double-counts students who have multiple discipline \
+                          incidents."
+                    .to_string(),
+                repair_hint: "Filter with a semi-join instead of JOINing fact_discipline directly: \
+                              WHERE a.student_id_hash IN (SELECT DISTINCT student_id_hash FROM \
+                              main_core.fact_discipline WHERE academic_year = 'YYYY-YYYY' AND \
+                              suspension_days > 0)."
+                    .to_string(),
+            });
+            return;
+        }
+    }
+}
+
+fn expr_aggregates_fanout_metric(val: &Value) -> bool {
+    match val {
+        Value::Array(arr) => arr.iter().any(expr_aggregates_fanout_metric),
+        Value::Object(map) => {
+            if is_subquery_or_select(val) {
+                return false;
+            }
+            if node_type(val) == "FUNCTION" {
+                let fn_name = map
+                    .get("function_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(fn_name.as_str(), "avg" | "sum") {
+                    let mut cols = HashSet::new();
+                    for arg in function_arg_exprs(val) {
+                        collect_bare_column_names(arg, &mut cols);
+                    }
+                    if FANOUT_SENSITIVE_METRICS.iter().any(|&m| cols.contains(m)) {
+                        return true;
+                    }
+                }
+            }
+            map.values().any(expr_aggregates_fanout_metric)
+        }
+        _ => false,
     }
 }
 

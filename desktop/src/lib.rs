@@ -1476,4 +1476,102 @@ mod tests {
         assert!(pruned_h27.contains_key("main_analytics.school_summary"));
         assert!(pruned_h27.contains_key("main_core.dim_schools"));
     }
+
+    #[test]
+    fn test_phase3d_b2_b6_b7_b8_hardening_and_fast_deterministic_hop2() {
+        use super::agent_loop::{
+            synthesize_hop2_from_summary, LocalSlmBackend, SlmBackend,
+        };
+        use super::medallion::{ColumnSummary, DuckDBResultSummary};
+        use super::ontology_pruner::OntologyPack;
+        use super::sql_guard::validate_hop1_sql;
+
+        let catalog = load_unified_schema(&repo_root());
+        let all_tables: Vec<String> = catalog.keys().cloned().collect();
+        let pack = OntologyPack::open(&repo_root().join("schema").join("ontology_bundle.json"))
+            .unwrap();
+        let fb_ctx = pack.pack_for_query("How are our students doing?", Some(&all_tables));
+
+        // 1. B8 fix: putting metric columns (`active_count`, `avg_age`) in GROUP BY on
+        //    dim_student_demographics MUST still trigger `unaggregated_mart_grain`.
+        let bad_b8 = "SELECT grade_level, active_count, avg_age FROM main_core.dim_student_demographics WHERE grade_level IS NOT NULL GROUP BY grade_level, active_count, avg_age ORDER BY grade_level";
+        let res_bad_b8 = validate_hop1_sql(bad_b8, &fb_ctx, Some(&all_tables));
+        assert!(
+            res_bad_b8
+                .violations
+                .iter()
+                .any(|v| v.kind == "unaggregated_mart_grain"),
+            "Expected unaggregated_mart_grain on B8 GROUP BY metric cols, got {:?}",
+            res_bad_b8.violations
+        );
+        let good_b8 = "SELECT grade_level, SUM(active_count) AS active_students, ROUND(AVG(avg_age), 2) AS mean_age FROM main_core.dim_student_demographics GROUP BY grade_level ORDER BY grade_level ASC";
+        assert!(validate_hop1_sql(good_b8, &fb_ctx, Some(&all_tables)).is_valid);
+
+        // 2. B2 fix: direct JOIN of fact_attendance + fact_discipline while averaging
+        //    attendance_rate triggers `discipline_join_fanout`; semi-join passes cleanly.
+        let bad_b2 = "SELECT AVG(a.attendance_rate) AS avg_attendance_rate FROM main_core.fact_attendance a JOIN main_core.fact_discipline d ON a.student_id_hash = d.student_id_hash AND a.academic_year = d.academic_year WHERE a.academic_year = '2023-2024' AND d.suspension_flag = 1";
+        let res_bad_b2 = validate_hop1_sql(bad_b2, &fb_ctx, Some(&all_tables));
+        assert!(
+            res_bad_b2
+                .violations
+                .iter()
+                .any(|v| v.kind == "discipline_join_fanout"),
+            "Expected discipline_join_fanout on B2 direct join, got {:?}",
+            res_bad_b2.violations
+        );
+        let good_b2 = "SELECT ROUND(AVG(a.attendance_rate), 4) AS avg_attendance_rate FROM main_core.fact_attendance a WHERE a.academic_year = '2023-2024' AND a.student_id_hash IN (SELECT DISTINCT student_id_hash FROM main_core.fact_discipline WHERE academic_year = '2023-2024' AND suspension_days > 0)";
+        assert!(validate_hop1_sql(good_b2, &fb_ctx, Some(&all_tables)).is_valid);
+
+        // 3. B6/B7 fix: fallback mode allowlists all 12 safe catalog tables (so dim_schools
+        //    is allowed), while still blocking PII tables and listing permitted tables in hints.
+        let b7_sql = "SELECT s.school_name, QUANTILE_CONT(a.attendance_rate, 0.25) AS q25 FROM main_core.fact_attendance a JOIN main_core.dim_schools s ON a.school_id = s.school_id WHERE a.academic_year = '2023-2024' GROUP BY s.school_name";
+        assert!(validate_hop1_sql(b7_sql, &fb_ctx, Some(&all_tables)).is_valid);
+
+        let pii_res = validate_hop1_sql(
+            "SELECT COUNT(*) FROM main_privacy_sensitive.priv_pii_lookup_table",
+            &fb_ctx,
+            Some(&all_tables),
+        );
+        assert!(pii_res
+            .violations
+            .iter()
+            .any(|v| v.kind == "unauthorized_table" && v.repair_hint.contains("main_core.dim_schools")));
+
+        // 4. Fast deterministic Hop 2 default & upgraded multi-metric synthesis
+        let local_slm = LocalSlmBackend::new(Some("http://127.0.0.1:8080".to_string()));
+        if std::env::var("LFED_LLM_HOP2").is_err() {
+            assert!(!local_slm.use_llm_hop2());
+        }
+        let summary = DuckDBResultSummary {
+            status: "ok".to_string(),
+            query_id: "q_synth".to_string(),
+            row_count: 1,
+            columns: vec![
+                ColumnSummary {
+                    name: "total_students".to_string(),
+                    data_type: "BIGINT".to_string(),
+                    distinct_count: 1,
+                    null_count: 0,
+                    min: Some(json!(90)),
+                    max: Some(json!(90)),
+                    sample_values: None,
+                },
+                ColumnSummary {
+                    name: "avg_attendance_rate".to_string(),
+                    data_type: "DOUBLE".to_string(),
+                    distinct_count: 1,
+                    null_count: 0,
+                    min: Some(json!(0.9445)),
+                    max: Some(json!(0.9445)),
+                    sample_values: None,
+                },
+            ],
+            sample_rows: vec![vec![json!(90), json!(0.9445)]],
+        };
+        let ui = synthesize_hop2_from_summary(&summary);
+        let metrics = ui["arguments"]["components"][0]["metrics"].as_array().unwrap();
+        assert_eq!(metrics.len(), 2);
+        assert_eq!(metrics[0]["value_format"], json!("integer"));
+        assert_eq!(metrics[1]["value_format"], json!("percent"));
+    }
 }

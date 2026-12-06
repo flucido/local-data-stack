@@ -278,7 +278,9 @@ def test_staging_table_unauthorized():
     result = validate_hop1_sql(f"SELECT cds_code FROM {STAGING_TABLE}", MART_CTX)
     assert [v.kind for v in result.violations] == ["unauthorized_table"]
     assert STAGING_TABLE in result.violations[0].message
-    assert result.violations[0].repair_hint == "Use only the tables listed under [TABLES]."
+    assert result.violations[0].repair_hint == (
+        f"Use only permitted warehouse tables: {MART_TABLE}, {FACT_TABLE}."
+    )
 
 
 # ── (e) required filters ────────────────────────────────────────────────
@@ -443,7 +445,7 @@ def test_to_slm_feedback_lines():
     result = validate_hop1_sql(f"SELECT * FROM {STAGING_TABLE}", MART_CTX)
     assert result.to_slm_feedback() == (
         f"- [unauthorized_table] Table `{STAGING_TABLE}` is not in the active "
-        "ontology subgraph. Fix: Use only the tables listed under [TABLES].\n"
+        f"ontology subgraph. Fix: Use only permitted warehouse tables: {MART_TABLE}, {FACT_TABLE}.\n"
         "- [wildcard_projection_blocked] SELECT * is blocked to prevent leaking "
         "non-selectable columns. Fix: Explicitly list only permitted columns in "
         "the SELECT clause."
