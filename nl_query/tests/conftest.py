@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 # Ensure the nl_query package root is importable as flat modules
-# (data_engine, prompts, model_inference, ui_strings).
+# (data_engine, prompts, model_inference).
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PACKAGE_ROOT))
 

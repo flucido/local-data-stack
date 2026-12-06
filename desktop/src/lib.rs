@@ -337,7 +337,7 @@ mod tests {
     #[test]
     fn test_rust_top_k_schema_pruner_and_gbnf_compiler() {
         let catalog = load_unified_schema(&repo_root());
-        assert_eq!(catalog.len(), 20);
+        assert_eq!(catalog.len(), 12);
 
         let edu_q = "What is the average attendance rate for English Learners in 2023-2024?";
         let pruned_edu = select_top_k_tables(edu_q, &catalog, 5);

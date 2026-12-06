@@ -208,7 +208,8 @@ def test_validate_hop2_call_enforces_column_binding_and_semantics(seeded_conn):
 
 def test_top_k_schema_pruner_k12_domains():
     schema = load_unified_schema()
-    assert len(schema) == 20
+    assert len(schema) == 12
+    assert not any(t.startswith("main_staging.") for t in schema)
 
     # Attendance + English Learner join query
     q_edu = "What is the average attendance rate for English Learners in 2023-2024?"
@@ -217,11 +218,11 @@ def test_top_k_schema_pruner_k12_domains():
     assert "main_core.fact_attendance" in pruned_edu
     assert "main_core.dim_students" in pruned_edu
 
-    # Restraint & seclusion CDE staging query
+    # Restraint & seclusion CDE mart query (main_staging removed per ML-4/DESK-2)
     q_rs = "Which schools reported physical restraints in 2023-24?"
     pruned_rs = select_top_k_tables(q_rs, schema, k=5)
     assert len(pruned_rs) == 5
-    assert "main_staging.stg_cde__restraint_seclusion" in pruned_rs
+    assert "main_analytics.mart_cde_school_accountability" in pruned_rs
 
     # Equity by race gap query
     q_eq = "Show the suspension rate gap between Black and White students"

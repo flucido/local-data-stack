@@ -89,9 +89,9 @@ uv run dbt deps
 DBT_PROFILES_DIR=. uv run dbt build
 cd ../..
 
-# 6. (Optional) Fetch the legacy LoRA adapter for the Gradio app
-uv run hf download KDDSTLC/lfed-qwen2.5-coder-14b-sql-lora-warehouse-r64 \
-  --local-dir models/lora-warehouse-r64
+# 6. (Optional) Fetch the two-hop GGUF for local desktop / eval inference
+uv run hf download KDDSTLC/lfed-lfm3-1.7b-two-hop-gguf \
+  lfed-lfm3-1.7b-two-hop-Q8_0.gguf --local-dir models
 ```
 
 ### Development Workflow

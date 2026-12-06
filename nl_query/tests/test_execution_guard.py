@@ -142,6 +142,28 @@ class TestValidateSqlStatic:
         with pytest.raises(ValueError, match="file-reading function"):
             validate_sql("SELECT * FROM glob('/tmp/**')")
 
+    @pytest.mark.parametrize(
+        "bypass_sql",
+        [
+            "SELECT * FROM query_table('main_privacy' || '_sensitive.pri' || 'v_pii_lookup_table')",
+            "SELECT * FROM query('SELECT * FROM main_core.dim_' || 'students')",
+            "SELECT * FROM duckdb_tables()",
+            "SELECT * FROM duckdb_columns()",
+            "SELECT * FROM duckdb_secrets()",
+            "SELECT current_setting('threads')",
+            "COPY (SELECT 1) TO '/tmp/out.csv'",
+        ],
+    )
+    def test_rejects_duckdb_catalog_and_dynamic_query_bypasses(self, bypass_sql):
+        with pytest.raises(ValueError):
+            validate_sql(bypass_sql)
+
+    def test_allows_forbidden_words_inside_string_literals(self):
+        validate_sql(
+            "SELECT school_name FROM main_analytics.school_summary "
+            "WHERE school_name != 'Updated Drop Create'"
+        )
+
     def test_rejects_main_staging_schema(self):
         with pytest.raises(ValueError, match="outside the exposed schemas"):
             validate_sql("SELECT * FROM main_staging.stg_aeries__students")
