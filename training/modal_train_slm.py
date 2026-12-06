@@ -38,6 +38,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -889,6 +890,47 @@ def run_execution_guided_grpo_pass(
     }
 
 
+def _sanitize_saved_adapter_metadata(adapter_dir: Path, base_model_id: str) -> None:
+    """Ensure saved `adapter_config.json` and `README.md` record the Hub
+    `base_model_id` rather than a local Hugging Face cache snapshot path.
+
+    Loading a base model from `snapshot_download(...)` sets `model.name_or_path`
+    to `/root/.cache/huggingface/hub/...`, which `peft.save_pretrained()` copies
+    into `adapter_config.json` and the generated `README.md` YAML frontmatter;
+    HF Hub's `/api/validate-yaml` endpoint rejects local paths with HTTP 400.
+    """
+    cfg_path = adapter_dir / "adapter_config.json"
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if cfg.get("base_model_name_or_path") != base_model_id:
+            cfg["base_model_name_or_path"] = base_model_id
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    readme_path = adapter_dir / "README.md"
+    if readme_path.exists():
+        text = readme_path.read_text(encoding="utf-8")
+        # Rewrite YAML frontmatter `base_model:` and `base_model:adapter:` entries
+        # that contain a local filesystem path (e.g. `/root/.cache/...`).
+        updated = re.sub(
+            r"(base_model:\s*)/[^\s\n]+",
+            rf"\g<1>{base_model_id}",
+            text,
+        )
+        updated = re.sub(
+            r"(base_model:adapter:)/[^\s\n]+",
+            rf"\g<1>{base_model_id}",
+            updated,
+        )
+        updated = re.sub(
+            r"(^\s*-\s*)/[^\s\n]*(?:huggingface|snapshots)[^\s\n]*",
+            rf"\g<1>{base_model_id}",
+            updated,
+            flags=re.MULTILINE,
+        )
+        if updated != text:
+            readme_path.write_text(updated, encoding="utf-8")
+
+
 @app.function(
     image=train_image,
     gpu="A100-80GB",
@@ -1111,11 +1153,15 @@ def train_two_hop(
     local_save_dir.mkdir(parents=True, exist_ok=True)
 
     model.config.use_cache = True
+    model.config._name_or_path = branch_cfg.base_model_id
+    for peft_cfg in getattr(model, "peft_config", {}).values():
+        peft_cfg.base_model_name_or_path = branch_cfg.base_model_id
     # A peft model's save_pretrained writes the adapter (adapter_model.safetensors
     # + adapter_config.json carrying the base checkpoint id) — exactly the
     # artifact the export script merges before quantizing.
     model.save_pretrained(str(local_save_dir), safe_serialization=True)
     tokenizer.save_pretrained(str(local_save_dir))
+    _sanitize_saved_adapter_metadata(local_save_dir, branch_cfg.base_model_id)
 
     vol_ckpt_dir = Path(f"/vol/checkpoints/{branch}-two-hop-adapter")
     if vol_ckpt_dir.exists():

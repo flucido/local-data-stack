@@ -1198,3 +1198,26 @@ def test_train_image_silences_accelerate_gvisor_warning_and_defaults_to_guard_aw
     assert modal_train_slm.train_image.env_vars.get("ACCELERATE_LOG_LEVEL") == "error"
     sig = inspect.signature(modal_train_slm.train_two_hop)
     assert sig.parameters["dataset_path"].default == "/vol/guard_aware_train.jsonl"
+
+
+def test_sanitize_saved_adapter_metadata_rewrites_local_cache_paths(tmp_path):
+    """Saved adapter_config.json and README.md must record the Hub model id,
+    never a `/root/.cache/huggingface/hub/...` snapshot path."""
+    snap = "/root/.cache/huggingface/hub/models--unsloth--qwen2.5-coder-14b-instruct-bnb-4bit/snapshots/ecfc63c"
+    base_id = "unsloth/qwen2.5-coder-14b-instruct-bnb-4bit"
+    (tmp_path / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": snap, "r": 64}), encoding="utf-8"
+    )
+    (tmp_path / "README.md").write_text(
+        f"---\nbase_model: {snap}\ntags:\n- peft\n- base_model:adapter:{snap}\n---\n# Card\n",
+        encoding="utf-8",
+    )
+
+    modal_train_slm._sanitize_saved_adapter_metadata(tmp_path, base_id)
+
+    cfg = json.loads((tmp_path / "adapter_config.json").read_text(encoding="utf-8"))
+    assert cfg["base_model_name_or_path"] == base_id
+    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert snap not in readme
+    assert f"base_model: {base_id}" in readme
+    assert f"base_model:adapter:{base_id}" in readme
