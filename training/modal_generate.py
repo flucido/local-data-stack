@@ -150,13 +150,82 @@ datagen_image = (
 )
 
 
+# ── Candidate SQL Sanitizer (Blocks Staging, Style-B Codes, NULL school_id, Spurious LIMIT 10) ──
+
+_BLOCKED_STAGING_RE = re.compile(
+    r"\b(?:main_staging\.|stg_cde__|stg_aeries__)",
+    re.IGNORECASE,
+)
+_STYLE_B_CODE_RE = re.compile(
+    r"'(?:EL|HOM|SWD|FOS|SED|ALL)'",
+    re.IGNORECASE,
+)
+_NON_MART_SCHOOL_ID_TABLE_RE = re.compile(
+    r"\b(?:dim_schools|dim_students|dim_student_demographics|fact_attendance|"
+    r"fact_academic_records|fact_discipline|fact_enrollment|school_summary)\b",
+    re.IGNORECASE,
+)
+_TRAILING_LIMIT_10_RE = re.compile(r"\s+LIMIT\s+10\s*$", re.IGNORECASE)
+_TOP_N_QUESTION_CUE_RE = re.compile(
+    r"\b(?:top|highest|lowest|most|least|first|bottom|limit|fewest|"
+    r"largest|smallest|worst|best|rank|ranking|leading|10|ten)\b",
+    re.IGNORECASE,
+)
+_SED_QUESTION_RE = re.compile(
+    r"socioeconomic|economically\s+disadvantaged",
+    re.IGNORECASE,
+)
+_EL_QUESTION_RE = re.compile(r"english\s+learner|\bell\b", re.IGNORECASE)
+
+
+def sanitize_k12_candidate(question: str, sql: str) -> str | None:
+    """Reject poisoned K-12 candidate SQL and strip unprompted LIMIT 10 clauses.
+
+    Drops:
+      1. Blocked ``main_staging.*`` / ``stg_cde__*`` / ``stg_aeries__*`` references.
+      2. Queries referencing ``school_id`` on ``mart_cde_school_accountability``
+         without joining a SIS table (``school_id`` is NULL on CDE-only rows).
+      3. Wrong CDE Style-B ``reporting_category`` codes (``'EL'``, ``'HOM'``,
+         ``'SWD'``, ``'FOS'``, ``'SED'``, ``'ALL'``).
+      4. Legacy inverted ``'SE'`` = Socioeconomically Disadvantaged pairs
+         (real CDE Style-A ``'SE'`` = English Learners, ``'SS'`` = SED).
+    Normalizes:
+      5. Strips trailing ``LIMIT 10`` when the question carries no top-N/limit cue.
+    """
+    cleaned = sql.strip().rstrip(";")
+    if not cleaned:
+        return None
+    if _BLOCKED_STAGING_RE.search(cleaned):
+        return None
+    lowered = cleaned.lower()
+    if (
+        "mart_cde_school_accountability" in lowered
+        and not _NON_MART_SCHOOL_ID_TABLE_RE.search(cleaned)
+        and re.search(r"\bschool_id\b", cleaned, re.IGNORECASE)
+    ):
+        return None
+    if "reporting_category" in lowered:
+        if _STYLE_B_CODE_RE.search(cleaned):
+            return None
+        if (
+            "'SE'" in cleaned
+            and _SED_QUESTION_RE.search(question)
+            and not _EL_QUESTION_RE.search(question)
+        ):
+            return None
+    if _TRAILING_LIMIT_10_RE.search(cleaned) and not _TOP_N_QUESTION_CUE_RE.search(question):
+        cleaned = _TRAILING_LIMIT_10_RE.sub("", cleaned).rstrip()
+    return cleaned
+
+
 # ── Diverse K-12 Education Multi-Table Query Generator ─────────────────
 
 
 def generate_extra_k12_pairs() -> list[dict[str, str]]:
-    """Generate ~600 diverse, realistic K-12 Education NL->SQL pairs across under-represented
-    analytics marts (`v_chronic_absenteeism_risk`, `v_equity_outcomes_by_demographics`,
-    `equity_by_race`, `school_summary`) and CDE staging tables (`stg_cde__*`).
+    """Generate diverse, realistic K-12 Education NL->SQL pairs across curated
+    analytics marts (`mart_cde_school_accountability`, `v_chronic_absenteeism_risk`,
+    `v_equity_outcomes_by_demographics`, `equity_by_race`, `school_summary`) and
+    `main_core` student/fact tables using verified CDE Style-A codes.
     """
     pairs: list[dict[str, str]] = []
 
@@ -223,9 +292,9 @@ def generate_extra_k12_pairs() -> list[dict[str, str]]:
             ]
         )
 
-    # 3. CDE Accountability Mart & Staging across subgroups and years
+    # 3. CDE Accountability Mart across all 12 Style-A subgroups and years
     for cde_yr in cde_years:
-        for rc_code, rc_label, _, _, _ in REPORTING_CATEGORIES[:8]:
+        for rc_code, rc_label, _, _, _ in REPORTING_CATEGORIES:
             pairs.extend(
                 [
                     {
@@ -254,8 +323,127 @@ def generate_extra_k12_pairs() -> list[dict[str, str]]:
                     "domain": "k12",
                 },
                 {
+                    "question": f"Which schools had at least one physical restraint reported in {cde_yr}?",
+                    "sql": f"SELECT school_name, district_name, county_name, rs_physical_restraints, rs_seclusions FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND aggregate_level = 'S' AND reporting_category = 'TA' AND rs_physical_restraints > 0 ORDER BY rs_physical_restraints DESC",
+                    "domain": "k12",
+                },
+                {
                     "question": f"Compare free meal count and FRPM eligibility percentage across schools in {cde_yr}.",
                     "sql": f"SELECT school_name, district_name, frpm_enrollment_k12, frpm_free_count_k12, frpm_free_pct_k12, frpm_reduced_pct_k12 FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND reporting_category = 'TA' AND aggregate_level = 'S' ORDER BY frpm_free_pct_k12 DESC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"What is the county-level average suspension rate and total suspensions across schools in {cde_yr}?",
+                    "sql": f"SELECT county_name, COUNT(DISTINCT cds_code) AS school_count, SUM(su_total_suspensions) AS total_suspensions, ROUND(AVG(su_suspension_rate_pct), 2) AS avg_suspension_rate FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND aggregate_level = 'S' AND reporting_category = 'TA' GROUP BY county_name ORDER BY avg_suspension_rate DESC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"Show average chronic absenteeism rate and total chronically absent students by district in {cde_yr}.",
+                    "sql": f"SELECT district_name, SUM(ca_chronic_absent_count) AS total_chronic_absent, ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_chronic_absent_rate FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND aggregate_level = 'S' AND reporting_category = 'TA' AND is_suppressed = FALSE GROUP BY district_name ORDER BY avg_chronic_absent_rate DESC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"List schools with non-suppressed chronic absenteeism rates and enrollment in {cde_yr}.",
+                    "sql": f"SELECT school_name, district_name, ca_eligible_enrollment, ca_chronic_absent_count, ca_chronic_absent_rate_pct FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND aggregate_level = 'S' AND reporting_category = 'TA' AND is_suppressed = FALSE AND ca_chronic_absent_rate_pct IS NOT NULL ORDER BY ca_chronic_absent_rate_pct DESC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"Which schools recorded zero total suspensions for all students in {cde_yr}?",
+                    "sql": f"SELECT school_name, district_name, en_cumulative_enrollment, su_total_suspensions FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND aggregate_level = 'S' AND reporting_category = 'TA' AND su_total_suspensions = 0 ORDER BY school_name ASC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"Show homeless student counts and average doubled-up and unsheltered percentages by county in {cde_yr}.",
+                    "sql": f"SELECT county_name, SUM(hs_homeless_count) AS total_homeless, ROUND(AVG(hs_doubled_up_pct), 2) AS avg_doubled_up_pct, ROUND(AVG(hs_unsheltered_pct), 2) AS avg_unsheltered_pct FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND aggregate_level = 'S' AND reporting_category = 'TA' GROUP BY county_name ORDER BY total_homeless DESC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"Rank the top 3 schools per county by suspension rate in {cde_yr}.",
+                    "sql": f"WITH ranked AS (SELECT county_name, school_name, su_suspension_rate_pct, ROW_NUMBER() OVER (PARTITION BY county_name ORDER BY su_suspension_rate_pct DESC, school_name ASC) AS rn FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{cde_yr}' AND aggregate_level = 'S' AND reporting_category = 'TA' AND su_suspension_rate_pct IS NOT NULL) SELECT county_name, school_name, su_suspension_rate_pct FROM ranked WHERE rn <= 3 ORDER BY county_name ASC, rn ASC",
+                    "domain": "k12",
+                },
+            ]
+        )
+
+    # 4. Multi-year Style-A subgroup trends on mart_cde_school_accountability
+    subgroup_pairs = [
+        ("SE", "SD", "English Learners", "Students with Disabilities"),
+        ("SS", "SH", "Socioeconomically Disadvantaged", "Homeless"),
+        ("SF", "SH", "Foster", "Homeless"),
+        ("RH", "RW", "Hispanic or Latino", "White"),
+        ("RB", "RA", "African American", "Asian"),
+        ("GM", "GF", "Male", "Female"),
+        ("SE", "TA", "English Learners", "All Students"),
+        ("SS", "TA", "Socioeconomically Disadvantaged", "All Students"),
+    ]
+    for c1, c2, l1, l2 in subgroup_pairs:
+        pairs.extend(
+            [
+                {
+                    "question": f"Compare average suspension rates across academic years for {l1} versus {l2} students.",
+                    "sql": f"SELECT academic_year, reporting_category_label, ROUND(AVG(su_suspension_rate_pct), 2) AS avg_suspension_rate FROM main_analytics.mart_cde_school_accountability WHERE reporting_category IN ('{c1}', '{c2}') AND aggregate_level = 'S' GROUP BY academic_year, reporting_category_label ORDER BY academic_year ASC, reporting_category_label ASC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"Track average SBAC proficiency percentage across academic years for {l1} compared to {l2} students.",
+                    "sql": f"SELECT academic_year, reporting_category_label, ROUND(AVG(sbac_pct_standard_met_above), 2) AS avg_sbac_proficiency FROM main_analytics.mart_cde_school_accountability WHERE reporting_category IN ('{c1}', '{c2}') AND aggregate_level = 'S' GROUP BY academic_year, reporting_category_label ORDER BY academic_year ASC, reporting_category_label ASC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"How has average chronic absenteeism changed by year for {l1} vs {l2} across schools?",
+                    "sql": f"SELECT academic_year, reporting_category_label, ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_chronic_absent_rate FROM main_analytics.mart_cde_school_accountability WHERE reporting_category IN ('{c1}', '{c2}') AND aggregate_level = 'S' GROUP BY academic_year, reporting_category_label ORDER BY academic_year ASC, reporting_category_label ASC",
+                    "domain": "k12",
+                },
+            ]
+        )
+
+    # 5. Multi-table core analytical patterns (year-aligned joins, semi-joins, quantiles, CTE tiers)
+    for yr in aeries_years:
+        pairs.extend(
+            [
+                {
+                    "question": f"What is the average GPA by gender in {yr}?",
+                    "sql": f"SELECT s.gender, ROUND(AVG(ar.gpa_points), 2) AS avg_gpa FROM main_core.fact_academic_records ar JOIN main_core.dim_students s ON ar.student_id_hash = s.student_id_hash AND ar.school_year = s.academic_year WHERE s.academic_year = '{yr}' GROUP BY s.gender ORDER BY avg_gpa DESC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"Compare average attendance rate and average GPA by school for special education students in {yr}.",
+                    "sql": f"SELECT s.school_id, ROUND(AVG(a.attendance_rate), 4) AS avg_attendance_rate, ROUND(AVG(ar.gpa_points), 2) AS avg_gpa FROM main_core.dim_students s JOIN main_core.fact_attendance a ON s.student_id_hash = a.student_id_hash AND s.academic_year = a.academic_year JOIN main_core.fact_academic_records ar ON s.student_id_hash = ar.student_id_hash AND s.academic_year = ar.school_year WHERE s.academic_year = '{yr}' AND s.special_education_flag = TRUE GROUP BY s.school_id ORDER BY avg_gpa DESC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"Compare average attendance rate and average GPA by primary race for free or reduced lunch students in {yr}.",
+                    "sql": f"SELECT s.primary_race, ROUND(AVG(a.attendance_rate), 4) AS avg_attendance_rate, ROUND(AVG(ar.gpa_points), 2) AS avg_gpa FROM main_core.dim_students s JOIN main_core.fact_attendance a ON s.student_id_hash = a.student_id_hash AND s.academic_year = a.academic_year JOIN main_core.fact_academic_records ar ON s.student_id_hash = ar.student_id_hash AND s.academic_year = ar.school_year WHERE s.academic_year = '{yr}' AND s.free_reduced_lunch_flag = TRUE GROUP BY s.primary_race ORDER BY avg_gpa DESC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"What is the average attendance rate for students with a serious discipline incident in {yr}?",
+                    "sql": f"SELECT ROUND(AVG(a.attendance_rate), 4) AS avg_attendance_rate FROM main_core.fact_attendance a WHERE a.academic_year = '{yr}' AND a.student_id_hash IN (SELECT DISTINCT student_id_hash FROM main_core.fact_discipline WHERE academic_year = '{yr}' AND severity = 'Serious')",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"What is the average GPA for students with two or more discipline incidents in {yr}?",
+                    "sql": f"SELECT ROUND(AVG(ar.gpa_points), 2) AS avg_gpa FROM main_core.fact_academic_records ar WHERE ar.school_year = '{yr}' AND ar.student_id_hash IN (SELECT student_id_hash FROM main_core.fact_discipline WHERE academic_year = '{yr}' GROUP BY student_id_hash HAVING COUNT(*) >= 2)",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"What is the 25th and 75th percentile of student GPA across schools in {yr}?",
+                    "sql": f"SELECT school_id, ROUND(QUANTILE_CONT(gpa_points, 0.25), 2) AS p25_gpa, ROUND(QUANTILE_CONT(gpa_points, 0.75), 2) AS p75_gpa FROM main_core.fact_academic_records WHERE school_year = '{yr}' GROUP BY school_id ORDER BY p25_gpa ASC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"Group students into attendance tiers (High >= 0.95, Moderate 0.90-0.95, Low < 0.90) and count students per tier in {yr}.",
+                    "sql": f"WITH student_att AS (SELECT student_id_hash, AVG(attendance_rate) AS avg_att FROM main_core.fact_attendance WHERE academic_year = '{yr}' GROUP BY student_id_hash) SELECT CASE WHEN avg_att >= 0.95 THEN 'High' WHEN avg_att >= 0.90 THEN 'Moderate' ELSE 'Low' END AS attendance_tier, COUNT(DISTINCT student_id_hash) AS student_count FROM student_att GROUP BY attendance_tier ORDER BY student_count DESC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"Classify students into GPA bands (Honor >= 3.5, Satisfactory 2.5-3.5, Support < 2.5) and count distinct students per band in {yr}.",
+                    "sql": f"WITH student_gpa AS (SELECT student_id_hash, AVG(gpa_points) AS mean_gpa FROM main_core.fact_academic_records WHERE school_year = '{yr}' GROUP BY student_id_hash) SELECT CASE WHEN mean_gpa >= 3.5 THEN 'Honor' WHEN mean_gpa >= 2.5 THEN 'Satisfactory' ELSE 'Support' END AS gpa_band, COUNT(DISTINCT student_id_hash) AS student_count FROM student_gpa GROUP BY gpa_band ORDER BY student_count DESC",
+                    "domain": "k12",
+                },
+                {
+                    "question": f"Show discipline incident counts and total suspension days by school and severity in {yr}.",
+                    "sql": f"SELECT school_id, severity, COUNT(*) AS incident_count, SUM(suspension_days) AS total_suspension_days FROM main_core.fact_discipline WHERE academic_year = '{yr}' GROUP BY school_id, severity ORDER BY incident_count DESC",
                     "domain": "k12",
                 },
             ]
@@ -495,8 +683,11 @@ def build_verified_trajectories(
             try:
                 obj = json.loads(line)
                 q = obj["question"].strip()
-                s = obj["sql"].strip().rstrip(";")
+                raw_sql = obj["sql"].strip().rstrip(";")
                 if q.lower() in holdout_questions or q.lower() in seen_questions:
+                    continue
+                s = sanitize_k12_candidate(q, raw_sql)
+                if s is None:
                     continue
                 seen_questions.add(q.lower())
                 candidates.append({"question": q, "sql": s, "domain": "k12"})
@@ -505,11 +696,14 @@ def build_verified_trajectories(
 
     for extra_item in generate_extra_k12_pairs():
         q = extra_item["question"].strip()
-        s = extra_item["sql"].strip().rstrip(";")
+        raw_sql = extra_item["sql"].strip().rstrip(";")
         if q.lower() in holdout_questions or q.lower() in seen_questions:
             continue
+        s = sanitize_k12_candidate(q, raw_sql)
+        if s is None:
+            continue
         seen_questions.add(q.lower())
-        candidates.append(extra_item)
+        candidates.append({"question": q, "sql": s, "domain": extra_item.get("domain", "k12")})
 
     rng.shuffle(candidates)
 
@@ -812,6 +1006,12 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--total", type=int, default=3000)
     parser.add_argument(
+        "--pairs",
+        type=str,
+        default="/tmp/pairs_warehouse.jsonl",
+        help="Input K-12 NL->SQL seed pairs JSONL path",
+    )
+    parser.add_argument(
         "--ontology-bundle",
         type=str,
         default=str(DEFAULT_ONTOLOGY_BUNDLE),
@@ -839,6 +1039,7 @@ def main(argv: list[str] | None = None) -> None:
 
     trajectories = build_verified_trajectories(
         target_total=args.total,
+        k12_pairs_path=args.pairs,
         ontology_bundle=args.ontology_bundle,
     )
     out_file = Path(args.output)

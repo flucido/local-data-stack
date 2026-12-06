@@ -147,6 +147,12 @@ SCHOOL_DIM_PREFIX = "dim_school"
 SCHOOL_KEYWORDS = ("school", "campus", "site", "elementary", "middle", "high")
 ACADEMIC_TABLE = "main_core.fact_academic_records"
 ACADEMIC_KEYWORDS = ("gpa", "grade", "grades", "course", "courses", "failing", "honor roll")
+# Predictive risk-scoring views (v_chronic_absenteeism_risk, v_wellbeing_risk_profiles)
+# are analytics views, not CDE Dashboard accountability indicators.
+RISK_VIEW_PHRASES = ("risk score", "risk level", "risk profile", "risk tier", "high-risk")
+CHRONIC_ABSENT_CONCEPT_IDS = frozenset(
+    {"metric.cde_chronic_absenteeism", "metric.chronic_absenteeism_student_level"}
+)
 
 
 # ── Packed result (the contract consumed by the guards and harness) ────
@@ -763,6 +769,9 @@ class OntologyPack:
             if (hits >= MIN_TOKEN_OVERLAPS and concept_id in specific_hits)
             or concept_id in acronym_hits
         }
+        q_lower = question.lower()
+        if any(phrase in q_lower for phrase in RISK_VIEW_PHRASES):
+            qualified -= CHRONIC_ABSENT_CONCEPT_IDS
         if not qualified:
             return [], 0
 

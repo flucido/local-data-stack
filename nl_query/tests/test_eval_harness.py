@@ -258,3 +258,30 @@ class TestRunEvalMocked:
         assert captured_adapter == ["custom-org/custom-hf-lora"]
         assert os.environ.get("LFED_ADAPTER_REPO") == "prior/adapter-repo"
         assert model_inference._llm is sentinel_llm
+
+
+def test_execution_match_handles_float_rounding_and_keeps_wrong_values_strict():
+    """execution_match tolerates IEEE-754 drift and 2-decimal rounding while
+    rejecting genuinely wrong numbers and mismatched row multiplicity."""
+    from eval import execution_match
+
+    assert execution_match(
+        [("County A", 52.400000000000915)],
+        [("County A", 52.4)],
+    )
+    assert execution_match(
+        [("County A", 52.515), ("County B", 12.104)],
+        [("County B", 12.10), ("County A", 52.52)],
+    )
+    assert not execution_match(
+        [("White", 3.31)],
+        [("White", 3.35)],
+    )
+    assert not execution_match(
+        [(0.9244,)],
+        [(0.9339,)],
+    )
+    assert not execution_match(
+        [(1.0,), (1.0,)],
+        [(1.0,), (2.0,)],
+    )

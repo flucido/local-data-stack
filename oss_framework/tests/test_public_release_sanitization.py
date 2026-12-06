@@ -272,7 +272,11 @@ def test_schema_contract_alignment_across_dbt_and_prompts() -> None:
         assert required in equity_by_race, f"Missing {required} in equity_by_race.sql"
 
     prompts_text = (REPO_ROOT / "nl_query/prompts.py").read_text()
-    assert "SED=Socioeconomically Disadvantaged" in prompts_text
+    assert "SE=English Learners" in prompts_text
+    assert "SS=Socioeconomically Disadvantaged" in prompts_text
+    assert "SD=Students with Disabilities" in prompts_text
+    assert "SH=Homeless" in prompts_text
+    assert "SF=Foster" in prompts_text
 
 
 def test_attendance_rate_scale_normalization_in_hex_models() -> None:

@@ -104,16 +104,16 @@ RACES = [
 ]
 
 REPORTING_CATEGORIES = [
-    ("TA", "All Students", False, False, False),
+    ("TA", "Total (All Students)", False, False, False),
     ("RA", "Asian", True, False, False),
-    ("RB", "Black/African American", True, False, False),
-    ("RH", "Hispanic/Latino", True, False, False),
+    ("RB", "African American", True, False, False),
+    ("RH", "Hispanic or Latino", True, False, False),
     ("RW", "White", True, False, False),
-    ("SE", "Socioeconomically Disadvantaged", False, False, True),
-    ("EL", "English Learners", False, False, True),
-    ("SWD", "Students with Disabilities", False, False, True),
-    ("HOM", "Homeless", False, False, True),
-    ("FOS", "Foster Youth", False, False, True),
+    ("SE", "English Learners", False, False, True),
+    ("SS", "Socioeconomically Disadvantaged", False, False, True),
+    ("SD", "Students with Disabilities", False, False, True),
+    ("SH", "Homeless", False, False, True),
+    ("SF", "Foster", False, False, True),
     ("GM", "Male", False, True, False),
     ("GF", "Female", False, True, False),
 ]
@@ -762,7 +762,7 @@ def seed_k12_warehouse(conn: duckdb.DuckDBPyConnection) -> None:
 
     for y_idx, cde_yr in enumerate(cde_years):
         # Include school-level ('S'), district-level ('D'), county-level ('C'), and state-level ('T') rows
-        for s_idx, (sid, sname, cds, dname, _city, county, lat, lon) in enumerate(SCHOOLS):
+        for s_idx, (_sid, sname, cds, dname, _city, county, lat, lon) in enumerate(SCHOOLS):
             c_code = cds[:2]
             d_code = cds[2:7]
             s_code = cds[7:]
@@ -812,7 +812,7 @@ def seed_k12_warehouse(conn: duckdb.DuckDBPyConnection) -> None:
                             cde_yr,
                             rc_code,
                             rc_label,
-                            sid,
+                            None,
                             sname,
                             dname,
                             county,
@@ -1552,34 +1552,34 @@ K12_EXTRA_HOLDOUT_ITEMS = [
     {
         "id": "h23",
         "question": "What are the total suspensions and suspension rates by reporting category across schools in 2023-24?",
-        "gold_sql": "SELECT reporting_category_label, SUM(total_suspensions) AS total_suspensions, ROUND(AVG(suspension_rate_total), 2) AS avg_suspension_rate\nFROM main_staging.stg_cde__suspension\nWHERE academic_year = '2023-24' AND aggregate_level = 'S'\nGROUP BY reporting_category_label\nORDER BY avg_suspension_rate DESC",
-        "path": "staging",
+        "gold_sql": "SELECT reporting_category_label, SUM(su_total_suspensions) AS total_suspensions, ROUND(AVG(su_suspension_rate_pct), 2) AS avg_suspension_rate\nFROM main_analytics.mart_cde_school_accountability\nWHERE academic_year = '2023-24' AND aggregate_level = 'S'\nGROUP BY reporting_category_label\nORDER BY avg_suspension_rate DESC",
+        "path": "obt",
         "difficulty": "medium",
-        "label": "stg_cde__suspension — suspension rate by subgroup",
+        "label": "mart_cde_school_accountability — suspension rate by subgroup",
     },
     {
         "id": "h24",
         "question": "Which districts had the highest free meal eligibility percentage in 2023-24?",
-        "gold_sql": "SELECT district_name, ROUND(AVG(percent_eligible_free_k12), 2) AS avg_free_meal_pct, SUM(free_meal_count_k12) AS total_free_meal_students\nFROM main_staging.stg_cde__frpm\nWHERE academic_year = '2023-24' AND reporting_category = 'TA'\nGROUP BY district_name\nORDER BY avg_free_meal_pct DESC\nLIMIT 10",
-        "path": "staging",
+        "gold_sql": "SELECT district_name, ROUND(AVG(frpm_free_pct_k12), 2) AS avg_free_meal_pct, SUM(frpm_free_count_k12) AS total_free_meal_students\nFROM main_analytics.mart_cde_school_accountability\nWHERE academic_year = '2023-24' AND reporting_category = 'TA'\nGROUP BY district_name\nORDER BY avg_free_meal_pct DESC\nLIMIT 10",
+        "path": "obt",
         "difficulty": "medium",
-        "label": "stg_cde__frpm — district free meal eligibility",
+        "label": "mart_cde_school_accountability — district free meal eligibility",
     },
     {
         "id": "h25",
-        "question": "Show total homeless student enrollment and doubled-up housing counts by county in 2023-24",
-        "gold_sql": "SELECT county_name, SUM(homeless_student_enrollment) AS total_homeless, SUM(temporarily_doubled_up) AS total_doubled_up\nFROM main_staging.stg_cde__homeless_enrollment\nWHERE academic_year = '2023-24' AND aggregate_level = 'S' AND reporting_category = 'TA'\nGROUP BY county_name\nORDER BY total_homeless DESC",
-        "path": "staging",
+        "question": "Show total homeless student enrollment and doubled-up housing percentage by county in 2023-24",
+        "gold_sql": "SELECT county_name, SUM(hs_homeless_count) AS total_homeless, ROUND(AVG(hs_doubled_up_pct), 2) AS avg_doubled_up_pct\nFROM main_analytics.mart_cde_school_accountability\nWHERE academic_year = '2023-24' AND aggregate_level = 'S' AND reporting_category = 'TA'\nGROUP BY county_name\nORDER BY total_homeless DESC",
+        "path": "obt",
         "difficulty": "medium",
-        "label": "stg_cde__homeless_enrollment — homeless & doubled-up by county",
+        "label": "mart_cde_school_accountability — homeless & doubled-up by county",
     },
     {
         "id": "h26",
         "question": "What is the average CAASPP mean scale score and standard met/exceeded percentage by subgroup in 2023-24?",
-        "gold_sql": "SELECT reporting_category_label, ROUND(AVG(mean_scale_score), 1) AS avg_scale_score, ROUND(AVG(pct_standard_met_and_above), 2) AS avg_pct_met_above\nFROM main_staging.stg_cde__assessment_caspp\nWHERE academic_year = '2023-24'\nGROUP BY reporting_category_label\nORDER BY avg_pct_met_above DESC",
-        "path": "staging",
+        "gold_sql": "SELECT reporting_category_label, ROUND(AVG(sbac_mean_scale_score), 1) AS avg_scale_score, ROUND(AVG(sbac_pct_standard_met_above), 2) AS avg_pct_met_above\nFROM main_analytics.mart_cde_school_accountability\nWHERE academic_year = '2023-24'\nGROUP BY reporting_category_label\nORDER BY avg_pct_met_above DESC",
+        "path": "obt",
         "difficulty": "medium",
-        "label": "stg_cde__assessment_caspp — subgroup proficiency",
+        "label": "mart_cde_school_accountability — subgroup proficiency",
     },
     {
         "id": "h27",
@@ -1608,10 +1608,10 @@ K12_EXTRA_HOLDOUT_ITEMS = [
     {
         "id": "h30",
         "question": "Compare chronic absenteeism rates across academic years for English Learners vs Socioeconomically Disadvantaged students",
-        "gold_sql": "SELECT academic_year, reporting_category_label, ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_chronic_absent_rate\nFROM main_analytics.mart_cde_school_accountability\nWHERE reporting_category IN ('EL', 'SE') AND aggregate_level = 'S'\nGROUP BY academic_year, reporting_category_label\nORDER BY academic_year ASC, reporting_category_label ASC",
+        "gold_sql": "SELECT academic_year, reporting_category_label, ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_chronic_absent_rate\nFROM main_analytics.mart_cde_school_accountability\nWHERE reporting_category IN ('SE', 'SS') AND aggregate_level = 'S'\nGROUP BY academic_year, reporting_category_label\nORDER BY academic_year ASC, reporting_category_label ASC",
         "path": "obt",
         "difficulty": "medium",
-        "label": "mart_cde_school_accountability — multi-year EL vs SE trend",
+        "label": "mart_cde_school_accountability — multi-year EL vs SED trend",
     },
 ]
 
@@ -1664,7 +1664,7 @@ def generate_calibration_corpus(output_path: Path, n_samples: int = 200) -> int:
             f"Show chronic absenteeism rate and suspension rate by school for subgroup {rc} in {yr}",
             f"SELECT school_name, ca_chronic_absent_rate_pct, su_suspension_rate_pct FROM main_analytics.mart_cde_school_accountability WHERE academic_year = '{yr}' AND reporting_category = '{rc}' AND aggregate_level = 'S' ORDER BY ca_chronic_absent_rate_pct DESC",
         )
-        for rc in ["TA", "RH", "RB", "RA", "RW", "SE", "EL", "SWD", "HOM", "FOS", "GM", "GF"]
+        for rc, *_ in REPORTING_CATEGORIES
         for yr in ["2020-21", "2021-22", "2022-23", "2023-24", "2024-25"]
     ]
     extra_school_queries = [

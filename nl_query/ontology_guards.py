@@ -255,7 +255,24 @@ def validate_hop1_sql(
 
     for select in all_selects:
         _check_tables(select, allowed_tables, cte_names, violations)
-        _check_projections(select, col_select_ok, violations)
+
+    # Propagate restricted-column taint across CTE/derived-table aliases so
+    # `SELECT t.sid FROM (SELECT student_id_hash AS sid ...)` cannot launder a
+    # restricted column past outer projection checks.
+    effective_col_select_ok = _propagate_restricted_aliases(all_selects, col_select_ok)
+    outer_select_ids = {id(s) for s in outer_selects}
+    outer_safe_agg_cols = _collect_outer_safe_agg_cols(outer_selects)
+
+    for select in all_selects:
+        if id(select) in outer_select_ids:
+            _check_projections(select, effective_col_select_ok, violations)
+        else:
+            _check_inner_projections(
+                select,
+                effective_col_select_ok,
+                outer_safe_agg_cols,
+                violations,
+            )
 
     # Catch any exp.Table nested outside standard Select FROM/JOIN slots.
     existing_unauth_msgs = {v.message for v in violations if v.kind == "unauthorized_table"}
@@ -511,6 +528,141 @@ def _select_relation_bindings(select: exp.Select, col_select_ok: dict[str, bool]
             if tname and tname not in col_select_ok:
                 bindings.add(tname)
     return bindings | explicit_aliases
+
+
+def _is_filter_semijoin_select(select: exp.Select) -> bool:
+    """True when `select` is a boolean semi-join subquery inside `IN (SELECT ...)`
+    or `EXISTS (SELECT ...)` — it filters rows and never returns columns."""
+    parent = select.parent
+    if isinstance(parent, exp.Subquery):
+        grandparent = parent.parent
+        if isinstance(grandparent, exp.In | exp.Exists):
+            return True
+    if isinstance(parent, exp.In | exp.Exists):
+        return True
+    return False
+
+
+def _expr_tainted_by_restricted(
+    expr: exp.Expression,
+    col_select_ok: dict[str, bool],
+) -> bool:
+    """True if `expr` references a restricted column outside safe non-window aggregates."""
+
+    def _walk(node: exp.Expression | None, *, in_window: bool = False) -> bool:
+        if node is None or isinstance(node, exp.Subquery | exp.Select):
+            return False
+        if isinstance(node, exp.Window):
+            return any(_walk(child, in_window=True) for child in node.iter_expressions())
+        if not in_window and isinstance(node, _SAFE_CARDINALITY_AGGS):
+            return False
+        if isinstance(node, exp.Column):
+            col_name = node.name.lower()
+            return bool(col_name) and col_select_ok.get(col_name) is False
+        return any(_walk(child, in_window=in_window) for child in node.iter_expressions())
+
+    return _walk(expr)
+
+
+def _propagate_restricted_aliases(
+    all_selects: list[exp.Select],
+    col_select_ok: dict[str, bool],
+) -> dict[str, bool]:
+    """Propagate restricted-column taint through aliases in inner selects/CTEs."""
+    effective = dict(col_select_ok)
+    for _ in range(5):
+        changed = False
+        for select in all_selects:
+            for item in select.expressions:
+                if not isinstance(item, exp.Alias):
+                    continue
+                alias_name = str(item.alias or "").strip().lower()
+                if not alias_name or not effective.get(alias_name, True):
+                    continue
+                if _expr_tainted_by_restricted(item.this, effective):
+                    effective[alias_name] = False
+                    changed = True
+        if not changed:
+            break
+    return effective
+
+
+def _collect_outer_safe_agg_cols(outer_selects: list[exp.Select]) -> set[str]:
+    """Bare column names consumed inside safe non-window cardinality aggregates
+    (COUNT / APPROX_COUNT_DISTINCT) in the outer query's SELECT or HAVING clauses."""
+    id_aggs = tuple(
+        cls for name in ("Count", "ApproxDistinct") if (cls := getattr(exp, name, None)) is not None
+    )
+    agg_cols: set[str] = set()
+
+    def _walk(node: exp.Expression | None, *, in_window: bool = False) -> None:
+        if node is None or isinstance(node, exp.Subquery | exp.Select):
+            return
+        if isinstance(node, exp.Window):
+            for child in node.iter_expressions():
+                _walk(child, in_window=True)
+            return
+        if not in_window and isinstance(node, id_aggs):
+            for col in node.find_all(exp.Column):
+                name = col.name.lower()
+                if name:
+                    agg_cols.add(name)
+            return
+        for child in node.iter_expressions():
+            _walk(child, in_window=in_window)
+
+    for select in outer_selects:
+        for expr in select.expressions:
+            _walk(expr)
+        having = select.args.get("having")
+        if having is not None:
+            _walk(having)
+    return agg_cols
+
+
+def _check_inner_projections(
+    select: exp.Select,
+    col_select_ok: dict[str, bool],
+    outer_safe_agg_cols: set[str],
+    violations: list[GuardViolation],
+) -> None:
+    """Check projections on CTEs / derived tables / subqueries.
+
+    - Wildcards (`SELECT *`, `COLUMNS(...)`) are always blocked.
+    - Semi-join filter subqueries (`WHERE x IN (SELECT student_id_hash ...)`,
+      `EXISTS (...)`) never project result columns and are permitted.
+    - A bare/aliased restricted column passed up from an inner derived table or
+      CTE solely so the outer query can compute `COUNT(DISTINCT ...)` is
+      permitted (the outer query's own `_check_projections` still blocks any
+      direct or laundered projection).
+    """
+    relation_bindings = _select_relation_bindings(select, col_select_ok)
+    is_semijoin = _is_filter_semijoin_select(select)
+    for item in select.expressions:
+        expr = item.this if isinstance(item, exp.Alias) else item
+        if _is_wildcard_projection(expr):
+            violations.append(
+                GuardViolation(
+                    kind="wildcard_projection_blocked",
+                    message="SELECT * is blocked to prevent leaking non-selectable columns.",
+                    repair_hint="Explicitly list only permitted columns in the SELECT clause.",
+                )
+            )
+            continue
+        if is_semijoin:
+            continue
+        # If this inner projection is a simple restricted key column (possibly
+        # aliased) that is explicitly consumed inside an outer COUNT(...)
+        # aggregate, allow the intermediate key handoff.
+        if isinstance(expr, exp.Column):
+            projected_name = (
+                str(item.alias or "").strip().lower()
+                if isinstance(item, exp.Alias)
+                else expr.name.lower()
+            )
+            if projected_name and projected_name in outer_safe_agg_cols:
+                continue
+        _check_direct_column_projection(expr, col_select_ok, relation_bindings, violations)
 
 
 def _check_projections(

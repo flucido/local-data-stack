@@ -669,3 +669,20 @@ def test_non_cde_attendance_el_and_school_summary_questions_do_not_false_match(t
         )
         assert cross.fallback is False
         assert "main_core.fact_academic_records" in {c["table_name"] for c in cross.columns}
+
+
+def test_risk_view_questions_fall_back_instead_of_locking_onto_cde_chronic_mart(tmp_path):
+    """Questions explicitly asking for EWS chronic absenteeism risk scores/levels
+    must fall back to BM25 (`v_chronic_absenteeism_risk`) rather than locking onto
+    `metric.cde_chronic_absenteeism`."""
+    with OntologyPack(_compile_certified(tmp_path)) as pack:
+        h21 = pack.pack_for_query(
+            "Show student count and average chronic absenteeism risk score by risk level in 2023-2024"
+        )
+        assert h21.fallback is True
+        assert h21.matched_concepts == []
+
+        # Standard CDE chronic absenteeism questions still match the certified metric
+        cde_ca = pack.pack_for_query("Show chronic absenteeism rate by school in 2023-24")
+        assert cde_ca.fallback is False
+        assert any(c["id"] == "metric.cde_chronic_absenteeism" for c in cde_ca.matched_concepts)

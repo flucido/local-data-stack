@@ -1083,3 +1083,61 @@ def test_wave1_blocks_pivot_columns_agg_window_tautology_and_empty_tables():
         complex_ctx,
     )
     assert valid_complex.is_valid
+
+
+def test_inner_restricted_key_allowed_for_outer_count_and_semijoin_while_blocking_laundering():
+    """Derived tables and CTEs handing off `student_id_hash` solely for outer
+    COUNT/COUNT(DISTINCT) or semi-join filtering pass; alias laundering and
+    unaggregated inner projections remain blocked."""
+    fallback_fact_ctx = _packed([], FACT_COLUMNS)
+    extras = [FACT_TABLE]
+
+    # c08 pattern: derived table passes student_id_hash to outer COUNT(student_id_hash)
+    c08 = validate_hop1_sql(
+        f"SELECT risk_band, COUNT(student_id_hash) AS student_count "
+        f"FROM (SELECT student_id_hash, CASE WHEN attendance_rate < 0.8 THEN 'Severe' "
+        f"ELSE 'OK' END AS risk_band FROM {FACT_TABLE}) t GROUP BY risk_band",
+        fallback_fact_ctx,
+        extra_allowed_tables=extras,
+    )
+    assert c08.is_valid, c08.to_slm_feedback()
+
+    # c09 pattern: CTE passes student_id_hash to outer COUNT(DISTINCT student_id_hash)
+    c09 = validate_hop1_sql(
+        f"WITH per_student AS (SELECT student_id_hash, AVG(attendance_rate) AS r "
+        f"FROM {FACT_TABLE} GROUP BY student_id_hash) "
+        f"SELECT CASE WHEN r >= 0.9 THEN 'High' ELSE 'Low' END AS band, "
+        f"COUNT(DISTINCT student_id_hash) AS n FROM per_student GROUP BY band",
+        fallback_fact_ctx,
+        extra_allowed_tables=extras,
+    )
+    assert c09.is_valid, c09.to_slm_feedback()
+
+    # a01/a04 pattern: WHERE student_id_hash IN (SELECT student_id_hash ...)
+    semijoin = validate_hop1_sql(
+        f"SELECT ROUND(AVG(attendance_rate), 4) AS avg_att FROM {FACT_TABLE} "
+        f"WHERE student_id_hash IN (SELECT student_id_hash FROM {FACT_TABLE} "
+        f"WHERE eligible_days >= 31)",
+        fallback_fact_ctx,
+        extra_allowed_tables=extras,
+    )
+    assert semijoin.is_valid, semijoin.to_slm_feedback()
+
+    # Alias laundering: SELECT t.sid FROM (SELECT student_id_hash AS sid ...) t MUST fail
+    launder = validate_hop1_sql(
+        f"SELECT t.sid FROM (SELECT student_id_hash AS sid FROM {FACT_TABLE}) t",
+        fallback_fact_ctx,
+        extra_allowed_tables=extras,
+    )
+    assert not launder.is_valid
+    assert "restricted_column_projection" in [v.kind for v in launder.violations]
+
+    # Unused restricted projection in a CTE NOT aggregated by outer COUNT MUST fail
+    unused = validate_hop1_sql(
+        f"WITH leaked AS (SELECT student_id_hash, school_code FROM {FACT_TABLE}) "
+        f"SELECT school_code FROM leaked",
+        fallback_fact_ctx,
+        extra_allowed_tables=extras,
+    )
+    assert not unused.is_valid
+    assert "restricted_column_projection" in [v.kind for v in unused.violations]

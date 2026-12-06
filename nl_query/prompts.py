@@ -24,7 +24,7 @@ Follow these rules strictly:
 5. Join on the columns that logically connect the tables — student-grain tables join on student_id_hash; school-grain tables join on cds_code or school_id.
 6. Student identity is pseudonymized: student identities are represented by student_id_hash only. Direct PII columns (names, dates of birth, raw student IDs) are not available.
 7. For CDE school accountability metrics (chronic absenteeism, enrollment, suspensions, expulsions, homeless counts, FRPM, SBAC, ELPAC, restraints), use main_analytics.mart_cde_school_accountability.
-8. CDE reporting_category codes: TA=All Students, RA=Asian, RB=Black, RH=Hispanic, GM=Male, GF=Female, SED=Socioeconomically Disadvantaged (also SE in legacy CDE extracts), EL=English Learners, SWD=Students with Disabilities, HOM=Homeless, FOS=Foster Youth.
+8. CDE reporting_category codes (Style A in mart_cde_school_accountability): TA=All Students, RA=Asian, RB=African American/Black, RF=Filipino, RH=Hispanic/Latino, RI=American Indian, RP=Pacific Islander, RT=Two or More Races, RW=White, GM=Male, GF=Female, SE=English Learners, SS=Socioeconomically Disadvantaged, SD=Students with Disabilities, SH=Homeless, SF=Foster Youth, SM=Migrant. Use school_name (not school_id, which is NULL for CDE-only rows) when displaying schools from mart_cde_school_accountability.
 9. If the question is ambiguous, make a reasonable assumption and generate the query.
 10. Do NOT include any explanation outside the ```sql ``` block."""
 
@@ -108,7 +108,7 @@ DEFAULT_SCHEMA = {
         (
             "reporting_category",
             "VARCHAR",
-            "Subgroup code: TA=all, RA=Asian, RB=Black, RH=Hispanic, SE=Socioeconomically Disadvantaged, EL=English Learners, SWD=Students with Disabilities",
+            "Style-A subgroup code: TA=All Students, RA=Asian, RB=African American, RH=Hispanic/Latino, RW=White, SE=English Learners, SS=Socioeconomically Disadvantaged, SD=Students with Disabilities, SH=Homeless, SF=Foster",
         ),
         ("reporting_category_label", "VARCHAR", "Human-readable subgroup name"),
         ("school_name", "VARCHAR", "School name (from dim_schools)"),

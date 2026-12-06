@@ -35,6 +35,7 @@ Follows all operational rules from `hackathonDocs/TRAINING_PLAYBOOK.md` and the 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import random
 import shutil
@@ -138,6 +139,7 @@ train_image = (
         # states — the dependency the reward's import footprint defers.
         "sqlglot>=29",
     )
+    .env({"ACCELERATE_LOG_LEVEL": "error"})
     .add_local_dir(
         str(PROJECT_ROOT / "training"),
         remote_path="/root/project/training",
@@ -903,7 +905,7 @@ def train_two_hop(
     learning_rate: float = 1e-4,
     max_seq_length: int = 3072,
     grpo_prompts: int = 96,
-    dataset_path: str = "/vol/lfm3_two_hop_3k.jsonl",
+    dataset_path: str = "/vol/guard_aware_train.jsonl",
     push_to_hf: bool = True,
 ) -> dict[str, Any]:
     """Run LoRA r64 SFT + Execution-Guided GRPO on one spike branch.
@@ -914,6 +916,12 @@ def train_two_hop(
     code path). The published artifact is the peft LoRA adapter; the
     export script merges it into the base before quantizing.
     """
+    # Modal's gVisor runtime reports `uname -r = 4.19.0`, which triggers a
+    # harmless false-positive warning in `accelerate.utils.other` on single-GPU
+    # runs. Silence it before importing transformers/accelerate.
+    os.environ.setdefault("ACCELERATE_LOG_LEVEL", "error")
+    logging.getLogger("accelerate.utils.other").setLevel(logging.ERROR)
+
     import torch
     from datasets import Dataset
     from huggingface_hub import HfApi, snapshot_download
@@ -983,13 +991,33 @@ def train_two_hop(
     volume.reload()
     resolved_dataset_path = Path(dataset_path)
     if not resolved_dataset_path.exists():
-        raise FileNotFoundError(f"Expected training dataset at {resolved_dataset_path}")
+        raise FileNotFoundError(
+            f"Expected training dataset at {resolved_dataset_path}. "
+            "Assemble the guard-aware dataset with training/assemble_dataset.py and "
+            "upload it to the Modal volume (e.g. `modal volume put lfed-training-data "
+            "guard_aware_train.jsonl /guard_aware_train.jsonl`)."
+        )
 
     raw_rows: list[dict[str, Any]] = []
     with resolved_dataset_path.open("r", encoding="utf-8") as f:
         for line in f:
             if line.strip():
                 raw_rows.append(json.loads(line))
+
+    from collections import Counter as _Counter
+
+    split_counts = dict(_Counter(r.get("split", "unknown") for r in raw_rows))
+    stratum_counts = dict(_Counter(r.get("stratum", "missing") for r in raw_rows))
+    metrics_card_count = sum(
+        1
+        for r in raw_rows
+        if r.get("messages") and "[METRICS]" in str(r["messages"][0].get("content", ""))
+    )
+    print(
+        f"📦 Loaded {len(raw_rows)} rows from {resolved_dataset_path} | "
+        f"splits={split_counts} | strata={stratum_counts} | "
+        f"metrics_cards={metrics_card_count}"
+    )
 
     # Question-grouped stratified 95/5 split across A/B/C/D (ML-3) so eval_ds
     # spans every split, no question leaks across train/eval, and GRPO trains

@@ -103,15 +103,63 @@ def load_test_set(path: str) -> list[dict]:
     return items
 
 
-def execution_match(gold_rows: list, pred_rows: list) -> bool:
-    """Compare result sets as unordered multisets of tuples.
+def _is_numeric_scalar(val: object) -> bool:
+    from decimal import Decimal
 
-    Row order is ignored but row *counts* are not: a prediction returning one
-    row must not match a gold query returning that row twice. Set comparison
-    silently collapsed duplicates, so a dropped GROUP BY or a fan-out join
-    could score as an exact match.
+    return isinstance(val, int | float | Decimal) and not isinstance(val, bool)
+
+
+def _rows_approx_equal(
+    gold_row: tuple,
+    pred_row: tuple,
+    *,
+    abs_tol: float = 0.0051,
+    rel_tol: float = 1e-4,
+) -> bool:
+    import math
+
+    if len(gold_row) != len(pred_row):
+        return False
+    for g, p in zip(gold_row, pred_row, strict=True):
+        if g == p:
+            continue
+        if _is_numeric_scalar(g) and _is_numeric_scalar(p):
+            gf, pf = float(g), float(p)
+            if math.isnan(gf) and math.isnan(pf):
+                continue
+            if not math.isclose(gf, pf, rel_tol=rel_tol, abs_tol=abs_tol):
+                return False
+        else:
+            return False
+    return True
+
+
+def execution_match(gold_rows: list, pred_rows: list) -> bool:
+    """Compare result sets as unordered multisets of tuples with 2-decimal float
+    rounding tolerance (abs_tol=0.0051, rel_tol=1e-4).
+
+    Row order is ignored but row *counts* are strictly enforced: a prediction
+    returning one row never matches a gold query returning that row twice.
     """
-    return Counter(tuple(r) for r in gold_rows) == Counter(tuple(r) for r in pred_rows)
+    if len(gold_rows) != len(pred_rows):
+        return False
+    gold_tuples = [tuple(r) for r in gold_rows]
+    pred_tuples = [tuple(r) for r in pred_rows]
+    if Counter(gold_tuples) == Counter(pred_tuples):
+        return True
+    # Fallback: multiset matching with float tolerance for ROUND(..., 2) vs
+    # unrounded IEEE-754 floats (e.g., 52.52 vs 52.51500000000001).
+    remaining = list(pred_tuples)
+    for g_row in gold_tuples:
+        matched_idx = None
+        for idx, p_row in enumerate(remaining):
+            if _rows_approx_equal(g_row, p_row):
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            return False
+        remaining.pop(matched_idx)
+    return True
 
 
 def exact_match(gold_sql: str, pred_sql: str) -> bool:

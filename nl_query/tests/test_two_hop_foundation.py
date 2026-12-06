@@ -119,7 +119,7 @@ def test_validate_hop2_call_enforces_column_binding_and_semantics(seeded_conn):
                     "SELECT academic_year, reporting_category_label, "
                     "ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_chronic_absent_rate "
                     "FROM main_analytics.mart_cde_school_accountability "
-                    "WHERE reporting_category IN ('TA', 'EL', 'SE') AND aggregate_level = 'S' "
+                    "WHERE reporting_category IN ('TA', 'SE', 'SS') AND aggregate_level = 'S' "
                     "GROUP BY 1, 2 ORDER BY 1 ASC, 3 DESC"
                 ),
             },
