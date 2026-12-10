@@ -923,31 +923,98 @@ fn infer_value_format(col_name: &str, dtype: &str) -> &'static str {
     "decimal"
 }
 
+fn is_temporal_column(col: &crate::medallion::ColumnSummary) -> bool {
+    let lower = col.name.to_ascii_lowercase();
+    let upper_type = col.data_type.to_ascii_uppercase();
+    lower.contains("month")
+        || lower.contains("date")
+        || lower.contains("year")
+        || lower.contains("term")
+        || lower.contains("period")
+        || upper_type.contains("DATE")
+        || upper_type.contains("TIME")
+}
+
+fn is_categorical_numeric_column(col_name: &str) -> bool {
+    let lower = col_name.to_ascii_lowercase();
+    lower == "grade_level" || lower == "cds_code" || lower.ends_with("_id")
+}
+
 fn humanize_col_label(col_name: &str) -> String {
-    col_name
+    let raw_parts: Vec<String> = col_name
         .split('_')
         .filter(|s| !s.is_empty())
-        .map(|part| {
-            let lower = part.to_ascii_lowercase();
-            match lower.as_str() {
-                "gpa" => "GPA".to_string(),
-                "pct" => "%".to_string(),
-                "id" => "ID".to_string(),
-                "ela" => "ELA".to_string(),
-                "elpi" => "ELPI".to_string(),
-                "sbac" => "SBAC".to_string(),
-                "cde" => "CDE".to_string(),
-                _ => {
-                    let mut chars = lower.chars();
-                    match chars.next() {
-                        Some(first) => first.to_uppercase().to_string() + chars.as_str(),
-                        None => String::new(),
-                    }
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut cleaned: Vec<String> = Vec::with_capacity(raw_parts.len());
+    for (idx, token) in raw_parts.iter().enumerate() {
+        let next = raw_parts.get(idx + 1).map(String::as_str);
+        let prev = idx.checked_sub(1).and_then(|i| raw_parts.get(i)).map(String::as_str);
+
+        // Strip raw CDE domain table prefix codes when paired with their domain term.
+        let is_cde_prefix = matches!(
+            (token.as_str(), next),
+            ("su", Some(n)) if n.starts_with("susp")
+        ) || matches!(
+            (token.as_str(), next),
+            ("ca", Some(n)) if n.starts_with("chronic") || n.starts_with("absent")
+        ) || matches!(
+            (token.as_str(), next),
+            ("ex", Some(n)) if n.starts_with("expul")
+        ) || matches!(
+            (token.as_str(), next),
+            ("en", Some(n)) if n.starts_with("enroll")
+        ) || matches!(
+            (token.as_str(), next),
+            ("hs", Some(n)) if n.starts_with("grad") || n.starts_with("cohort") || n.starts_with("drop")
+        ) || matches!(
+            (token.as_str(), next),
+            ("rs", Some(n)) if n.starts_with("rate") || n.starts_with("status")
+        );
+        if is_cde_prefix {
+            continue;
+        }
+        // Drop redundant trailing "pct" after "rate" (values already format with "%").
+        if token == "pct" && prev == Some("rate") {
+            continue;
+        }
+        // Drop redundant trailing "label" after "category" (e.g. reporting_category_label -> Reporting Category).
+        if token == "label" && next.is_none() && prev == Some("category") {
+            continue;
+        }
+
+        let formatted = match token.as_str() {
+            "avg" => "Average".to_string(),
+            "gpa" => "GPA".to_string(),
+            "pct" => "%".to_string(),
+            "id" => "ID".to_string(),
+            "ela" => "ELA".to_string(),
+            "elpi" => "ELPI".to_string(),
+            "elpac" => "ELPAC".to_string(),
+            "sbac" => "SBAC".to_string(),
+            "cde" => "CDE".to_string(),
+            "frpm" => "FRPM".to_string(),
+            "ell" => "ELL".to_string(),
+            "dfs" => "DFS".to_string(),
+            "sed" => "SED".to_string(),
+            "swd" => "SWD".to_string(),
+            _ => {
+                let mut chars = token.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().to_string() + chars.as_str(),
+                    None => String::new(),
                 }
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        };
+        cleaned.push(formatted);
+    }
+
+    if cleaned.is_empty() {
+        col_name.to_string()
+    } else {
+        cleaned.join(" ")
+    }
 }
 
 pub fn synthesize_hop2_from_summary(summary: &DuckDBResultSummary) -> Value {
@@ -975,8 +1042,21 @@ pub fn synthesize_hop2_from_summary(summary: &DuckDBResultSummary) -> Value {
         .map(|c| (c.name.as_str(), c.data_type.as_str()))
         .collect();
 
+    let numeric_metric_cols: Vec<(&str, &str)> = summary
+        .columns
+        .iter()
+        .filter(|c| {
+            is_numeric_sql_type(&c.data_type)
+                && !is_temporal_column(c)
+                && !is_categorical_numeric_column(&c.name)
+        })
+        .map(|c| (c.name.as_str(), c.data_type.as_str()))
+        .collect();
+
     if summary.row_count == 1 && !col_names.is_empty() {
-        let kpi_sources: Vec<(&str, &str)> = if !numeric_cols.is_empty() {
+        let kpi_sources: Vec<(&str, &str)> = if !numeric_metric_cols.is_empty() {
+            numeric_metric_cols.iter().take(4).copied().collect()
+        } else if !numeric_cols.is_empty() {
             numeric_cols.iter().take(4).copied().collect()
         } else {
             let last = summary.columns.last().unwrap();
@@ -1009,67 +1089,244 @@ pub fn synthesize_hop2_from_summary(summary: &DuckDBResultSummary) -> Value {
     }
 
     if col_names.len() >= 2 {
-        let first_col = col_names[0].clone();
-        let first_lower = first_col.to_ascii_lowercase();
-        let is_temporal = first_lower.contains("month")
-            || first_lower.contains("date")
-            || first_lower.contains("year")
-            || first_lower.contains("term")
-            || first_lower.contains("period");
-
-        let chart_metrics: Vec<(&str, &str)> = numeric_cols
+        let temporal_col = summary.columns.iter().find(|c| is_temporal_column(c));
+        let categorical_cols: Vec<&crate::medallion::ColumnSummary> = summary
+            .columns
             .iter()
-            .filter(|(name, _)| *name != first_col.as_str())
-            .take(2)
+            .filter(|c| {
+                !is_temporal_column(c)
+                    && (!is_numeric_sql_type(&c.data_type)
+                        || is_categorical_numeric_column(&c.name))
+            })
+            .collect();
+
+        // Only use TimeSeriesChart when a temporal column spans multiple periods (or distinct_count != 1).
+        let use_time_series = match temporal_col {
+            Some(tc) => tc.distinct_count != 1 || categorical_cols.is_empty(),
+            None => false,
+        };
+
+        if use_time_series {
+            let x_col = temporal_col.unwrap();
+            let series_col = categorical_cols
+                .iter()
+                .copied()
+                .find(|c| c.distinct_count >= 2 && c.distinct_count <= 12)
+                .or_else(|| {
+                    categorical_cols
+                        .iter()
+                        .copied()
+                        .find(|c| c.distinct_count != 1)
+                })
+                .or_else(|| categorical_cols.first().copied());
+
+            let max_y = if series_col.is_some() { 1 } else { 2 };
+            let metric_pool = if !numeric_metric_cols.is_empty() {
+                &numeric_metric_cols
+            } else {
+                &numeric_cols
+            };
+            let chart_metrics: Vec<(&str, &str)> = metric_pool
+                .iter()
+                .filter(|(name, _)| {
+                    *name != x_col.name.as_str()
+                        && series_col.map(|sc| sc.name.as_str() != *name).unwrap_or(true)
+                })
+                .take(max_y)
+                .copied()
+                .collect();
+
+            let (metric_names, primary_fmt): (Vec<String>, &'static str) =
+                if !chart_metrics.is_empty() {
+                    let fmt = infer_value_format(chart_metrics[0].0, chart_metrics[0].1);
+                    let names = chart_metrics.iter().map(|(n, _)| (*n).to_string()).collect();
+                    (names, fmt)
+                } else {
+                    let fallback = summary
+                        .columns
+                        .iter()
+                        .rev()
+                        .find(|c| {
+                            c.name != x_col.name
+                                && series_col.map(|sc| sc.name != c.name).unwrap_or(true)
+                        })
+                        .unwrap_or_else(|| summary.columns.last().unwrap());
+                    (
+                        vec![fallback.name.clone()],
+                        infer_value_format(&fallback.name, &fallback.data_type),
+                    )
+                };
+
+            let mut chart_comp = json!({
+                "component": "TimeSeriesChart",
+                "chart_variant": "line",
+                "x_column": x_col.name,
+                "y_columns": metric_names,
+                "value_format": primary_fmt
+            });
+            if let Some(sc) = series_col {
+                chart_comp["series_column"] = json!(sc.name);
+            }
+
+            let x_label = humanize_col_label(&x_col.name);
+            let metric_label = humanize_col_label(&metric_names[0]);
+            let mut filter_controls = vec![json!({
+                "column": x_col.name,
+                "control_type": "multi_select",
+                "label": x_label
+            })];
+            if let Some(sc) = series_col {
+                filter_controls.push(json!({
+                    "column": sc.name,
+                    "control_type": "multi_select",
+                    "label": humanize_col_label(&sc.name)
+                }));
+            }
+            for extra_cat in &categorical_cols {
+                if filter_controls.len() >= 3 {
+                    break;
+                }
+                if series_col.map(|sc| sc.name == extra_cat.name).unwrap_or(false) {
+                    continue;
+                }
+                filter_controls.push(json!({
+                    "column": extra_cat.name,
+                    "control_type": "multi_select",
+                    "label": humanize_col_label(&extra_cat.name)
+                }));
+            }
+
+            let (title, narrative_summary) = if let Some(sc) = series_col {
+                let series_label = humanize_col_label(&sc.name);
+                (
+                    format!("{metric_label} by {series_label} Over Time"),
+                    format!(
+                        "Tracking {metric_label} across {x_label} broken down by {series_label} ({} rows).",
+                        summary.row_count
+                    ),
+                )
+            } else {
+                (
+                    format!("{metric_label} Over {x_label}"),
+                    format!(
+                        "Tracking {metric_label} across {x_label} ({} rows).",
+                        summary.row_count
+                    ),
+                )
+            };
+
+            return json!({
+                "tool": "render_workspace_ui",
+                "arguments": {
+                    "title": title,
+                    "narrative_summary": narrative_summary,
+                    "components": [
+                        {
+                            "component": "FilterBar",
+                            "controls": filter_controls
+                        },
+                        chart_comp,
+                        {
+                            "component": "DataTable",
+                            "columns": col_names
+                        }
+                    ]
+                }
+            });
+        }
+
+        // Categorical breakdown (non-temporal, or single-period temporal snapshot)
+        let cat_col = categorical_cols
+            .first()
+            .copied()
+            .unwrap_or(&summary.columns[0]);
+        let series_col = categorical_cols
+            .iter()
+            .copied()
+            .find(|c| c.name != cat_col.name && c.distinct_count != 1);
+
+        let max_v = if series_col.is_some() { 1 } else { 2 };
+        let metric_pool = if !numeric_metric_cols.is_empty() {
+            &numeric_metric_cols
+        } else {
+            &numeric_cols
+        };
+        let chart_metrics: Vec<(&str, &str)> = metric_pool
+            .iter()
+            .filter(|(name, _)| {
+                *name != cat_col.name.as_str()
+                    && series_col.map(|sc| sc.name.as_str() != *name).unwrap_or(true)
+            })
+            .take(max_v)
             .copied()
             .collect();
-        let (metric_names, primary_fmt): (Vec<String>, &'static str) = if !chart_metrics.is_empty()
-        {
-            let fmt = infer_value_format(chart_metrics[0].0, chart_metrics[0].1);
-            let names = chart_metrics.iter().map(|(n, _)| (*n).to_string()).collect();
-            (names, fmt)
-        } else {
-            let last = summary.columns.last().unwrap();
+        let (metric_names, primary_fmt): (Vec<String>, &'static str) =
+            if !chart_metrics.is_empty() {
+                let fmt = infer_value_format(chart_metrics[0].0, chart_metrics[0].1);
+                let names = chart_metrics.iter().map(|(n, _)| (*n).to_string()).collect();
+                (names, fmt)
+            } else {
+                let last = summary.columns.last().unwrap();
+                (
+                    vec![last.name.clone()],
+                    infer_value_format(&last.name, &last.data_type),
+                )
+            };
+
+        let mut chart_comp = json!({
+            "component": "CategoryBarChart",
+            "chart_variant": if series_col.is_some() { "grouped" } else { "horizontal" },
+            "category_column": cat_col.name,
+            "value_columns": metric_names,
+            "value_format": primary_fmt
+        });
+        if let Some(sc) = series_col {
+            chart_comp["series_column"] = json!(sc.name);
+        }
+
+        let cat_label = humanize_col_label(&cat_col.name);
+        let metric_label = humanize_col_label(&metric_names[0]);
+        let mut filter_controls = vec![json!({
+            "column": cat_col.name,
+            "control_type": "multi_select",
+            "label": cat_label
+        })];
+        if let Some(sc) = series_col {
+            filter_controls.push(json!({
+                "column": sc.name,
+                "control_type": "multi_select",
+                "label": humanize_col_label(&sc.name)
+            }));
+        }
+
+        let (title, narrative_summary) = if let Some(sc) = series_col {
+            let series_label = humanize_col_label(&sc.name);
             (
-                vec![last.name.clone()],
-                infer_value_format(&last.name, &last.data_type),
+                format!("{metric_label} by {cat_label} & {series_label}"),
+                format!(
+                    "Comparing {metric_label} across {cat_label} and {series_label} ({} rows).",
+                    summary.row_count
+                ),
+            )
+        } else {
+            (
+                format!("{metric_label} by {cat_label}"),
+                format!(
+                    "Visualizing {metric_label} across {cat_label} ({} rows).",
+                    summary.row_count
+                ),
             )
         };
 
-        let chart_comp = if is_temporal {
-            json!({
-                "component": "TimeSeriesChart",
-                "chart_variant": "bar",
-                "x_column": first_col,
-                "y_columns": metric_names,
-                "value_format": primary_fmt
-            })
-        } else {
-            json!({
-                "component": "CategoryBarChart",
-                "chart_variant": "horizontal",
-                "category_column": first_col,
-                "value_columns": metric_names,
-                "value_format": primary_fmt
-            })
-        };
-
-        let first_label = humanize_col_label(&first_col);
-        let metric_label = humanize_col_label(&metric_names[0]);
         return json!({
             "tool": "render_workspace_ui",
             "arguments": {
-                "title": format!("{metric_label} by {first_label}"),
-                "narrative_summary": format!(
-                    "Visualizing {} across {} ({} rows).",
-                    metric_label, first_label, summary.row_count
-                ),
+                "title": title,
+                "narrative_summary": narrative_summary,
                 "components": [
                     {
                         "component": "FilterBar",
-                        "controls": [
-                            { "column": first_col, "control_type": "multi_select", "label": first_label }
-                        ]
+                        "controls": filter_controls
                     },
                     chart_comp,
                     {

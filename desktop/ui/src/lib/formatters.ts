@@ -74,3 +74,53 @@ export function formatMetricValue(
       return String(value);
   }
 }
+
+const ACRONYMS: Record<string, string> = {
+  avg: "Average",
+  gpa: "GPA",
+  pct: "%",
+  id: "ID",
+  ela: "ELA",
+  elpi: "ELPI",
+  elpac: "ELPAC",
+  sbac: "SBAC",
+  cde: "CDE",
+  frpm: "FRPM",
+  ell: "ELL",
+  dfs: "DFS",
+  sed: "SED",
+  swd: "SWD",
+};
+
+/**
+ * Convert SQL column identifiers (e.g. `avg_su_suspension_rate_pct`) into
+ * clean educator-facing labels (`Average Suspension Rate`).
+ */
+export function humanizeColumnLabel(colName: string): string {
+  const parts = colName
+    .split("_")
+    .filter(Boolean)
+    .map((p) => p.toLowerCase());
+  const out: string[] = [];
+
+  for (let i = 0; i < parts.length; i++) {
+    const token = parts[i];
+    const next = parts[i + 1];
+    const prev = parts[i - 1];
+
+    const isCdePrefix =
+      (token === "su" && next?.startsWith("susp")) ||
+      (token === "ca" && (next?.startsWith("chronic") || next?.startsWith("absent"))) ||
+      (token === "ex" && next?.startsWith("expul")) ||
+      (token === "en" && next?.startsWith("enroll")) ||
+      (token === "hs" && (next?.startsWith("grad") || next?.startsWith("cohort") || next?.startsWith("drop"))) ||
+      (token === "rs" && (next?.startsWith("rate") || next?.startsWith("status")));
+    if (isCdePrefix) continue;
+    if (token === "pct" && prev === "rate") continue;
+    if (token === "label" && i === parts.length - 1 && prev === "category") continue;
+
+    out.push(ACRONYMS[token] ?? token.charAt(0).toUpperCase() + token.slice(1));
+  }
+
+  return out.length > 0 ? out.join(" ") : colName;
+}

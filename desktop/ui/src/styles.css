@@ -431,16 +431,148 @@ body {
 }
 
 /* TimeSeriesChart */
+.ts-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.ts-mode-toggle {
+  display: inline-flex;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-accent);
+  border-radius: 0.45rem;
+  padding: 2px;
+  gap: 2px;
+}
+
+.ts-mode-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  padding: 0.24rem 0.6rem;
+  border-radius: 0.35rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ts-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.ts-mode-btn-active {
+  background: rgba(56, 189, 248, 0.22);
+  color: var(--text-primary);
+}
+
+.ts-legend-bar {
+  margin-block-end: 0.65rem;
+}
+
+.legend-pill-btn {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  padding: 0.22rem 0.55rem;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.legend-pill-btn:hover {
+  border-color: var(--border-accent);
+  color: var(--text-primary);
+}
+
+.legend-pill-active {
+  border-color: var(--accent-blue);
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--text-primary);
+}
+
+.legend-pill-dim {
+  opacity: 0.45;
+}
+
+.timeseries-svg-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.ts-svg-chart {
+  display: block;
+  overflow: visible;
+}
+
+.ts-svg-gridline {
+  stroke: #1e293b;
+  stroke-dasharray: 3 4;
+  stroke-width: 1;
+}
+
+.ts-svg-axis-line {
+  stroke: #334155;
+  stroke-width: 1.25;
+}
+
+.ts-svg-vguide {
+  stroke: rgba(148, 163, 184, 0.14);
+  stroke-width: 1;
+}
+
+.ts-svg-axis-label {
+  fill: #94a3b8;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-svg-x-label {
+  fill: #cbd5e1;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ts-point-label {
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  paint-order: stroke;
+  stroke: #0f172a;
+  stroke-width: 3.5px;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.ts-data-point {
+  cursor: pointer;
+  outline: none;
+}
+
+.ts-data-point:focus-visible {
+  stroke: #f8fafc;
+  stroke-width: 3px;
+}
+
+.ts-active-readout {
+  min-block-size: 1.35rem;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  padding-inline: 0.25rem;
+}
+
 .timeseries-grid {
   display: flex;
   align-items: flex-end;
-  gap: 0.85rem;
-  block-size: 210px;
-  padding-block-start: 1rem;
+  justify-content: center;
+  gap: 1.1rem;
+  block-size: 230px;
+  padding-block-start: 1.25rem;
 }
 
 .ts-column {
-  flex: 1 1 60px;
+  flex: 1 1 80px;
+  max-inline-size: 260px;
   min-inline-size: 0;
   block-size: 100%;
   display: flex;
@@ -453,41 +585,80 @@ body {
 .ts-bars-area {
   inline-size: 100%;
   flex: 1;
+  min-block-size: 0;
+  padding-block-start: 1.2rem;
   display: flex;
   align-items: flex-end;
   justify-content: center;
 }
 
 .ts-stacked-bar {
-  inline-size: 68%;
+  inline-size: 72%;
+  max-inline-size: 132px;
   block-size: 100%;
   display: flex;
   flex-direction: column-reverse;
-  border-radius: 0.35rem;
+  border-radius: 0.4rem;
   overflow: clip;
+  border: 1px solid rgba(15, 23, 42, 0.5);
+}
+
+.ts-bar-segment {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-block-start: 1px solid rgba(15, 23, 42, 0.45);
+}
+
+.ts-segment-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #0b0f19;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  padding-inline: 0.2rem;
 }
 
 .ts-grouped-bars {
-  inline-size: 85%;
+  inline-size: 92%;
   block-size: 100%;
   display: flex;
   align-items: flex-end;
-  gap: 3px;
+  justify-content: center;
+  gap: 8px;
 }
 
 .ts-single-bar {
-  flex: 1;
-  border-radius: 3px 3px 0 0;
+  position: relative;
+  flex: 1 1 0;
+  max-inline-size: 62px;
+  border-radius: 4px 4px 0 0;
+}
+
+.ts-bar-value {
+  position: absolute;
+  inset-block-end: calc(100% + 4px);
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 .ts-total-label {
-  font-size: 0.72rem;
+  font-size: 0.74rem;
   color: var(--text-primary);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .ts-x-label {
-  font-size: 0.74rem;
+  font-size: 0.78rem;
+  font-weight: 600;
   color: var(--text-secondary);
 }
 

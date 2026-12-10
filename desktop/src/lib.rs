@@ -1585,4 +1585,117 @@ mod tests {
         assert_eq!(metrics[0]["value_format"], json!("integer"));
         assert_eq!(metrics[1]["value_format"], json!("percent"));
     }
+
+    #[test]
+    fn test_phase3d_multi_series_temporal_hop2_synthesis() {
+        use super::agent_loop::{synthesize_hop2_from_summary, validate_hop2_column_bindings};
+        use super::medallion::{ColumnSummary, DuckDBResultSummary};
+
+        // 1. Multi-year suspension rates broken down by race (exact shape of user query)
+        let multi_year_summary = DuckDBResultSummary {
+            status: "ok".to_string(),
+            query_id: "q_susp_race".to_string(),
+            row_count: 8,
+            columns: vec![
+                ColumnSummary {
+                    name: "academic_year".to_string(),
+                    data_type: "VARCHAR".to_string(),
+                    distinct_count: 2,
+                    null_count: 0,
+                    min: Some(json!("2022-23")),
+                    max: Some(json!("2023-24")),
+                    sample_values: Some(vec![json!("2022-23"), json!("2023-24")]),
+                },
+                ColumnSummary {
+                    name: "reporting_category_label".to_string(),
+                    data_type: "VARCHAR".to_string(),
+                    distinct_count: 4,
+                    null_count: 0,
+                    min: None,
+                    max: None,
+                    sample_values: Some(vec![
+                        json!("African American"),
+                        json!("Asian"),
+                        json!("Hispanic or Latino"),
+                        json!("White"),
+                    ]),
+                },
+                ColumnSummary {
+                    name: "avg_su_suspension_rate_pct".to_string(),
+                    data_type: "DOUBLE".to_string(),
+                    distinct_count: 8,
+                    null_count: 0,
+                    min: Some(json!(1.1)),
+                    max: Some(json!(6.8)),
+                    sample_values: None,
+                },
+            ],
+            sample_rows: vec![
+                vec![json!("2022-23"), json!("African American"), json!(6.4)],
+                vec![json!("2023-24"), json!("African American"), json!(6.8)],
+            ],
+        };
+
+        let cols: Vec<String> = multi_year_summary
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let ui = synthesize_hop2_from_summary(&multi_year_summary);
+        assert!(
+            validate_hop2_column_bindings(&ui, &cols).is_ok(),
+            "Multi-series temporal Hop 2 payload must pass binding check: {ui}"
+        );
+        assert_eq!(
+            ui["arguments"]["title"],
+            json!("Average Suspension Rate by Reporting Category Over Time")
+        );
+        let comps = ui["arguments"]["components"].as_array().unwrap();
+        // FilterBar includes BOTH academic_year and reporting_category_label
+        let filter_cols: Vec<&str> = comps[0]["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["column"].as_str())
+            .collect();
+        assert_eq!(filter_cols, vec!["academic_year", "reporting_category_label"]);
+        // TimeSeriesChart uses "line" trend variant with series_column bound to race
+        assert_eq!(comps[1]["component"], json!("TimeSeriesChart"));
+        assert_eq!(comps[1]["chart_variant"], json!("line"));
+        assert_eq!(comps[1]["x_column"], json!("academic_year"));
+        assert_eq!(comps[1]["series_column"], json!("reporting_category_label"));
+        assert_eq!(
+            comps[1]["y_columns"],
+            json!(["avg_su_suspension_rate_pct"])
+        );
+        assert_eq!(comps[1]["value_format"], json!("percent"));
+
+        // 2. Reversed column order ([reporting_category_label, academic_year, rate]) still yields line TimeSeriesChart
+        let mut reversed_summary = multi_year_summary.clone();
+        reversed_summary.columns.swap(0, 1);
+        let ui_rev = synthesize_hop2_from_summary(&reversed_summary);
+        assert!(validate_hop2_column_bindings(&ui_rev, &cols).is_ok());
+        assert_eq!(ui_rev["arguments"]["components"][1]["component"], json!("TimeSeriesChart"));
+        assert_eq!(ui_rev["arguments"]["components"][1]["chart_variant"], json!("line"));
+        assert_eq!(ui_rev["arguments"]["components"][1]["x_column"], json!("academic_year"));
+        assert_eq!(
+            ui_rev["arguments"]["components"][1]["series_column"],
+            json!("reporting_category_label")
+        );
+
+        // 3. Single-year breakdown (academic_year distinct_count == 1) falls back to CategoryBarChart
+        let mut single_year = multi_year_summary.clone();
+        single_year.row_count = 4;
+        single_year.columns[0].distinct_count = 1;
+        let ui_single = synthesize_hop2_from_summary(&single_year);
+        assert!(validate_hop2_column_bindings(&ui_single, &cols).is_ok());
+        assert_eq!(
+            ui_single["arguments"]["components"][1]["component"],
+            json!("CategoryBarChart")
+        );
+        assert_eq!(
+            ui_single["arguments"]["components"][1]["category_column"],
+            json!("reporting_category_label")
+        );
+    }
 }
