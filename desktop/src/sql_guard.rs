@@ -1476,14 +1476,44 @@ fn expr_has_any_agg_or_window(val: &Value) -> bool {
     }
 }
 
-fn collect_unaggregated_select_cols(items: &[Value]) -> HashSet<String> {
-    let mut cols = HashSet::new();
+fn collect_unaggregated_select_cols_ordered(items: &[Value]) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
     for item in items {
         if !expr_has_any_agg_or_window(item) {
-            collect_bare_column_names(item, &mut cols);
+            let mut item_cols = HashSet::new();
+            collect_bare_column_names(item, &mut item_cols);
+            let mut sorted: Vec<String> = item_cols.into_iter().collect();
+            sorted.sort();
+            for c in sorted {
+                if seen.insert(c.clone()) {
+                    cols.push(c);
+                }
+            }
         }
     }
     cols
+}
+
+fn suggest_mart_agg_expr(col: &str) -> String {
+    if col.ends_with("_pct")
+        || col.contains("rate")
+        || col.contains("status")
+        || col.contains("score")
+    {
+        format!("ROUND(AVG({col}), 2) AS avg_{col}")
+    } else {
+        format!("SUM({col}) AS total_{col}")
+    }
+}
+
+fn suggest_demo_agg_expr(col: &str) -> String {
+    match col {
+        "min_age" => "MIN(min_age) AS min_age".to_string(),
+        "max_age" => "MAX(max_age) AS max_age".to_string(),
+        "avg_age" | "active_rate" => format!("ROUND(AVG({col}), 2) AS {col}"),
+        _ => format!("SUM({col}) AS total_{col}"),
+    }
 }
 
 fn check_mart_grain_aggregation(
@@ -1512,25 +1542,39 @@ fn check_mart_grain_aggregation(
             {
                 continue;
             }
-            let unagg_cols = collect_unaggregated_select_cols(items);
-            let has_coarse_dim = MART_COARSE_DIM_COLS
+            let unagg_ordered = collect_unaggregated_select_cols_ordered(items);
+            let dim_cols: Vec<&str> = unagg_ordered
                 .iter()
-                .any(|&c| projected_cols.contains(c));
-            let has_unagg_metric = unagg_cols
+                .map(String::as_str)
+                .filter(|c| MART_COARSE_DIM_COLS.contains(c))
+                .collect();
+            let metric_cols: Vec<&str> = unagg_ordered
                 .iter()
-                .any(|c| MART_METRIC_PREFIXES.iter().any(|&p| c.starts_with(p)));
-            if has_coarse_dim && has_unagg_metric {
+                .map(String::as_str)
+                .filter(|c| MART_METRIC_PREFIXES.iter().any(|&p| c.starts_with(p)))
+                .collect();
+            if !dim_cols.is_empty() && !metric_cols.is_empty() {
+                let agg_exprs: Vec<String> = metric_cols
+                    .iter()
+                    .map(|&m| suggest_mart_agg_expr(m))
+                    .collect();
+                let dims_csv = dim_cols.join(", ");
+                let metrics_backticked = metric_cols
+                    .iter()
+                    .map(|m| format!("`{m}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 violations.push(GuardViolation {
                     kind: "unaggregated_mart_grain".to_string(),
-                    message: "Table `main_analytics.mart_cde_school_accountability` has \
-                              school-level grain (1 row per school x academic_year x \
-                              reporting_category), so selecting coarse dimensions without \
-                              `school_name`/`cds_code` requires aggregating all metric columns."
-                        .to_string(),
-                    repair_hint: "Do NOT put metric columns in GROUP BY. Wrap numeric metrics \
-                                  in AVG(...) or SUM(...) (e.g. ROUND(AVG(ca_chronic_absent_rate_pct), 2)) \
-                                  and GROUP BY only the dimension columns (with aggregate_level = 'S')."
-                        .to_string(),
+                    message: format!(
+                        "Column(s) {metrics_backticked} on `main_analytics.mart_cde_school_accountability` \
+                         are unaggregated without `school_name`/`cds_code`."
+                    ),
+                    repair_hint: format!(
+                        "Rewrite SELECT as `SELECT {dims_csv}, {}` and add `GROUP BY {dims_csv}` \
+                         before ORDER BY (do not put metric columns in GROUP BY).",
+                        agg_exprs.join(", ")
+                    ),
                 });
                 break;
             }
@@ -1558,23 +1602,33 @@ fn check_mart_grain_aggregation(
             {
                 continue;
             }
-            let unagg_cols = collect_unaggregated_select_cols(items);
-            if projected_cols.contains("grade_level")
-                && DEMOGRAPHICS_METRIC_COLS
+            let unagg_ordered = collect_unaggregated_select_cols_ordered(items);
+            let metric_cols: Vec<&str> = unagg_ordered
+                .iter()
+                .map(String::as_str)
+                .filter(|c| DEMOGRAPHICS_METRIC_COLS.contains(c))
+                .collect();
+            if projected_cols.contains("grade_level") && !metric_cols.is_empty() {
+                let agg_exprs: Vec<String> = metric_cols
                     .iter()
-                    .any(|&c| unagg_cols.contains(c))
-            {
+                    .map(|&m| suggest_demo_agg_expr(m))
+                    .collect();
+                let metrics_backticked = metric_cols
+                    .iter()
+                    .map(|m| format!("`{m}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 violations.push(GuardViolation {
                     kind: "unaggregated_mart_grain".to_string(),
-                    message: "Table `main_core.dim_student_demographics` has one row per \
-                              demographic cross-tab cell (grade x school x gender x race x flags), \
-                              so summarizing by `grade_level` requires aggregating every metric column."
-                        .to_string(),
-                    repair_hint: "Do NOT put metric columns (`active_count`, `student_count`, \
-                                  `avg_age`) in GROUP BY. Aggregate counts with SUM(active_count) \
-                                  or SUM(student_count) and ages with ROUND(AVG(avg_age), 2), \
-                                  with GROUP BY grade_level ORDER BY grade_level ASC."
-                        .to_string(),
+                    message: format!(
+                        "Column(s) {metrics_backticked} on `main_core.dim_student_demographics` \
+                         are unaggregated when summarizing by `grade_level`."
+                    ),
+                    repair_hint: format!(
+                        "Rewrite SELECT as `SELECT grade_level, {}` and add `GROUP BY grade_level` \
+                         before ORDER BY (do not put metric columns in GROUP BY).",
+                        agg_exprs.join(", ")
+                    ),
                 });
                 break;
             }

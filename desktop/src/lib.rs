@@ -1174,7 +1174,18 @@ mod tests {
         assert!(res_bad_mart
             .violations
             .iter()
-            .any(|v| v.kind == "unaggregated_mart_grain"));
+            .any(|v| v.kind == "unaggregated_mart_grain"
+                && v.repair_hint.contains("ROUND(AVG(ca_chronic_absent_rate_pct), 2)")
+                && v.repair_hint.contains("GROUP BY academic_year")));
+
+        let bad_mart_susp = "SELECT academic_year, reporting_category_label, su_suspension_rate_pct FROM main_analytics.mart_cde_school_accountability WHERE academic_year IN ('2022-23', '2023-24') AND aggregate_level = 'S'";
+        let res_bad_susp = validate_hop1_sql(bad_mart_susp, &mart_ctx, None);
+        assert!(res_bad_susp
+            .violations
+            .iter()
+            .any(|v| v.kind == "unaggregated_mart_grain"
+                && v.repair_hint.contains("ROUND(AVG(su_suspension_rate_pct), 2)")
+                && v.repair_hint.contains("GROUP BY academic_year, reporting_category_label")));
 
         let good_mart = "SELECT academic_year, ROUND(AVG(ca_chronic_absent_rate_pct), 2) AS avg_rate FROM main_analytics.mart_cde_school_accountability WHERE reporting_category = 'TA' AND aggregate_level = 'S' GROUP BY academic_year";
         assert!(validate_hop1_sql(good_mart, &mart_ctx, None).is_valid);

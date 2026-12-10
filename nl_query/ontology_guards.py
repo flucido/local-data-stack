@@ -880,6 +880,35 @@ _FANOUT_SENSITIVE_METRICS: frozenset[str] = frozenset(
 )
 
 
+def _suggest_mart_agg_expr(col: str) -> str:
+    if col.endswith("_pct") or "rate" in col or "status" in col or "score" in col:
+        return f"ROUND(AVG({col}), 2) AS avg_{col}"
+    return f"SUM({col}) AS total_{col}"
+
+
+def _suggest_demo_agg_expr(col: str) -> str:
+    if col == "min_age":
+        return "MIN(min_age) AS min_age"
+    if col == "max_age":
+        return "MAX(max_age) AS max_age"
+    if col in ("avg_age", "active_rate"):
+        return f"ROUND(AVG({col}), 2) AS {col}"
+    return f"SUM({col}) AS total_{col}"
+
+
+def _ordered_unagg_cols(select: exp.Select, agg_types: tuple) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for expr in select.expressions:
+        if expr.find(agg_types) is None:
+            for col in expr.find_all(exp.Column):
+                name = col.name.lower() if col.name else ""
+                if name and name not in seen:
+                    seen.add(name)
+                    out.append(name)
+    return out
+
+
 def _check_mart_grain_aggregation(
     outer_selects: list[exp.Select],
     referenced: set[str],
@@ -908,29 +937,25 @@ def _check_mart_grain_aggregation(
             }
             if projected_cols & _MART_SCHOOL_GRAIN_COLS:
                 continue
-            unagg_cols = {
-                col.name.lower()
-                for expr in select.expressions
-                if expr.find(agg_types) is None
-                for col in expr.find_all(exp.Column)
-                if col.name
-            }
-            has_coarse_dim = bool(projected_cols & _MART_COARSE_DIM_COLS)
-            has_unagg_metric = any(col.startswith(_MART_METRIC_PREFIXES) for col in unagg_cols)
-            if has_coarse_dim and has_unagg_metric:
+            unagg_ordered = _ordered_unagg_cols(select, agg_types)
+            dim_cols = [c for c in unagg_ordered if c in _MART_COARSE_DIM_COLS]
+            metric_cols = [c for c in unagg_ordered if c.startswith(_MART_METRIC_PREFIXES)]
+            if dim_cols and metric_cols:
+                dims_csv = ", ".join(dim_cols)
+                agg_csv = ", ".join(_suggest_mart_agg_expr(m) for m in metric_cols)
+                metrics_bt = ", ".join(f"`{m}`" for m in metric_cols)
                 violations.append(
                     GuardViolation(
                         kind="unaggregated_mart_grain",
                         message=(
-                            "Table `main_analytics.mart_cde_school_accountability` has "
-                            "school-level grain (1 row per school x academic_year x "
-                            "reporting_category), so selecting coarse dimensions without "
-                            "`school_name`/`cds_code` requires aggregating all metric columns."
+                            f"Column(s) {metrics_bt} on "
+                            "`main_analytics.mart_cde_school_accountability` are unaggregated "
+                            "without `school_name`/`cds_code`."
                         ),
                         repair_hint=(
-                            "Do NOT put metric columns in GROUP BY. Wrap numeric metrics in "
-                            "AVG(...) or SUM(...) (e.g. ROUND(AVG(ca_chronic_absent_rate_pct), 2)) "
-                            "and GROUP BY only the dimension columns (with aggregate_level = 'S')."
+                            f"Rewrite SELECT as `SELECT {dims_csv}, {agg_csv}` and add "
+                            f"`GROUP BY {dims_csv}` before ORDER BY (do not put metric columns "
+                            "in GROUP BY)."
                         ),
                     )
                 )
@@ -948,27 +973,22 @@ def _check_mart_grain_aggregation(
             }
             if projected_cols & _DEMOGRAPHICS_CELL_COLS:
                 continue
-            unagg_cols = {
-                col.name.lower()
-                for expr in select.expressions
-                if expr.find(agg_types) is None
-                for col in expr.find_all(exp.Column)
-                if col.name
-            }
-            if "grade_level" in projected_cols and (unagg_cols & _DEMOGRAPHICS_METRIC_COLS):
+            unagg_ordered = _ordered_unagg_cols(select, agg_types)
+            metric_cols = [c for c in unagg_ordered if c in _DEMOGRAPHICS_METRIC_COLS]
+            if "grade_level" in projected_cols and metric_cols:
+                agg_csv = ", ".join(_suggest_demo_agg_expr(m) for m in metric_cols)
+                metrics_bt = ", ".join(f"`{m}`" for m in metric_cols)
                 violations.append(
                     GuardViolation(
                         kind="unaggregated_mart_grain",
                         message=(
-                            "Table `main_core.dim_student_demographics` has one row per "
-                            "demographic cross-tab cell (grade x school x gender x race x flags), "
-                            "so summarizing by `grade_level` requires aggregating every metric column."
+                            f"Column(s) {metrics_bt} on `main_core.dim_student_demographics` "
+                            "are unaggregated when summarizing by `grade_level`."
                         ),
                         repair_hint=(
-                            "Do NOT put metric columns (`active_count`, `student_count`, `avg_age`) "
-                            "in GROUP BY. Aggregate counts with SUM(active_count) or "
-                            "SUM(student_count) and ages with ROUND(AVG(avg_age), 2), with "
-                            "GROUP BY grade_level ORDER BY grade_level ASC."
+                            f"Rewrite SELECT as `SELECT grade_level, {agg_csv}` and add "
+                            "`GROUP BY grade_level` before ORDER BY (do not put metric columns "
+                            "in GROUP BY)."
                         ),
                     )
                 )
