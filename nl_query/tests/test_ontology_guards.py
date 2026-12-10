@@ -1167,6 +1167,26 @@ def test_mart_grain_guard_blocks_unaggregated_coarse_dimensions_and_allows_schoo
     )
     assert not unagg.is_valid
     assert "unaggregated_mart_grain" in [v.kind for v in unagg.violations]
+    assert any(
+        "ROUND(AVG(ca_chronic_absent_rate_pct), 2)" in v.repair_hint
+        and "GROUP BY academic_year, reporting_category_label" in v.repair_hint
+        for v in unagg.violations
+    )
+
+    # Putting the metric column inside GROUP BY must still trip unaggregated_mart_grain with exact-column hint
+    grouped_metric = validate_hop1_sql(
+        f"SELECT academic_year, reporting_category_label, su_suspension_rate_pct "
+        f"FROM {MART_TABLE} WHERE academic_year IN ('2022-23', '2023-24') AND aggregate_level = 'S' "
+        f"GROUP BY academic_year, reporting_category_label, su_suspension_rate_pct",
+        MART_CTX,
+    )
+    assert not grouped_metric.is_valid
+    assert any(
+        v.kind == "unaggregated_mart_grain"
+        and "ROUND(AVG(su_suspension_rate_pct), 2)" in v.repair_hint
+        and "GROUP BY academic_year, reporting_category_label" in v.repair_hint
+        for v in grouped_metric.violations
+    )
 
     agg = validate_hop1_sql(
         f"SELECT academic_year, reporting_category_label, "
@@ -1184,15 +1204,21 @@ def test_mart_grain_guard_blocks_unaggregated_coarse_dimensions_and_allows_schoo
     )
     assert school_grain.is_valid, school_grain.to_slm_feedback()
 
-    # dim_student_demographics unaggregated by grade_level fails; grouped passes
+    # dim_student_demographics unaggregated by grade_level (including metric cols in GROUP BY) fails; grouped passes
     demo_extras = ["main_core.dim_student_demographics"]
     demo_unagg = validate_hop1_sql(
-        "SELECT grade_level, active_count, avg_age FROM main_core.dim_student_demographics",
+        "SELECT grade_level, active_count, avg_age FROM main_core.dim_student_demographics "
+        "GROUP BY grade_level, active_count, avg_age",
         _packed([], []),
         extra_allowed_tables=demo_extras,
     )
     assert not demo_unagg.is_valid
-    assert "unaggregated_mart_grain" in [v.kind for v in demo_unagg.violations]
+    assert any(
+        v.kind == "unaggregated_mart_grain"
+        and "SUM(active_count)" in v.repair_hint
+        and "ROUND(AVG(avg_age), 2)" in v.repair_hint
+        for v in demo_unagg.violations
+    )
 
     demo_agg = validate_hop1_sql(
         "SELECT grade_level, SUM(student_count) AS n, ROUND(AVG(avg_age), 2) AS mean_age "
@@ -1201,6 +1227,35 @@ def test_mart_grain_guard_blocks_unaggregated_coarse_dimensions_and_allows_schoo
         extra_allowed_tables=demo_extras,
     )
     assert demo_agg.is_valid, demo_agg.to_slm_feedback()
+
+
+def test_discipline_join_fanout_blocks_direct_join_and_allows_semijoin():
+    """Directly JOINing fact_discipline while averaging attendance/GPA double-counts
+    multi-incident students (`discipline_join_fanout`); a semi-join passes."""
+    extras = ["main_core.fact_attendance", "main_core.fact_discipline"]
+    direct_join = validate_hop1_sql(
+        "SELECT ROUND(AVG(a.attendance_rate), 4) AS avg_att "
+        "FROM main_core.fact_attendance a "
+        "JOIN main_core.fact_discipline d "
+        "ON a.student_id_hash = d.student_id_hash AND a.academic_year = d.academic_year "
+        "WHERE a.academic_year = '2023-2024' AND d.suspension_days > 0",
+        _packed([], []),
+        extra_allowed_tables=extras,
+    )
+    assert not direct_join.is_valid
+    assert "discipline_join_fanout" in [v.kind for v in direct_join.violations]
+
+    semijoin = validate_hop1_sql(
+        "SELECT ROUND(AVG(a.attendance_rate), 4) AS avg_att "
+        "FROM main_core.fact_attendance a "
+        "WHERE a.academic_year = '2023-2024' "
+        "AND a.student_id_hash IN ("
+        "SELECT DISTINCT student_id_hash FROM main_core.fact_discipline "
+        "WHERE academic_year = '2023-2024' AND suspension_days > 0)",
+        _packed([], []),
+        extra_allowed_tables=extras,
+    )
+    assert semijoin.is_valid, semijoin.to_slm_feedback()
 
 
 def test_temporal_join_guard_requires_school_year_when_joining_academic_records_to_student_tables():

@@ -1697,5 +1697,43 @@ mod tests {
             ui_single["arguments"]["components"][1]["category_column"],
             json!("reporting_category_label")
         );
+
+        // 4. String-only result ([school_name, county_name]) emits FilterBar + DataTable (no all-zero chart)
+        let string_only = DuckDBResultSummary {
+            status: "ok".to_string(),
+            query_id: "q_dir".to_string(),
+            row_count: 6,
+            columns: vec![
+                ColumnSummary {
+                    name: "school_name".to_string(),
+                    data_type: "VARCHAR".to_string(),
+                    distinct_count: 6,
+                    null_count: 0,
+                    min: None,
+                    max: None,
+                    sample_values: Some(vec![json!("Lincoln High School")]),
+                },
+                ColumnSummary {
+                    name: "county_name".to_string(),
+                    data_type: "VARCHAR".to_string(),
+                    distinct_count: 4,
+                    null_count: 0,
+                    min: None,
+                    max: None,
+                    sample_values: Some(vec![json!("Alameda")]),
+                },
+            ],
+            sample_rows: vec![vec![json!("Lincoln High School"), json!("Alameda")]],
+        };
+        let str_cols = vec!["school_name".to_string(), "county_name".to_string()];
+        let ui_str = synthesize_hop2_from_summary(&string_only);
+        assert!(validate_hop2_column_bindings(&ui_str, &str_cols).is_ok());
+        let str_comps: Vec<&str> = ui_str["arguments"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["component"].as_str())
+            .collect();
+        assert_eq!(str_comps, vec!["FilterBar", "DataTable"]);
     }
 }

@@ -570,7 +570,13 @@ def test_reward_fn_withholds_execution_match_for_duplicate_rows():
 
 def test_enrich_existing_warehouse_populates_distinct_multi_year_trends(tmp_path):
     """Enriching a warehouse must produce distinct year-over-year trends and heal flat snapshots."""
-    from training.seed_warehouses import enrich_existing_warehouse
+    from training.seed_warehouses import _table_has_flat_years, enrich_existing_warehouse
+
+    # Legacy year-less snapshot must return False cleanly instead of raising BinderException
+    mem_legacy = duckdb.connect(":memory:")
+    seed_all_warehouses(mem_legacy)
+    assert _table_has_flat_years(mem_legacy, "main_analytics.school_summary", "school_id") is False
+    mem_legacy.close()
 
     db_file = tmp_path / "test_warehouse.duckdb"
     con = duckdb.connect(str(db_file))

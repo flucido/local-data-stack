@@ -400,35 +400,45 @@ export const TimeSeriesChart: React.FC<ComponentProps> = ({ spec, rows }) => {
         </div>
       </header>
 
-      <div className="legend-row ts-legend-bar" role="group" aria-label="Chart series">
-        {seriesNames.map((name, idx) => {
-          const isSelected = highlightedSeries === name;
-          const isDimmed = highlightedSeries !== null && !isSelected;
-          const friendlyName = displaySeriesLabel(name);
-          return (
-            <button
-              key={name}
-              type="button"
-              className={`legend-pill legend-pill-btn ${
-                isSelected ? "legend-pill-active" : ""
-              } ${isDimmed ? "legend-pill-dim" : ""}`}
-              aria-label={`Highlight ${friendlyName} series`}
-              aria-pressed={isSelected}
-              onClick={() => toggleHighlight(name)}
-            >
-              <span
-                className="legend-dot"
-                style={{
-                  backgroundColor: SERIES_PALETTE[idx % SERIES_PALETTE.length],
-                }}
-              />
-              {friendlyName}
-            </button>
-          );
-        })}
-      </div>
+      {seriesNames.length > 0 && (
+        <div className="legend-row ts-legend-bar" role="group" aria-label="Chart series">
+          {seriesNames.map((name, idx) => {
+            const isSelected = highlightedSeries === name;
+            const isDimmed = highlightedSeries !== null && !isSelected;
+            const friendlyName = displaySeriesLabel(name);
+            return (
+              <button
+                key={name}
+                type="button"
+                className={`legend-pill legend-pill-btn ${
+                  isSelected ? "legend-pill-active" : ""
+                } ${isDimmed ? "legend-pill-dim" : ""}`}
+                aria-label={`Highlight ${friendlyName} series`}
+                aria-pressed={isSelected}
+                onClick={() => toggleHighlight(name)}
+              >
+                <span
+                  className="legend-dot"
+                  style={{
+                    backgroundColor: SERIES_PALETTE[idx % SERIES_PALETTE.length],
+                  }}
+                />
+                {friendlyName}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
-      {isLineOrArea ? (
+      {periodBuckets.length === 0 || seriesNames.length === 0 ? (
+        <div
+          className="ts-empty-state"
+          data-testid="timeseries-chart"
+          role="status"
+        >
+          No matching data for the active filters.
+        </div>
+      ) : isLineOrArea ? (
         <div className="timeseries-svg-wrap" data-testid="timeseries-chart">
           <svg
             className="ts-svg-chart"

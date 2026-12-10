@@ -561,6 +561,17 @@ body {
   padding-inline: 0.25rem;
 }
 
+.ts-empty-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 140px;
+  border: 1px dashed var(--border-accent);
+  border-radius: 0.5rem;
+  color: var(--text-secondary);
+  font-size: 0.86rem;
+}
+
 .timeseries-grid {
   display: flex;
   align-items: flex-end;

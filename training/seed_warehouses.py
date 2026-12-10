@@ -1690,6 +1690,9 @@ def _expand_multi_year_school_summary(mem: duckdb.DuckDBPyConnection) -> None:
 
 def _table_has_flat_years(conn: duckdb.DuckDBPyConnection, tbl: str, group_col: str) -> bool:
     """Return True if a multi-year table repeats identical `student_count` across every year."""
+    cols = {r[0] for r in conn.execute(f"DESCRIBE {tbl}").fetchall()}
+    if not {"academic_year", group_col, "student_count"}.issubset(cols):
+        return False
     row = conn.execute(
         f"""
         SELECT

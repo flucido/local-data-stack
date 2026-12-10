@@ -1100,6 +1100,52 @@ pub fn synthesize_hop2_from_summary(summary: &DuckDBResultSummary) -> Value {
             })
             .collect();
 
+        let table_only_with_filters = |filter_cols: Vec<&str>| {
+            let controls: Vec<Value> = filter_cols
+                .into_iter()
+                .take(3)
+                .map(|c| {
+                    json!({
+                        "column": c,
+                        "control_type": "multi_select",
+                        "label": humanize_col_label(c)
+                    })
+                })
+                .collect();
+            let lead_label = humanize_col_label(&col_names[0]);
+            let cols_human = col_names
+                .iter()
+                .map(|c| humanize_col_label(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            json!({
+                "tool": "render_workspace_ui",
+                "arguments": {
+                    "title": format!("{lead_label} Overview"),
+                    "narrative_summary": format!(
+                        "Showing {cols_human} ({} rows).",
+                        summary.row_count
+                    ),
+                    "components": [
+                        {
+                            "component": "FilterBar",
+                            "controls": controls
+                        },
+                        {
+                            "component": "DataTable",
+                            "columns": col_names
+                        }
+                    ]
+                }
+            })
+        };
+
+        // If there are no numeric columns at all, render FilterBar + DataTable rather than an all-zero chart.
+        if numeric_cols.is_empty() {
+            let filter_cols: Vec<&str> = col_names.iter().map(String::as_str).take(2).collect();
+            return table_only_with_filters(filter_cols);
+        }
+
         // Only use TimeSeriesChart when a temporal column spans multiple periods (or distinct_count != 1).
         let use_time_series = match temporal_col {
             Some(tc) => tc.distinct_count != 1 || categorical_cols.is_empty(),
@@ -1136,26 +1182,17 @@ pub fn synthesize_hop2_from_summary(summary: &DuckDBResultSummary) -> Value {
                 .copied()
                 .collect();
 
-            let (metric_names, primary_fmt): (Vec<String>, &'static str) =
-                if !chart_metrics.is_empty() {
-                    let fmt = infer_value_format(chart_metrics[0].0, chart_metrics[0].1);
-                    let names = chart_metrics.iter().map(|(n, _)| (*n).to_string()).collect();
-                    (names, fmt)
-                } else {
-                    let fallback = summary
-                        .columns
-                        .iter()
-                        .rev()
-                        .find(|c| {
-                            c.name != x_col.name
-                                && series_col.map(|sc| sc.name != c.name).unwrap_or(true)
-                        })
-                        .unwrap_or_else(|| summary.columns.last().unwrap());
-                    (
-                        vec![fallback.name.clone()],
-                        infer_value_format(&fallback.name, &fallback.data_type),
-                    )
-                };
+            if chart_metrics.is_empty() {
+                let mut fcols = vec![x_col.name.as_str()];
+                if let Some(sc) = series_col {
+                    fcols.push(sc.name.as_str());
+                }
+                return table_only_with_filters(fcols);
+            }
+
+            let primary_fmt = infer_value_format(chart_metrics[0].0, chart_metrics[0].1);
+            let metric_names: Vec<String> =
+                chart_metrics.iter().map(|(n, _)| (*n).to_string()).collect();
 
             let mut chart_comp = json!({
                 "component": "TimeSeriesChart",
@@ -1260,18 +1297,17 @@ pub fn synthesize_hop2_from_summary(summary: &DuckDBResultSummary) -> Value {
             .take(max_v)
             .copied()
             .collect();
-        let (metric_names, primary_fmt): (Vec<String>, &'static str) =
-            if !chart_metrics.is_empty() {
-                let fmt = infer_value_format(chart_metrics[0].0, chart_metrics[0].1);
-                let names = chart_metrics.iter().map(|(n, _)| (*n).to_string()).collect();
-                (names, fmt)
-            } else {
-                let last = summary.columns.last().unwrap();
-                (
-                    vec![last.name.clone()],
-                    infer_value_format(&last.name, &last.data_type),
-                )
-            };
+        if chart_metrics.is_empty() {
+            let mut fcols = vec![cat_col.name.as_str()];
+            if let Some(sc) = series_col {
+                fcols.push(sc.name.as_str());
+            }
+            return table_only_with_filters(fcols);
+        }
+
+        let primary_fmt = infer_value_format(chart_metrics[0].0, chart_metrics[0].1);
+        let metric_names: Vec<String> =
+            chart_metrics.iter().map(|(n, _)| (*n).to_string()).collect();
 
         let mut chart_comp = json!({
             "component": "CategoryBarChart",

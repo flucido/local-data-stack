@@ -825,5 +825,19 @@ describe("Generative UI Canonical Registry & Arrow IPC Client", () => {
     );
     expect(barLabels).toContain("6.80%");
     expect(barLabels).toContain("1.00%");
+
+    // Filtered-down empty rows render an explicit accessible empty state instead of blank SVG axes
+    const { container: emptyContainer } = render(
+      <WorkspaceRenderer
+        uiPayload={payload}
+        rows={[]}
+        baseRows={rows}
+        onApplyFilters={vi.fn()}
+      />
+    );
+    expect(
+      emptyContainer.querySelector('[data-testid="timeseries-chart"]')?.textContent
+    ).toContain("No matching data for the active filters.");
+    expect(emptyContainer.querySelector("svg polyline")).toBeNull();
   });
 });
