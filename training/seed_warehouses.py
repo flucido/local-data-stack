@@ -1424,9 +1424,291 @@ def _transfer_seeded_table(
         conn.executemany(f"INSERT INTO {tbl} ({collist}) VALUES ({placeholders})", rows)
 
 
+_AERIES_COHORT_YEARS: list[tuple[str, int]] = [
+    ("2021-2022", -2),
+    ("2022-2023", -1),
+    ("2023-2024", 0),
+    ("2024-2025", 1),
+]
+
+# Per-school deterministic annual trends anchored at 2023-2024 (offset 0):
+# (enrollment_delta, att_rate_delta, good_att_pct_delta, disc_rate_delta, gpa_delta, high_risk_pct_delta)
+_SCHOOL_YEARLY_TRENDS: dict[str, tuple[int, float, float, float, float, float]] = {
+    "SCH1": (16, 0.008, 1.8, -0.04, 0.05, -1.4),
+    "SCH2": (-11, 0.009, 2.1, -0.05, 0.05, -1.6),
+    "SCH3": (-14, 0.006, 1.3, -0.02, 0.04, -0.8),
+    "SCH4": (32, 0.005, 1.1, -0.02, 0.05, -0.7),
+    "SCH5": (21, 0.011, 2.6, -0.06, 0.07, -2.1),
+    "SCH6": (13, 0.007, 1.5, -0.03, 0.04, -1.1),
+}
+
+# Per-race deterministic annual trends anchored at 2023-2024 (offset 0):
+# (student_delta, att_rate_delta, good_att_delta, days_abs_delta, disc_rate_delta, susp_pct_delta, gpa_delta, high_risk_delta)
+_RACE_YEARLY_TRENDS: dict[str, tuple[int, float, float, float, float, float, float, float]] = {
+    "Hispanic/Latino": (21, 0.008, 1.9, -0.9, -0.04, -0.5, 0.05, -1.2),
+    "White": (-13, 0.005, 1.2, -0.6, -0.02, -0.3, 0.03, -0.6),
+    "Asian": (17, 0.004, 0.9, -0.4, -0.02, -0.2, 0.03, -0.5),
+    "Black": (-8, 0.010, 2.3, -1.2, -0.06, -0.7, 0.06, -1.5),
+    "Two or More Races": (12, 0.006, 1.5, -0.7, -0.03, -0.3, 0.04, -0.8),
+}
+
+
+def _expand_multi_year_equity_by_race(mem: duckdb.DuckDBPyConnection) -> None:
+    """Expand year-less seeded `equity_by_race` into distinct 2021-2022..2024-2025 trends."""
+    base_rows = mem.execute(
+        """
+        SELECT
+            primary_race, is_multi_racial, student_count, special_ed_count, frl_count,
+            ell_count, homeless_count, avg_attendance_rate, pct_good_attendance,
+            avg_days_absent, avg_discipline_incidents, pct_no_discipline, pct_suspended,
+            avg_gpa, pct_gpa_2_5_plus, pct_below_c, pct_high_risk, pct_moderate_risk,
+            pct_low_risk, _loaded_at
+        FROM main_analytics.equity_by_race
+        """
+    ).fetchall()
+
+    expanded: list[tuple[Any, ...]] = []
+    for row in base_rows:
+        (
+            race,
+            is_multi,
+            base_n,
+            sped_n,
+            frl_n,
+            ell_n,
+            homeless_n,
+            att_rate,
+            pct_good_att,
+            days_abs,
+            disc_rate,
+            pct_no_disc,
+            pct_susp,
+            avg_gpa,
+            pct_gpa_25,
+            pct_below_c,
+            pct_high,
+            pct_mod,
+            _pct_low,
+            loaded_at,
+        ) = row
+        n_d, att_d, good_d, abs_d, disc_d, susp_d, gpa_d, high_d = _RACE_YEARLY_TRENDS.get(
+            race, (10, 0.006, 1.4, -0.7, -0.03, -0.4, 0.04, -0.9)
+        )
+        for acad_yr, offset in _AERIES_COHORT_YEARS:
+            n = max(25, int(base_n + n_d * offset))
+            scale = n / float(base_n) if base_n else 1.0
+            new_sped = max(5, int(round(sped_n * scale)))
+            new_frl = max(5, int(round(frl_n * scale)))
+            new_ell = max(5, int(round(ell_n * scale)))
+            new_homeless = max(5, int(round(homeless_n * scale)))
+            new_att = round(min(0.992, max(0.80, att_rate + att_d * offset)), 3)
+            new_good_att = round(min(98.5, max(55.0, pct_good_att + good_d * offset)), 1)
+            new_days_abs = round(max(2.0, days_abs + abs_d * offset), 1)
+            new_disc = round(max(0.05, disc_rate + disc_d * offset), 2)
+            new_inc_count = max(5, int(round(n * new_disc)))
+            new_no_disc = round(min(98.0, max(60.0, pct_no_disc - susp_d * 1.4 * offset)), 1)
+            new_susp = round(max(0.5, pct_susp + susp_d * offset), 1)
+            new_gpa = round(min(3.95, max(2.0, avg_gpa + gpa_d * offset)), 2)
+            new_gpa_25 = round(min(96.0, max(45.0, pct_gpa_25 + gpa_d * 40.0 * offset)), 1)
+            new_below_c = round(max(2.0, pct_below_c - gpa_d * 28.0 * offset), 1)
+            new_high = round(min(40.0, max(2.0, pct_high + high_d * offset)), 1)
+            new_mod = round(min(45.0, max(8.0, pct_mod + high_d * 0.4 * offset)), 1)
+            new_low = round(max(5.0, 100.0 - new_high - new_mod), 1)
+            expanded.append(
+                (
+                    acad_yr,
+                    race,
+                    is_multi,
+                    n,
+                    new_sped,
+                    new_frl,
+                    new_ell,
+                    new_homeless,
+                    new_att,
+                    new_good_att,
+                    new_days_abs,
+                    new_disc,
+                    new_no_disc,
+                    new_susp,
+                    new_gpa,
+                    new_gpa_25,
+                    new_below_c,
+                    new_high,
+                    new_mod,
+                    new_low,
+                    loaded_at,
+                    new_inc_count,
+                )
+            )
+
+    mem.execute(
+        """
+        CREATE OR REPLACE TABLE main_analytics.equity_by_race (
+            academic_year VARCHAR,
+            primary_race VARCHAR,
+            is_multi_racial BOOLEAN,
+            student_count BIGINT,
+            special_ed_count HUGEINT,
+            frl_count HUGEINT,
+            ell_count HUGEINT,
+            homeless_count HUGEINT,
+            avg_attendance_rate DOUBLE,
+            pct_good_attendance DOUBLE,
+            avg_days_absent DOUBLE,
+            avg_discipline_incidents DOUBLE,
+            pct_no_discipline DOUBLE,
+            pct_suspended DOUBLE,
+            avg_gpa DOUBLE,
+            pct_gpa_2_5_plus DOUBLE,
+            pct_below_c DOUBLE,
+            pct_high_risk DOUBLE,
+            pct_moderate_risk DOUBLE,
+            pct_low_risk DOUBLE,
+            _loaded_at TIMESTAMP WITH TIME ZONE,
+            incident_count BIGINT
+        )
+        """
+    )
+    mem.executemany(
+        f"INSERT INTO main_analytics.equity_by_race VALUES ({', '.join(['?'] * 22)})",
+        expanded,
+    )
+
+
+def _expand_multi_year_school_summary(mem: duckdb.DuckDBPyConnection) -> None:
+    """Expand year-less seeded `school_summary` into distinct 2021-2022..2024-2025 trends."""
+    base_rows = mem.execute(
+        """
+        SELECT
+            s.school_id, s.student_count, s.pct_special_ed, s.pct_frl, s.pct_ell,
+            s.pct_white, s.pct_hispanic, s.pct_asian, s.pct_black, s.pct_multi_racial,
+            s.avg_grade_level, s.avg_attendance_rate, s.pct_good_attendance,
+            s.avg_discipline_incidents, s.avg_gpa, s.pct_high_risk, s._loaded_at,
+            d.school_name
+        FROM main_analytics.school_summary s
+        LEFT JOIN (
+            SELECT school_id, ANY_VALUE(school_name) AS school_name
+            FROM main_core.dim_schools GROUP BY school_id
+        ) d USING (school_id)
+        """
+    ).fetchall()
+
+    expanded: list[tuple[Any, ...]] = []
+    for row in base_rows:
+        (
+            sid,
+            base_n,
+            pct_sped,
+            pct_frl,
+            pct_ell,
+            pct_white,
+            pct_hisp,
+            pct_asian,
+            pct_black,
+            pct_multi,
+            avg_grade,
+            att_rate,
+            pct_good_att,
+            disc_rate,
+            avg_gpa,
+            pct_high,
+            loaded_at,
+            sname,
+        ) = row
+        n_d, att_d, good_d, disc_d, gpa_d, high_d = _SCHOOL_YEARLY_TRENDS.get(
+            sid, (12, 0.007, 1.5, -0.03, 0.04, -1.0)
+        )
+        for acad_yr, offset in _AERIES_COHORT_YEARS:
+            n = max(100, int(base_n + n_d * offset))
+            new_sped = round(min(30.0, max(5.0, pct_sped + 0.2 * offset)), 1)
+            new_frl = round(min(92.0, max(15.0, pct_frl - 0.5 * offset)), 1)
+            new_ell = round(min(60.0, max(5.0, pct_ell + 0.3 * offset)), 1)
+            new_att = round(min(0.992, max(0.80, att_rate + att_d * offset)), 3)
+            new_good_att = round(min(98.5, max(55.0, pct_good_att + good_d * offset)), 1)
+            new_disc = round(max(0.05, disc_rate + disc_d * offset), 2)
+            new_inc = max(10, int(round(n * new_disc)))
+            new_gpa = round(min(3.95, max(2.0, avg_gpa + gpa_d * offset)), 2)
+            new_high = round(min(40.0, max(2.0, pct_high + high_d * offset)), 1)
+            expanded.append(
+                (
+                    acad_yr,
+                    sid,
+                    n,
+                    new_sped,
+                    new_frl,
+                    new_ell,
+                    pct_white,
+                    pct_hisp,
+                    pct_asian,
+                    pct_black,
+                    pct_multi,
+                    avg_grade,
+                    new_att,
+                    new_good_att,
+                    new_disc,
+                    new_gpa,
+                    new_high,
+                    loaded_at,
+                    sname,
+                    n,
+                    new_inc,
+                )
+            )
+
+    mem.execute(
+        """
+        CREATE OR REPLACE TABLE main_analytics.school_summary (
+            academic_year VARCHAR,
+            school_id VARCHAR,
+            student_count BIGINT,
+            pct_special_ed DOUBLE,
+            pct_frl DOUBLE,
+            pct_ell DOUBLE,
+            pct_white DOUBLE,
+            pct_hispanic DOUBLE,
+            pct_asian DOUBLE,
+            pct_black DOUBLE,
+            pct_multi_racial DOUBLE,
+            avg_grade_level DOUBLE,
+            avg_attendance_rate DOUBLE,
+            pct_good_attendance DOUBLE,
+            avg_discipline_incidents DOUBLE,
+            avg_gpa DOUBLE,
+            pct_high_risk DOUBLE,
+            _loaded_at TIMESTAMP WITH TIME ZONE,
+            school_name VARCHAR,
+            total_students BIGINT,
+            total_incidents BIGINT
+        )
+        """
+    )
+    mem.executemany(
+        f"INSERT INTO main_analytics.school_summary VALUES ({', '.join(['?'] * 21)})",
+        expanded,
+    )
+
+
+def _table_has_flat_years(conn: duckdb.DuckDBPyConnection, tbl: str, group_col: str) -> bool:
+    """Return True if a multi-year table repeats identical `student_count` across every year."""
+    row = conn.execute(
+        f"""
+        SELECT
+            COUNT(DISTINCT academic_year) AS yr_cnt,
+            COUNT(DISTINCT "{group_col}") AS grp_cnt,
+            COUNT(DISTINCT student_count) AS distinct_counts
+        FROM {tbl}
+        """
+    ).fetchone()
+    if not row:
+        return True
+    yr_cnt, grp_cnt, distinct_counts = row
+    return yr_cnt >= 2 and distinct_counts <= grp_cnt
+
+
 def enrich_existing_warehouse(db_path: str | Path) -> None:
     """Enrich `oss_framework/data/analytics.duckdb` so local evaluations have complete
-    `2021-2022` through `2024-2025` cohorts in `main_core` and full `equity_by_race` rows.
+    `2021-2022` through `2024-2025` cohorts in `main_core` and realistic multi-year trends
+    in `equity_by_race` and `school_summary`.
 
     Schema-aware: the live warehouse may carry extra pipeline columns (e.g. `academic_year`
     on `equity_by_race`/`school_summary`, `sped_status`/`sed_status` on `dim_students`); these
@@ -1436,30 +1718,9 @@ def enrich_existing_warehouse(db_path: str | Path) -> None:
     mem = duckdb.connect(":memory:")
     seed_all_warehouses(mem)
 
-    # The seed's equity_by_race / school_summary are year-less snapshots; expand them across
-    # the Aeries cohorts so year-filtered queries observe multi-year data.
-    years_literal = "['2021-2022', '2022-2023', '2023-2024', '2024-2025']"
-    mem.execute(
-        f"""
-        CREATE OR REPLACE TABLE main_analytics.equity_by_race AS
-        SELECT y.academic_year, e.*, CAST(0 AS BIGINT) AS incident_count
-        FROM main_analytics.equity_by_race e
-        CROSS JOIN (SELECT UNNEST({years_literal}) AS academic_year) y
-        """
-    )
-    mem.execute(
-        f"""
-        CREATE OR REPLACE TABLE main_analytics.school_summary AS
-        SELECT y.academic_year, s.*, d.school_name,
-               s.student_count AS total_students, CAST(0 AS BIGINT) AS total_incidents
-        FROM main_analytics.school_summary s
-        CROSS JOIN (SELECT UNNEST({years_literal}) AS academic_year) y
-        LEFT JOIN (
-            SELECT school_id, ANY_VALUE(school_name) AS school_name
-            FROM main_core.dim_schools GROUP BY school_id
-        ) d USING (school_id)
-        """
-    )
+    # Expand year-less snapshots into distinct multi-year trends across 2021-2022..2024-2025.
+    _expand_multi_year_equity_by_race(mem)
+    _expand_multi_year_school_summary(mem)
 
     conn = duckdb.connect(str(db_path), read_only=False)
     try:
@@ -1477,6 +1738,22 @@ def enrich_existing_warehouse(db_path: str | Path) -> None:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        else:
+            # Heal previously cross-joined flat multi-year snapshots in place without touching CDE marts.
+            flat_tables: list[str] = []
+            if _table_has_flat_years(conn, "main_analytics.school_summary", "school_id"):
+                flat_tables.append("main_analytics.school_summary")
+            if _table_has_flat_years(conn, "main_analytics.equity_by_race", "primary_race"):
+                flat_tables.append("main_analytics.equity_by_race")
+            if flat_tables:
+                conn.execute("BEGIN TRANSACTION")
+                try:
+                    for tbl in flat_tables:
+                        _transfer_seeded_table(mem, conn, tbl)
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
 
         # Populate stg_cde__assessment_caspp if empty
         caspp_cnt = conn.execute(

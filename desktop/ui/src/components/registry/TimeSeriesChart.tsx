@@ -629,7 +629,7 @@ export const TimeSeriesChart: React.FC<ComponentProps> = ({ spec, rows }) => {
                           }}
                           title={label}
                         >
-                          {heightPct >= 14 && (
+                          {heightPct >= 10 && (
                             <span className="ts-segment-label">{formatted}</span>
                           )}
                         </div>

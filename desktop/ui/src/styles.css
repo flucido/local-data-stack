@@ -613,6 +613,7 @@ body {
 
 .ts-segment-label {
   font-size: 0.72rem;
+  line-height: 1;
   font-weight: 700;
   color: #0b0f19;
   font-variant-numeric: tabular-nums;
