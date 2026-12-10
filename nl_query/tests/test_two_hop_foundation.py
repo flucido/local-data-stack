@@ -566,3 +566,89 @@ def test_reward_fn_withholds_execution_match_for_duplicate_rows():
     # Same envelope and non-empty rows, but no execution match: repeated rows
     # are a different result, not a reordering of the same one.
     assert score_hop1_completion(envelope(fan_out_sql), gold_sql=gold_sql) == 1.5
+
+
+def test_enrich_existing_warehouse_populates_distinct_multi_year_trends(tmp_path):
+    """Enriching a warehouse must produce distinct year-over-year trends and heal flat snapshots."""
+    from training.seed_warehouses import _table_has_flat_years, enrich_existing_warehouse
+
+    # Legacy year-less snapshot must return False cleanly instead of raising BinderException
+    mem_legacy = duckdb.connect(":memory:")
+    seed_all_warehouses(mem_legacy)
+    assert _table_has_flat_years(mem_legacy, "main_analytics.school_summary", "school_id") is False
+    mem_legacy.close()
+
+    db_file = tmp_path / "test_warehouse.duckdb"
+    con = duckdb.connect(str(db_file))
+    seed_all_warehouses(con)
+
+    # Simulate a pipeline-schema warehouse with flat cross-joined school_summary & equity_by_race
+    con.execute("ALTER TABLE main_core.dim_students ADD COLUMN sped_status BOOLEAN DEFAULT FALSE")
+    con.execute("ALTER TABLE main_core.dim_students ADD COLUMN sed_status BOOLEAN DEFAULT FALSE")
+    con.execute(
+        "ALTER TABLE main_core.dim_student_demographics ADD COLUMN is_suppressed BOOLEAN DEFAULT FALSE"
+    )
+    con.execute(
+        "ALTER TABLE main_analytics.v_equity_outcomes_by_demographics ADD COLUMN student_count BIGINT DEFAULT 0"
+    )
+    years_sql = "['2021-2022', '2022-2023', '2023-2024', '2024-2025']"
+    con.execute(
+        f"""
+        CREATE OR REPLACE TABLE main_analytics.equity_by_race AS
+        SELECT y.academic_year, e.*, CAST(0 AS BIGINT) AS incident_count
+        FROM main_analytics.equity_by_race e
+        CROSS JOIN (SELECT UNNEST({years_sql}) AS academic_year) y
+        """
+    )
+    con.execute(
+        f"""
+        CREATE OR REPLACE TABLE main_analytics.school_summary AS
+        SELECT y.academic_year, s.*, d.school_name,
+               s.student_count AS total_students, CAST(0 AS BIGINT) AS total_incidents
+        FROM main_analytics.school_summary s
+        CROSS JOIN (SELECT UNNEST({years_sql}) AS academic_year) y
+        LEFT JOIN (
+            SELECT school_id, ANY_VALUE(school_name) AS school_name
+            FROM main_core.dim_schools GROUP BY school_id
+        ) d USING (school_id)
+        """
+    )
+    con.close()
+
+    # Running enrich_existing_warehouse heals the flat multi-year snapshots in place
+    enrich_existing_warehouse(db_file)
+
+    verify = duckdb.connect(str(db_file), read_only=True)
+    try:
+        ss_stats = verify.execute(
+            """
+            SELECT COUNT(*), COUNT(DISTINCT total_students), SUM(total_incidents)
+            FROM main_analytics.school_summary
+            """
+        ).fetchone()
+        assert ss_stats[0] == 24
+        assert ss_stats[1] > 6  # distinct enrollment counts across years, not 6 cloned rows
+        assert ss_stats[2] > 0  # non-zero incident totals
+
+        per_school_distinct = verify.execute(
+            """
+            SELECT MIN(cnt) FROM (
+                SELECT school_id, COUNT(DISTINCT total_students) AS cnt
+                FROM main_analytics.school_summary
+                GROUP BY school_id
+            )
+            """
+        ).fetchone()[0]
+        assert per_school_distinct == 4
+
+        eq_stats = verify.execute(
+            """
+            SELECT COUNT(*), COUNT(DISTINCT student_count), SUM(incident_count)
+            FROM main_analytics.equity_by_race
+            """
+        ).fetchone()
+        assert eq_stats[0] == 20
+        assert eq_stats[1] > 5  # distinct subgroup counts across years
+        assert eq_stats[2] > 0  # non-zero incident counts
+    finally:
+        verify.close()

@@ -740,4 +740,104 @@ describe("Generative UI Canonical Registry & Arrow IPC Client", () => {
       "true"
     );
   });
+
+  it("renders multi-series TimeSeriesChart trend lines chronologically with direct percentage labels, series highlight, and labeled bar/stacked modes", () => {
+    const payload = RenderWorkspaceUISchema.parse({
+      tool: "render_workspace_ui",
+      arguments: {
+        title: "Average Suspension Rate by Reporting Category Over Time",
+        narrative_summary: "Multi-year suspension rates by race.",
+        components: [
+          {
+            component: "TimeSeriesChart",
+            chart_variant: "line",
+            x_column: "academic_year",
+            y_columns: ["avg_su_suspension_rate_pct"],
+            series_column: "reporting_category_label",
+            value_format: "percent",
+          },
+        ],
+      },
+    });
+
+    // Deliberately pass 2023-24 before 2022-23 to verify chronological left-to-right sorting
+    const rows = [
+      { academic_year: "2023-24", reporting_category_label: "African American", avg_su_suspension_rate_pct: 6.8 },
+      { academic_year: "2023-24", reporting_category_label: "Hispanic or Latino", avg_su_suspension_rate_pct: 4.1 },
+      { academic_year: "2023-24", reporting_category_label: "White", avg_su_suspension_rate_pct: 2.5 },
+      { academic_year: "2023-24", reporting_category_label: "Asian", avg_su_suspension_rate_pct: 1.1 },
+      { academic_year: "2022-23", reporting_category_label: "African American", avg_su_suspension_rate_pct: 6.4 },
+      { academic_year: "2022-23", reporting_category_label: "Hispanic or Latino", avg_su_suspension_rate_pct: 3.9 },
+      { academic_year: "2022-23", reporting_category_label: "White", avg_su_suspension_rate_pct: 2.7 },
+      { academic_year: "2022-23", reporting_category_label: "Asian", avg_su_suspension_rate_pct: 1.0 },
+    ];
+
+    const { container } = render(
+      <WorkspaceRenderer
+        uiPayload={payload}
+        rows={rows}
+        baseRows={rows}
+        onApplyFilters={vi.fn()}
+      />
+    );
+
+    // 4 colored trend lines (one per race) + Y-axis gridlines + direct formatted percentage labels
+    expect(container.querySelectorAll("svg polyline")).toHaveLength(4);
+    expect(container.querySelectorAll("svg .ts-svg-axis-label").length).toBeGreaterThanOrEqual(4);
+    const pointLabels = Array.from(container.querySelectorAll("svg .ts-point-label")).map(
+      (el) => el.textContent
+    );
+    expect(pointLabels).toContain("6.80%");
+    expect(pointLabels).toContain("6.40%");
+    expect(pointLabels).toContain("1.10%");
+
+    // Chronological X-axis order: 2022-23 first, 2023-24 second
+    const xLabels = Array.from(container.querySelectorAll("svg .ts-svg-x-label")).map(
+      (el) => el.textContent
+    );
+    expect(xLabels).toEqual(["2022-23", "2023-24"]);
+
+    // Subtitle humanizes raw SQL column names
+    expect(container.textContent).toContain(
+      "Average Suspension Rate by Academic Year • grouped by Reporting Category"
+    );
+
+    // Clicking a legend pill isolates/highlights that series
+    const aaBtn = screen.getByRole("button", { name: "Highlight African American series" });
+    expect(aaBtn).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(aaBtn);
+    expect(aaBtn).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(aaBtn);
+    expect(aaBtn).toHaveAttribute("aria-pressed", "false");
+
+    // Switching to Stacked mode shows percentage labels inside colored blocks
+    fireEvent.click(screen.getByRole("button", { name: "Stacked" }));
+    const segLabels = Array.from(container.querySelectorAll(".ts-segment-label")).map(
+      (el) => el.textContent
+    );
+    expect(segLabels).toContain("6.80%");
+    expect(segLabels).toContain("4.10%");
+
+    // Switching to Bars mode shows percentage labels above grouped bars
+    fireEvent.click(screen.getByRole("button", { name: "Bars" }));
+    const barLabels = Array.from(container.querySelectorAll(".ts-bar-value")).map(
+      (el) => el.textContent
+    );
+    expect(barLabels).toContain("6.80%");
+    expect(barLabels).toContain("1.00%");
+
+    // Filtered-down empty rows render an explicit accessible empty state instead of blank SVG axes
+    const { container: emptyContainer } = render(
+      <WorkspaceRenderer
+        uiPayload={payload}
+        rows={[]}
+        baseRows={rows}
+        onApplyFilters={vi.fn()}
+      />
+    );
+    expect(
+      emptyContainer.querySelector('[data-testid="timeseries-chart"]')?.textContent
+    ).toContain("No matching data for the active filters.");
+    expect(emptyContainer.querySelector("svg polyline")).toBeNull();
+  });
 });

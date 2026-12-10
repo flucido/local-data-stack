@@ -47,6 +47,13 @@ pub trait SlmBackend: Send + Sync {
     fn active_mode(&self) -> &'static str {
         "local_slm"
     }
+
+    /// Whether to invoke the SLM for Hop 2 (`render_workspace_ui`). Returning
+    /// `false` uses deterministic `<1 ms` layout synthesis (`synthesize_hop2_from_summary`),
+    /// avoiding 7-11s of extra decode latency on local 14B hardware.
+    fn use_llm_hop2(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +153,7 @@ pub fn run_two_hop_agent_loop_with_ontology(
     // Step 1: Top-K Schema Pruning (<800 tokens DDL, preserving BM25 descending order)
     let pruned_ordered = select_top_k_tables_ordered(question, catalog, top_k.max(1));
     let pruned_tables: Vec<String> = pruned_ordered.iter().map(|(t, _)| t.clone()).collect();
+    let all_catalog_tables: Vec<String> = catalog.keys().cloned().collect();
     let pruned_ddl = format_pruned_ddl_ordered(&pruned_ordered);
 
     // Optional Phase 3D Ontology Packing: concept-matched questions swap BM25 DDL
@@ -190,8 +198,12 @@ pub fn run_two_hop_agent_loop_with_ontology(
                 .and_then(|s| s.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| extract_sql_from_input(&raw_hop1));
+            // In fallback mode (no certified ontology concept matched), allow any of
+            // the exposed non-PII catalog tables (`main_core.*` / `main_analytics.*`)
+            // so valid joins (e.g. `dim_schools`) aren't blocked by top-5 BM25 cutoff;
+            // `medallion.rs` and `ALWAYS_RESTRICTED_COLS` still hard-block PII & staging.
             let extra_tables = if ctx.fallback {
-                Some(pruned_tables.as_slice())
+                Some(all_catalog_tables.as_slice())
             } else {
                 None
             };
@@ -287,58 +299,72 @@ pub fn run_two_hop_agent_loop_with_ontology(
         .collect();
     let hop2_gbnf = compile_hop2_gbnf(&output_cols);
 
-    // Step 5: Sample Hop 2 (`render_workspace_ui`) reusing the active KV-cached conversation.
-    // If the model returns invalid JSON, hallucinates a column binding, or picks an archetype
-    // disallowed for the matched ontology metric, fall back safely to deterministic UI synthesis.
+    // Step 5: Build Hop 2 (`render_workspace_ui`). When `slm.use_llm_hop2()` is false
+    // (default for LocalSlmBackend unless `LFED_LLM_HOP2=1`), synthesize the canonical
+    // layout deterministically in <1 ms instead of paying 7-11s of extra 14B decode.
     let mut hop2_ontology_valid: Option<bool> = None;
-    let hop2_call: Value = match slm
-        .generate_with_grammar(&chatml_context, &hop2_gbnf, GenerationHop::Hop2Ui)
-        .and_then(|raw_hop2| {
-            let parsed: Value = serde_json::from_str(raw_hop2.trim())
-                .map_err(|e| anyhow!("Hop 2 output violated JSON grammar: {e}"))?;
-            validate_hop2_column_bindings(&parsed, &output_cols)?;
-            if let Some(ref ctx) = packed {
-                let (ok, errs) = validate_hop2_genui(&parsed, ctx);
-                hop2_ontology_valid = Some(ok);
-                if !ok {
-                    return Err(anyhow!(
-                        "Hop 2 GenUI archetype rejected by ontology guard: {}",
-                        errs.join("; ")
-                    ));
-                }
-            }
-            Ok(parsed)
-        }) {
-        Ok(valid) => valid,
-        Err(_) => {
-            let mut fallback = synthesize_hop2_from_summary(&entry.summary);
-            if let Some(ref ctx) = packed {
-                if !validate_hop2_genui(&fallback, ctx).0 {
-                    fallback = json!({
-                        "tool": "render_workspace_ui",
-                        "arguments": {
-                            "title": "Analytical Result",
-                            "narrative_summary": format!(
-                                "Showing {} rows across {} columns.",
-                                entry.summary.row_count,
-                                output_cols.len()
-                            ),
-                            "components": [
-                                {
-                                    "component": "DataTable",
-                                    "columns": if output_cols.is_empty() {
-                                        vec!["result".to_string()]
-                                    } else {
-                                        output_cols.clone()
-                                    }
+    let synthesize_checked_hop2 = |ctx_opt: Option<&crate::ontology_pruner::PackedContext>| -> Result<(Value, Option<bool>)> {
+        let mut fallback = synthesize_hop2_from_summary(&entry.summary);
+        let ont_ok = if let Some(ctx) = ctx_opt {
+            if !validate_hop2_genui(&fallback, ctx).0 {
+                fallback = json!({
+                    "tool": "render_workspace_ui",
+                    "arguments": {
+                        "title": "Analytical Result",
+                        "narrative_summary": format!(
+                            "Showing {} rows across {} columns.",
+                            entry.summary.row_count,
+                            output_cols.len()
+                        ),
+                        "components": [
+                            {
+                                "component": "DataTable",
+                                "columns": if output_cols.is_empty() {
+                                    vec!["result".to_string()]
+                                } else {
+                                    output_cols.clone()
                                 }
-                            ]
-                        }
-                    });
-                }
+                            }
+                        ]
+                    }
+                });
             }
-            validate_hop2_column_bindings(&fallback, &output_cols)?;
-            fallback
+            Some(validate_hop2_genui(&fallback, ctx).0)
+        } else {
+            None
+        };
+        validate_hop2_column_bindings(&fallback, &output_cols)?;
+        Ok((fallback, ont_ok))
+    };
+
+    let hop2_call: Value = if !slm.use_llm_hop2() {
+        let (ui, ont_ok) = synthesize_checked_hop2(packed.as_ref())?;
+        hop2_ontology_valid = ont_ok;
+        ui
+    } else {
+        match slm
+            .generate_with_grammar(&chatml_context, &hop2_gbnf, GenerationHop::Hop2Ui)
+            .and_then(|raw_hop2| {
+                let parsed: Value = serde_json::from_str(raw_hop2.trim())
+                    .map_err(|e| anyhow!("Hop 2 output violated JSON grammar: {e}"))?;
+                validate_hop2_column_bindings(&parsed, &output_cols)?;
+                if let Some(ref ctx) = packed {
+                    let (ok, errs) = validate_hop2_genui(&parsed, ctx);
+                    hop2_ontology_valid = Some(ok);
+                    if !ok {
+                        return Err(anyhow!(
+                            "Hop 2 GenUI archetype rejected by ontology guard: {}",
+                            errs.join("; ")
+                        ));
+                    }
+                }
+                Ok(parsed)
+            }) {
+            Ok(valid) => valid,
+            Err(_) => {
+                let (ui, _) = synthesize_checked_hop2(packed.as_ref())?;
+                ui
+            }
         }
     };
 
@@ -674,6 +700,7 @@ impl LocalSlmBackend {
         path: &str,
         chatml_prompt: &str,
         gbnf_grammar: &str,
+        temperature: f64,
     ) -> Result<String> {
         let mut stream = TcpStream::connect_timeout(addr, Duration::from_millis(200))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
@@ -683,7 +710,7 @@ impl LocalSlmBackend {
             "prompt": chatml_prompt,
             "grammar": gbnf_grammar,
             "n_predict": 768,
-            "temperature": 0.0,
+            "temperature": temperature,
             "cache_prompt": true,
             "stop": ["<|im_end|>", "<|im_start|>"]
         }))?;
@@ -762,16 +789,32 @@ impl SlmBackend for LocalSlmBackend {
             .unwrap_or("deterministic_demo")
     }
 
+    fn use_llm_hop2(&self) -> bool {
+        std::env::var("LFED_LLM_HOP2")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    }
+
     fn generate_with_grammar(
         &self,
         chatml_prompt: &str,
         gbnf_grammar: &str,
         hop: GenerationHop,
     ) -> Result<String> {
+        // Keep initial SQL generation deterministic (0.0); nudge self-healing retries
+        // slightly (0.15) so greedy decoding never loops on an identical rejected query.
+        let temperature = match hop {
+            GenerationHop::Hop1Sql { retry_attempt } if retry_attempt > 0 => 0.15,
+            _ => 0.0,
+        };
         if let Some((addr, ref path)) = self.loopback_addr {
-            if let Ok(text) =
-                Self::call_loopback_llama_server(&addr, path, chatml_prompt, gbnf_grammar)
-            {
+            if let Ok(text) = Self::call_loopback_llama_server(
+                &addr,
+                path,
+                chatml_prompt,
+                gbnf_grammar,
+                temperature,
+            ) {
                 if !text.is_empty() {
                     if let Ok(mut guard) = self.resolved_mode.lock() {
                         *guard = "local_slm";
@@ -844,6 +887,136 @@ fn parse_loopback_endpoint(raw: &str) -> Option<(SocketAddr, String)> {
     Some((addr, path))
 }
 
+fn is_numeric_sql_type(dtype: &str) -> bool {
+    let upper = dtype.to_ascii_uppercase();
+    [
+        "INT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "REAL", "HUGEINT",
+    ]
+    .iter()
+    .any(|k| upper.contains(k))
+}
+
+fn infer_value_format(col_name: &str, dtype: &str) -> &'static str {
+    let lower = col_name.to_ascii_lowercase();
+    if ["spend", "amount", "balance", "budget", "cost"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        return "currency";
+    }
+    if lower.contains("pct") || lower.contains("percent") || lower.contains("rate") {
+        return "percent";
+    }
+    if lower.contains("count")
+        || lower.contains("students")
+        || lower.contains("suspensions")
+        || lower.contains("expulsions")
+        || lower.contains("incidents")
+        || lower.contains("enrollment")
+    {
+        return "integer";
+    }
+    if dtype.to_ascii_uppercase().contains("INT") && !lower.contains("gpa") && !lower.contains("age")
+    {
+        return "integer";
+    }
+    "decimal"
+}
+
+fn is_temporal_column(col: &crate::medallion::ColumnSummary) -> bool {
+    let lower = col.name.to_ascii_lowercase();
+    let upper_type = col.data_type.to_ascii_uppercase();
+    lower.contains("month")
+        || lower.contains("date")
+        || lower.contains("year")
+        || lower.contains("term")
+        || lower.contains("period")
+        || upper_type.contains("DATE")
+        || upper_type.contains("TIME")
+}
+
+fn is_categorical_numeric_column(col_name: &str) -> bool {
+    let lower = col_name.to_ascii_lowercase();
+    lower == "grade_level" || lower == "cds_code" || lower.ends_with("_id")
+}
+
+fn humanize_col_label(col_name: &str) -> String {
+    let raw_parts: Vec<String> = col_name
+        .split('_')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut cleaned: Vec<String> = Vec::with_capacity(raw_parts.len());
+    for (idx, token) in raw_parts.iter().enumerate() {
+        let next = raw_parts.get(idx + 1).map(String::as_str);
+        let prev = idx.checked_sub(1).and_then(|i| raw_parts.get(i)).map(String::as_str);
+
+        // Strip raw CDE domain table prefix codes when paired with their domain term.
+        let is_cde_prefix = matches!(
+            (token.as_str(), next),
+            ("su", Some(n)) if n.starts_with("susp")
+        ) || matches!(
+            (token.as_str(), next),
+            ("ca", Some(n)) if n.starts_with("chronic") || n.starts_with("absent")
+        ) || matches!(
+            (token.as_str(), next),
+            ("ex", Some(n)) if n.starts_with("expul")
+        ) || matches!(
+            (token.as_str(), next),
+            ("en", Some(n)) if n.starts_with("enroll")
+        ) || matches!(
+            (token.as_str(), next),
+            ("hs", Some(n)) if n.starts_with("grad") || n.starts_with("cohort") || n.starts_with("drop")
+        ) || matches!(
+            (token.as_str(), next),
+            ("rs", Some(n)) if n.starts_with("rate") || n.starts_with("status")
+        );
+        if is_cde_prefix {
+            continue;
+        }
+        // Drop redundant trailing "pct" after "rate" (values already format with "%").
+        if token == "pct" && prev == Some("rate") {
+            continue;
+        }
+        // Drop redundant trailing "label" after "category" (e.g. reporting_category_label -> Reporting Category).
+        if token == "label" && next.is_none() && prev == Some("category") {
+            continue;
+        }
+
+        let formatted = match token.as_str() {
+            "avg" => "Average".to_string(),
+            "gpa" => "GPA".to_string(),
+            "pct" => "%".to_string(),
+            "id" => "ID".to_string(),
+            "ela" => "ELA".to_string(),
+            "elpi" => "ELPI".to_string(),
+            "elpac" => "ELPAC".to_string(),
+            "sbac" => "SBAC".to_string(),
+            "cde" => "CDE".to_string(),
+            "frpm" => "FRPM".to_string(),
+            "ell" => "ELL".to_string(),
+            "dfs" => "DFS".to_string(),
+            "sed" => "SED".to_string(),
+            "swd" => "SWD".to_string(),
+            _ => {
+                let mut chars = token.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().to_string() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+        };
+        cleaned.push(formatted);
+    }
+
+    if cleaned.is_empty() {
+        col_name.to_string()
+    } else {
+        cleaned.join(" ")
+    }
+}
+
 pub fn synthesize_hop2_from_summary(summary: &DuckDBResultSummary) -> Value {
     let col_names: Vec<String> = summary.columns.iter().map(|c| c.name.clone()).collect();
     if summary.row_count == 0 && !col_names.is_empty() {
@@ -862,23 +1035,53 @@ pub fn synthesize_hop2_from_summary(summary: &DuckDBResultSummary) -> Value {
         });
     }
 
+    let numeric_cols: Vec<(&str, &str)> = summary
+        .columns
+        .iter()
+        .filter(|c| is_numeric_sql_type(&c.data_type))
+        .map(|c| (c.name.as_str(), c.data_type.as_str()))
+        .collect();
+
+    let numeric_metric_cols: Vec<(&str, &str)> = summary
+        .columns
+        .iter()
+        .filter(|c| {
+            is_numeric_sql_type(&c.data_type)
+                && !is_temporal_column(c)
+                && !is_categorical_numeric_column(&c.name)
+        })
+        .map(|c| (c.name.as_str(), c.data_type.as_str()))
+        .collect();
+
     if summary.row_count == 1 && !col_names.is_empty() {
-        let val_col = col_names.last().unwrap().clone();
+        let kpi_sources: Vec<(&str, &str)> = if !numeric_metric_cols.is_empty() {
+            numeric_metric_cols.iter().take(4).copied().collect()
+        } else if !numeric_cols.is_empty() {
+            numeric_cols.iter().take(4).copied().collect()
+        } else {
+            let last = summary.columns.last().unwrap();
+            vec![(last.name.as_str(), last.data_type.as_str())]
+        };
+        let metrics: Vec<Value> = kpi_sources
+            .iter()
+            .map(|(name, dtype)| {
+                json!({
+                    "label": humanize_col_label(name),
+                    "value_column": name,
+                    "value_format": infer_value_format(name, dtype)
+                })
+            })
+            .collect();
+        let primary_label = humanize_col_label(kpi_sources[0].0);
         return json!({
             "tool": "render_workspace_ui",
             "arguments": {
-                "title": "Scalar KPI Summary",
-                "narrative_summary": format!("Single-row K-12 analytical summary for {}.", val_col),
+                "title": format!("{primary_label} Summary"),
+                "narrative_summary": format!("Single-row K-12 analytical summary for {primary_label}."),
                 "components": [
                     {
                         "component": "KPIGrid",
-                        "metrics": [
-                            {
-                                "label": val_col,
-                                "value_column": val_col,
-                                "value_format": "decimal"
-                            }
-                        ]
+                        "metrics": metrics
                     }
                 ]
             }
@@ -886,40 +1089,280 @@ pub fn synthesize_hop2_from_summary(summary: &DuckDBResultSummary) -> Value {
     }
 
     if col_names.len() >= 2 {
-        let first_col = col_names[0].clone();
-        let last_col = col_names.last().unwrap().clone();
-        let is_temporal = first_col.contains("month")
-            || first_col.contains("date")
-            || first_col.contains("year");
-        let chart_comp = if is_temporal {
+        let temporal_col = summary.columns.iter().find(|c| is_temporal_column(c));
+        let categorical_cols: Vec<&crate::medallion::ColumnSummary> = summary
+            .columns
+            .iter()
+            .filter(|c| {
+                !is_temporal_column(c)
+                    && (!is_numeric_sql_type(&c.data_type)
+                        || is_categorical_numeric_column(&c.name))
+            })
+            .collect();
+
+        let table_only_with_filters = |filter_cols: Vec<&str>| {
+            let controls: Vec<Value> = filter_cols
+                .into_iter()
+                .take(3)
+                .map(|c| {
+                    json!({
+                        "column": c,
+                        "control_type": "multi_select",
+                        "label": humanize_col_label(c)
+                    })
+                })
+                .collect();
+            let lead_label = humanize_col_label(&col_names[0]);
+            let cols_human = col_names
+                .iter()
+                .map(|c| humanize_col_label(c))
+                .collect::<Vec<_>>()
+                .join(", ");
             json!({
+                "tool": "render_workspace_ui",
+                "arguments": {
+                    "title": format!("{lead_label} Overview"),
+                    "narrative_summary": format!(
+                        "Showing {cols_human} ({} rows).",
+                        summary.row_count
+                    ),
+                    "components": [
+                        {
+                            "component": "FilterBar",
+                            "controls": controls
+                        },
+                        {
+                            "component": "DataTable",
+                            "columns": col_names
+                        }
+                    ]
+                }
+            })
+        };
+
+        // If there are no numeric columns at all, render FilterBar + DataTable rather than an all-zero chart.
+        if numeric_cols.is_empty() {
+            let filter_cols: Vec<&str> = col_names.iter().map(String::as_str).take(2).collect();
+            return table_only_with_filters(filter_cols);
+        }
+
+        // Only use TimeSeriesChart when a temporal column spans multiple periods (or distinct_count != 1).
+        let use_time_series = match temporal_col {
+            Some(tc) => tc.distinct_count != 1 || categorical_cols.is_empty(),
+            None => false,
+        };
+
+        if use_time_series {
+            let x_col = temporal_col.unwrap();
+            let series_col = categorical_cols
+                .iter()
+                .copied()
+                .find(|c| c.distinct_count >= 2 && c.distinct_count <= 12)
+                .or_else(|| {
+                    categorical_cols
+                        .iter()
+                        .copied()
+                        .find(|c| c.distinct_count != 1)
+                })
+                .or_else(|| categorical_cols.first().copied());
+
+            let max_y = if series_col.is_some() { 1 } else { 2 };
+            let metric_pool = if !numeric_metric_cols.is_empty() {
+                &numeric_metric_cols
+            } else {
+                &numeric_cols
+            };
+            let chart_metrics: Vec<(&str, &str)> = metric_pool
+                .iter()
+                .filter(|(name, _)| {
+                    *name != x_col.name.as_str()
+                        && series_col.map(|sc| sc.name.as_str() != *name).unwrap_or(true)
+                })
+                .take(max_y)
+                .copied()
+                .collect();
+
+            if chart_metrics.is_empty() {
+                let mut fcols = vec![x_col.name.as_str()];
+                if let Some(sc) = series_col {
+                    fcols.push(sc.name.as_str());
+                }
+                return table_only_with_filters(fcols);
+            }
+
+            let primary_fmt = infer_value_format(chart_metrics[0].0, chart_metrics[0].1);
+            let metric_names: Vec<String> =
+                chart_metrics.iter().map(|(n, _)| (*n).to_string()).collect();
+
+            let mut chart_comp = json!({
                 "component": "TimeSeriesChart",
-                "chart_variant": "bar",
-                "x_column": first_col,
-                "y_columns": [last_col],
-                "value_format": "decimal"
-            })
+                "chart_variant": "line",
+                "x_column": x_col.name,
+                "y_columns": metric_names,
+                "value_format": primary_fmt
+            });
+            if let Some(sc) = series_col {
+                chart_comp["series_column"] = json!(sc.name);
+            }
+
+            let x_label = humanize_col_label(&x_col.name);
+            let metric_label = humanize_col_label(&metric_names[0]);
+            let mut filter_controls = vec![json!({
+                "column": x_col.name,
+                "control_type": "multi_select",
+                "label": x_label
+            })];
+            if let Some(sc) = series_col {
+                filter_controls.push(json!({
+                    "column": sc.name,
+                    "control_type": "multi_select",
+                    "label": humanize_col_label(&sc.name)
+                }));
+            }
+            for extra_cat in &categorical_cols {
+                if filter_controls.len() >= 3 {
+                    break;
+                }
+                if series_col.map(|sc| sc.name == extra_cat.name).unwrap_or(false) {
+                    continue;
+                }
+                filter_controls.push(json!({
+                    "column": extra_cat.name,
+                    "control_type": "multi_select",
+                    "label": humanize_col_label(&extra_cat.name)
+                }));
+            }
+
+            let (title, narrative_summary) = if let Some(sc) = series_col {
+                let series_label = humanize_col_label(&sc.name);
+                (
+                    format!("{metric_label} by {series_label} Over Time"),
+                    format!(
+                        "Tracking {metric_label} across {x_label} broken down by {series_label} ({} rows).",
+                        summary.row_count
+                    ),
+                )
+            } else {
+                (
+                    format!("{metric_label} Over {x_label}"),
+                    format!(
+                        "Tracking {metric_label} across {x_label} ({} rows).",
+                        summary.row_count
+                    ),
+                )
+            };
+
+            return json!({
+                "tool": "render_workspace_ui",
+                "arguments": {
+                    "title": title,
+                    "narrative_summary": narrative_summary,
+                    "components": [
+                        {
+                            "component": "FilterBar",
+                            "controls": filter_controls
+                        },
+                        chart_comp,
+                        {
+                            "component": "DataTable",
+                            "columns": col_names
+                        }
+                    ]
+                }
+            });
+        }
+
+        // Categorical breakdown (non-temporal, or single-period temporal snapshot)
+        let cat_col = categorical_cols
+            .first()
+            .copied()
+            .unwrap_or(&summary.columns[0]);
+        let series_col = categorical_cols
+            .iter()
+            .copied()
+            .find(|c| c.name != cat_col.name && c.distinct_count != 1);
+
+        let max_v = if series_col.is_some() { 1 } else { 2 };
+        let metric_pool = if !numeric_metric_cols.is_empty() {
+            &numeric_metric_cols
         } else {
-            json!({
-                "component": "CategoryBarChart",
-                "chart_variant": "horizontal",
-                "category_column": first_col,
-                "value_columns": [last_col],
-                "value_format": "decimal"
+            &numeric_cols
+        };
+        let chart_metrics: Vec<(&str, &str)> = metric_pool
+            .iter()
+            .filter(|(name, _)| {
+                *name != cat_col.name.as_str()
+                    && series_col.map(|sc| sc.name.as_str() != *name).unwrap_or(true)
             })
+            .take(max_v)
+            .copied()
+            .collect();
+        if chart_metrics.is_empty() {
+            let mut fcols = vec![cat_col.name.as_str()];
+            if let Some(sc) = series_col {
+                fcols.push(sc.name.as_str());
+            }
+            return table_only_with_filters(fcols);
+        }
+
+        let primary_fmt = infer_value_format(chart_metrics[0].0, chart_metrics[0].1);
+        let metric_names: Vec<String> =
+            chart_metrics.iter().map(|(n, _)| (*n).to_string()).collect();
+
+        let mut chart_comp = json!({
+            "component": "CategoryBarChart",
+            "chart_variant": if series_col.is_some() { "grouped" } else { "horizontal" },
+            "category_column": cat_col.name,
+            "value_columns": metric_names,
+            "value_format": primary_fmt
+        });
+        if let Some(sc) = series_col {
+            chart_comp["series_column"] = json!(sc.name);
+        }
+
+        let cat_label = humanize_col_label(&cat_col.name);
+        let metric_label = humanize_col_label(&metric_names[0]);
+        let mut filter_controls = vec![json!({
+            "column": cat_col.name,
+            "control_type": "multi_select",
+            "label": cat_label
+        })];
+        if let Some(sc) = series_col {
+            filter_controls.push(json!({
+                "column": sc.name,
+                "control_type": "multi_select",
+                "label": humanize_col_label(&sc.name)
+            }));
+        }
+
+        let (title, narrative_summary) = if let Some(sc) = series_col {
+            let series_label = humanize_col_label(&sc.name);
+            (
+                format!("{metric_label} by {cat_label} & {series_label}"),
+                format!(
+                    "Comparing {metric_label} across {cat_label} and {series_label} ({} rows).",
+                    summary.row_count
+                ),
+            )
+        } else {
+            (
+                format!("{metric_label} by {cat_label}"),
+                format!(
+                    "Visualizing {metric_label} across {cat_label} ({} rows).",
+                    summary.row_count
+                ),
+            )
         };
 
         return json!({
             "tool": "render_workspace_ui",
             "arguments": {
-                "title": "K-12 Analytical Workspace Breakdown",
-                "narrative_summary": format!("Visualizing {} across {} ({} rows).", last_col, first_col, summary.row_count),
+                "title": title,
+                "narrative_summary": narrative_summary,
                 "components": [
                     {
                         "component": "FilterBar",
-                        "controls": [
-                            { "column": first_col, "control_type": "multi_select", "label": "Filter" }
-                        ]
+                        "controls": filter_controls
                     },
                     chart_comp,
                     {

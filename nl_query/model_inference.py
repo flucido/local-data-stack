@@ -1085,13 +1085,14 @@ def generate_two_hop_turn(
         # Pre-tool ontology guard — outside the try/except on purpose: a
         # rejection is a model error feeding the retry channel, but an
         # unexpected guard exception must propagate as a loud failure
-        # instead of being mistaken for one. In fallback mode the guard
-        # allowlists the BM25-pruned tables the model actually saw.
+        # instead of being mistaken for one. In fallback mode allow any
+        # exposed non-PII catalog table (not just the top-K BM25 slice) so
+        # valid joins like `dim_schools` are never spuriously blocked.
         if packed is not None:
             guard = validate_hop1_sql(
                 extract_sql(raw_hop1),
                 packed,
-                extra_allowed_tables=list(pruned_schema) if packed.fallback else None,
+                extra_allowed_tables=list(full_schema.keys()) if packed.fallback else None,
             )
             if not guard.is_valid:
                 chatml_prompt = _reject_via_retry_channel(

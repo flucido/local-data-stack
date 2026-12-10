@@ -397,6 +397,11 @@ pub fn select_top_k_tables(question: &str, catalog: &SchemaCatalog, k: usize) ->
 pub fn format_pruned_ddl_ordered(pruned: &[(String, Vec<TableColumn>)]) -> String {
     let mut lines = vec!["AVAILABLE WAREHOUSE TABLES (TOP-K PRUNED):".to_string()];
     for (idx, (t_name, cols)) in pruned.iter().enumerate() {
+        // Keep full descriptions for the primary table (#1) and concise secondary
+        // tables; omit verbose per-column prose on wide secondary tables (>16 cols,
+        // e.g. 44-column mart_cde_school_accountability) to save ~400-600 prefill tokens.
+        let include_descriptions = idx == 0 || cols.len() <= 16;
+        let max_desc_chars = if idx == 0 { 96 } else { 44 };
         let col_strs: Vec<String> = cols
             .iter()
             .map(|c| {
@@ -410,9 +415,11 @@ pub fn format_pruned_ddl_ordered(pruned: &[(String, Vec<TableColumn>)]) -> Strin
                         .collect();
                     base.push_str(&format!(" [e.g. {}]", samples.join(", ")));
                 }
-                let desc = c.description.trim();
-                if !desc.is_empty() {
-                    base.push_str(&format!(" ({desc})"));
+                if include_descriptions {
+                    let desc = c.description.trim();
+                    if !desc.is_empty() && desc.len() <= max_desc_chars {
+                        base.push_str(&format!(" ({desc})"));
+                    }
                 }
                 base
             })

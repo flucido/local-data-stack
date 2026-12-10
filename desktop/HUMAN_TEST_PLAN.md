@@ -54,9 +54,11 @@ Question typed → window.sendRustRpc({cmd: "run_prompt"})
   `main_analytics`; `main_staging` and `main_privacy_sensitive` are excluded). The in-memory
   engine materializes privacy-filtered copies of the populated DuckDB warehouse tables (when
   `oss_framework/data/analytics.duckdb` is present) plus the Bronze SQLite sample.
-- **Ontology guardrails**: enabled by default from `schema/ontology_bundle.json`
+- **Ontology guardrails & fast Hop 2**: enabled by default from `schema/ontology_bundle.json`
   (override via `LFED_ONTOLOGY_BUNDLE` or opt out for A/B comparison with
-  `LFED_DISABLE_ONTOLOGY=1`).
+  `LFED_DISABLE_ONTOLOGY=1`). Hop 2 layout rendering uses fast deterministic synthesis
+  (`<1 ms`) by default to cut 7–11s off every local 14B turn; set `LFED_LLM_HOP2=1` to
+  benchmark LLM-authored Hop 2 layouts.
 
 **Baseline expectations.** The 30-question live Metal A/B eval of this 14B Q4_K_M checkpoint
 with ontology guardrails achieved **10/30 execution match** (**10/27 = 37.0%** vs **4/27 = 14.8%**
